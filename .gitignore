@@ -1,0 +1,12 @@
+# 构建产物
+bin/
+obj/
+
+# 发布目录（含用户数据：movies.db、posters/）
+publish/
+
+# 系统与编辑器杂项
+Thumbs.db
+Desktop.ini
+.vs/
+*.user
