@@ -361,35 +361,45 @@ input, select, textarea { font-family: inherit; }
   background: linear-gradient(135deg, var(--amber-hi), var(--accent)); color: var(--accent-ink);
   padding: 1px 7px; border-radius: 20px; font-weight: 700;
 }
-.hl-head .btn svg { width: 12px; height: 12px; }
 .btn.ghost.busy { opacity: .6; pointer-events: none; }
 .hl-grid {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px;
-  padding: 10px; min-height: 112px;
-  background: var(--surface); border: 1.5px dashed var(--border); border-radius: 10px;
-  transition: border-color .15s, background .15s;
+  display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px;
 }
-.hl-grid.drop { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, var(--surface)); }
-.hl-thumb {
-  position: relative; aspect-ratio: 1; border-radius: 8px; overflow: hidden;
-  border: 1px solid var(--border-soft); cursor: grab; background: var(--surface2);
+.hl-grid.drop .hl-up { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, #fbf7ee); }
+.hl-cell {
+  position: relative; aspect-ratio: 4 / 3; border-radius: 10px; overflow: hidden;
+  cursor: grab; background: var(--surface2); box-shadow: 0 2px 6px rgba(35, 40, 60, 0.12);
   transition: transform .15s, box-shadow .15s, opacity .15s;
 }
-.hl-thumb:hover { transform: translateY(-2px); box-shadow: 0 6px 16px rgba(35, 40, 60, 0.18); }
-.hl-thumb:active { cursor: grabbing; }
-.hl-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none; }
-.hl-thumb.dragging { opacity: .35; }
-.hl-thumb.droptarget { outline: 2px solid var(--accent); outline-offset: 1px; }
+.hl-cell:hover { transform: translateY(-2px); box-shadow: 0 6px 16px rgba(35, 40, 60, 0.18); }
+.hl-cell:active { cursor: grabbing; }
+.hl-cell img { width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none; }
+.hl-cell.dragging { opacity: .35; }
+.hl-cell.droptarget { outline: 2px solid var(--accent); outline-offset: 1px; }
+.hl-del {
+  position: absolute; top: 6px; right: 6px; width: 22px; height: 22px;
+  border: 0; border-radius: 50%; background: rgba(30, 20, 10, .55); color: #fff;
+  font-size: 14px; line-height: 1; display: flex; align-items: center; justify-content: center;
+  cursor: pointer; opacity: 0; transition: opacity .15s, background .15s;
+}
+.hl-cell:hover .hl-del { opacity: 1; }
+.hl-del:hover { background: rgba(192, 85, 85, .92); }
+.hl-up {
+  aspect-ratio: 4 / 3; border: 1.5px dashed #cfc4a8; border-radius: 10px;
+  background: #fbf7ee; color: var(--accent-deep);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px;
+  font-size: 11.5px; font-weight: 600; cursor: pointer;
+  transition: background .15s, border-color .15s;
+}
+.hl-up:hover { background: #f7ecd6; border-color: var(--accent); }
+.hl-up:disabled { opacity: .6; cursor: default; }
+.hl-up svg { width: 20px; height: 20px; }
 .gif-tag {
   position: absolute; top: 5px; left: 5px;
   background: linear-gradient(135deg, var(--amber-hi), var(--accent)); color: var(--accent-ink);
   font-size: 9px; font-weight: 800; letter-spacing: .5px;
   padding: 1.5px 6px; border-radius: 5px;
 }
-.hl-empty { grid-column: 1 / -1; text-align: center; color: var(--faint); padding: 14px 8px; }
-.hl-empty svg { width: 34px; height: 34px; margin-bottom: 8px; opacity: .75; }
-.hl-empty p { font-size: 13px; font-weight: 600; color: var(--muted); }
-.hl-empty .sub { font-size: 11.5px; font-weight: 400; color: var(--faint); margin-top: 4px; }
 
 /* ── 灯箱 ─────────────────────────── */
 .overlay.lb {
@@ -440,7 +450,7 @@ input, select, textarea { font-family: inherit; }
   .stats { display: none; }
   .grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
   .t-review, .table th:nth-child(6), .table td:nth-child(6), .table th:nth-child(7) { display: none; }
-  .hl-grid { grid-template-columns: repeat(auto-fill, minmax(78px, 1fr)); }
+  .hl-grid { grid-template-columns: repeat(3, 1fr); }
   .lb-box { padding: 0 10px; }
   .lb-close { top: 8px; right: 18px; }
   .lb-nav { width: 34px; height: 34px; top: calc(50% - 40px); }

@@ -14,8 +14,9 @@ public sealed class MainForm : Form
         _url = url;
         _dataDir = dataDir;
         Text = "观影资料库";
-        Width = 1520;
-        Height = 980;
+        var wa = Screen.PrimaryScreen.WorkingArea;
+        Width = (int)(wa.Width * 0.8);
+        Height = (int)(wa.Height * 0.82);
         MinimumSize = new Size(960, 620);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Color.FromArgb(242, 243, 246);
