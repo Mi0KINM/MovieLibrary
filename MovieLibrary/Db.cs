@@ -61,11 +61,21 @@ public sealed class Db
                 source TEXT PRIMARY KEY,
                 target TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS tag_group(
+                tag TEXT PRIMARY KEY,
+                grp TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tags(
+                name TEXT PRIMARY KEY
+            );
             CREATE INDEX IF NOT EXISTS idx_movies_year ON movies(year);
             CREATE INDEX IF NOT EXISTS idx_movies_rating ON movies(rating);
             CREATE INDEX IF NOT EXISTS idx_movie_tags_tag ON movie_tags(tag);
             """;
         cmd.ExecuteNonQuery();
+        using var backfill = conn.CreateCommand();
+        backfill.CommandText = "INSERT OR IGNORE INTO tags(name) SELECT DISTINCT tag FROM movie_tags";
+        backfill.ExecuteNonQuery();
         using var info = conn.CreateCommand();
         info.CommandText = "PRAGMA table_info(movies)";
         var cols = new HashSet<string>();
@@ -137,4 +147,6 @@ public record TagMergeInput(string[] Sources, string Target);
 
 public record TagDeleteInput(string[] Tags);
 
-public record TagBulkAddInput(string Tag, string? Q, string?[] Tags, string? Series, string? Cast, string? Label, double? MinRate, int? Year);
+public record TagAddInput(string Tag);
+
+public record TagGroupInput(string?[] Tags, string? Grp);

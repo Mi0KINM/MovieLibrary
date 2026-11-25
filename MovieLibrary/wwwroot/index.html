@@ -171,7 +171,7 @@
     <p v-if="movies.length && movies.length >= total" class="end-hint">— 已加载全部 {{ total }} 部 —</p>
     </div>
     <div v-if="section!=='library'" class="facet-view" :class="{wide: section==='actors' || section==='tags' || section==='companies'}">
-      <h3 class="facet-title">{{ facetTitle }}</h3>
+      <h3 v-if="section!=='tags'" class="facet-title">{{ facetTitle }}</h3>
       <div v-if="section==='actors'" class="actor-grid">
         <button class="actor-card" :class="{focus: facetFocus && facetFocus.includes(f.name)}" v-for="f in meta.actors" :key="f.name" @click="pickFacet(f.name)" title="点击按此演员筛选片库">
           <div class="actor-cover">
@@ -194,19 +194,29 @@
         <p v-if="!meta.labelFacets.length" class="facet-empty">暂无数据</p>
       </div>
       <template v-if="section==='tags'">
-        <h4 class="facet-sub">标签<small>可多选</small><button class="btn ghost small" @click="openTagMgr" title="合并/改名/删除标签，规则对今后导入自动生效">标签管理</button></h4>
-        <div class="tag-chips">
-          <button class="tag-chip" :class="{on: filters.tags.includes(f.name)}" v-for="f in meta.tags" :key="f.name" @click="pickTagView(f.name)" title="点击筛选该标签，可多选">
-            {{ f.name }}<i>{{ f.count }}</i>
-          </button>
+        <div class="facet-tabs">
+          <button :class="{on: facetTab==='tags'}" @click="facetTab='tags'">标签</button>
+          <button :class="{on: facetTab==='series'}" @click="facetTab='series'">系列</button>
+        </div>
+        <div v-show="facetTab==='tags'">
+          <div class="facet-tools"><small>可多选</small><button class="btn ghost small" @click="openTagMgr" title="合并/改名/删除标签，规则对今后导入自动生效">标签管理</button></div>
+          <div class="tag-group" v-for="g in groupedTags" :key="g.name">
+            <div class="tag-group-name">{{ g.name }}</div>
+            <div class="tag-chips">
+              <button class="tag-chip" :class="{on: filters.tags.includes(f.name)}" v-for="f in g.tags" :key="f.name" @click="pickTagView(f.name)" title="点击筛选该标签，可多选">
+                {{ f.name }}<i>{{ f.count }}</i>
+              </button>
+            </div>
+          </div>
           <p v-if="!meta.tags.length" class="facet-empty">暂无数据</p>
         </div>
-        <h4 class="facet-sub">系列</h4>
-        <div class="tag-chips">
-          <button class="tag-chip" :class="{on: filters.series===f.name}" v-for="f in meta.seriesFacets" :key="f.name" @click="pickSeriesView(f.name)" title="点击按此系列筛选片库">
-            {{ f.name }}<i>{{ f.count }}</i>
-          </button>
-          <p v-if="!meta.seriesFacets.length" class="facet-empty">暂无数据</p>
+        <div v-show="facetTab==='series'">
+          <div class="tag-chips">
+            <button class="tag-chip" :class="{on: filters.series===f.name}" v-for="f in meta.seriesFacets" :key="f.name" @click="pickSeriesView(f.name)" title="点击按此系列筛选片库">
+              {{ f.name }}<i>{{ f.count }}</i>
+            </button>
+            <p v-if="!meta.seriesFacets.length" class="facet-empty">暂无数据</p>
+          </div>
         </div>
       </template>
     </div>
@@ -533,11 +543,19 @@
               <span class="tm-name">{{ t.name }}</span>
               <i class="tm-count">{{ t.count }}</i>
               <span class="tm-spacer"></span>
+              <input class="input tm-grp" list="tm-grp-list" :value="tagMgr.groups[t.name] || ''" @change="saveTagGroup([t.name], $event.target.value)" placeholder="分组" title="选择或输入分组名（如：场景、姿势），留空＝未分组">
               <button class="btn ghost small" @click="startRename(t)">改名</button>
               <button class="btn ghost small danger" :disabled="tagMgr.busy" @click="deleteTags([t.name])">删除</button>
             </template>
           </div>
           <div v-if="!meta.tags.length" class="tm-empty">暂无标签</div>
+        </div>
+        <datalist id="tm-grp-list">
+          <option v-for="g in groupNameList" :key="g" :value="g"></option>
+        </datalist>
+        <div class="tm-bar">
+          <input class="input" list="tm-grp-list" v-model.trim="tagMgr.groupBulk" placeholder="分组名（留空＝取消分组）">
+          <button class="btn primary small" :disabled="tagMgr.busy || !tagMgr.sel.length" @click="saveTagGroup(tagMgr.sel, tagMgr.groupBulk)">设组勾选（{{ tagMgr.sel.length }}）</button>
         </div>
         <div class="tm-bar">
           <input class="input" v-model.trim="tagMgr.mergeTarget" placeholder="合并到（留空＝首个勾选项）">
@@ -545,8 +563,8 @@
           <button class="btn ghost small danger" :disabled="tagMgr.busy || !tagMgr.sel.length" @click="deleteTags(tagMgr.sel)">删除勾选</button>
         </div>
         <div class="tm-bar">
-          <input class="input" v-model.trim="tagMgr.addTag" placeholder="新标签名">
-          <button class="btn primary small" :disabled="tagMgr.busy || !tagMgr.addTag" @click="bulkAddTag">加到当前筛选（{{ total }} 部）</button>
+          <input class="input" v-model.trim="tagMgr.addTag" placeholder="新标签名" @keyup.enter="addNewTag">
+          <button class="btn primary small" :disabled="tagMgr.busy || !tagMgr.addTag" @click="addNewTag" title="仅登记到标签页列表，不关联任何影片">添加标签</button>
         </div>
         <div class="tm-rules" v-if="meta.tagRules && meta.tagRules.length">
           <b>导入规则</b>

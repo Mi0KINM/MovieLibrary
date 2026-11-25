@@ -58,12 +58,13 @@ const app = createApp({
   data() {
     return {
       movies: [], total: 0, page: 1, pageSize: 48, loading: false,
-      meta: { tags: [], years: [], series: [], seriesFacets: [], labelFacets: [], actors: [], stats: { total: 0, avg: 0, thisYear: 0 } },
+      meta: { tags: [], years: [], series: [], seriesFacets: [], labelFacets: [], actors: [], tagGroups: {}, stats: { total: 0, avg: 0, thisYear: 0 } },
       filters: { q: '', tags: [], series: '', cast: '', label: '', minRate: 0, year: '', sort: 'added' },
       section: 'library',
+      facetTab: 'tags',
       facetFocus: '',
       tagPicker: { open: false, q: '' },
-      tagMgr: { open: false, sel: [], editing: null, editValue: '', mergeTarget: '', addTag: '', busy: false },
+      tagMgr: { open: false, sel: [], editing: null, editValue: '', mergeTarget: '', addTag: '', groups: {}, groupBulk: '', busy: false },
       view: localStorage.getItem('mv-view') || 'grid',
       detail: null,
       modal: {
@@ -86,6 +87,21 @@ const app = createApp({
     },
     facetTitle() {
       return { actors: '演员', tags: '分类', companies: '厂牌' }[this.section] || '';
+    },
+    groupNameList() {
+      return [...new Set(Object.values(this.meta.tagGroups || {}))];
+    },
+    groupedTags() {
+      const gm = this.meta.tagGroups || {};
+      const order = [];
+      const map = {};
+      for (const t of this.meta.tags) {
+        const g = gm[t.name] || '未分组';
+        if (!map[g]) { map[g] = []; order.push(g); }
+        map[g].push(t);
+      }
+      order.sort((a, b) => (a === '未分组') - (b === '未分组'));
+      return order.map(name => ({ name, tags: map[name] }));
     },
     pickerTags() {
       const q = this.tagPicker.q.toLowerCase();
@@ -176,7 +192,7 @@ const app = createApp({
       clearTimeout(this.searchTimer);
       this.searchTimer = setTimeout(() => this.reload(), 300);
     },
-    setSection(s) { this.section = s; },
+    setSection(s) { this.section = s; if (s === 'tags') this.facetTab = 'tags'; },
     pickFacet(name) {
       this.filters.cast = name;
       this.section = 'library';
@@ -206,7 +222,18 @@ const app = createApp({
       this.section = 'library';
       this.reload();
     },
-    openTagMgr() { this.tagMgr = { open: true, sel: [], editing: null, editValue: '', mergeTarget: '', addTag: '', busy: false }; },
+    openTagMgr() { this.tagMgr = { open: true, sel: [], editing: null, editValue: '', mergeTarget: '', addTag: '', groups: Object.assign({}, this.meta.tagGroups || {}), groupBulk: '', busy: false }; },
+    async saveTagGroup(tags, grp) {
+      grp = (grp || '').trim();
+      this.tagMgr.busy = true;
+      try {
+        await api('/api/tags/group', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tags, grp }) });
+        tags.forEach(t => { if (grp) this.tagMgr.groups[t] = grp; else delete this.tagMgr.groups[t]; });
+        await this.loadMeta();
+        this.showToast(grp ? `已设组「${grp}」` : '已取消分组');
+      } catch (e) { this.showToast(e.message); }
+      this.tagMgr.busy = false;
+    },
     toggleTagSel(t) {
       const i = this.tagMgr.sel.indexOf(t);
       if (i >= 0) this.tagMgr.sel.splice(i, 1); else this.tagMgr.sel.push(t);
@@ -248,14 +275,13 @@ const app = createApp({
       } catch (e) { this.showToast(e.message); }
       this.tagMgr.busy = false;
     },
-    async bulkAddTag() {
-      const body = { tag: this.tagMgr.addTag, q: this.filters.q || null, tags: this.filters.tags, series: this.filters.series || null, cast: this.filters.cast || null, label: this.filters.label || null, minRate: this.filters.minRate > 0 ? this.filters.minRate : null, year: this.filters.year ? Number(this.filters.year) : null };
+    async addNewTag() {
       this.tagMgr.busy = true;
       try {
-        const r = await api('/api/tags/bulk-add', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        await api('/api/tags/add', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tag: this.tagMgr.addTag }) });
         this.tagMgr.addTag = '';
-        await Promise.all([this.loadMeta(), this.reload()]);
-        this.showToast(`已加到 ${r.added} 部`);
+        await this.loadMeta();
+        this.showToast('已添加到标签页');
       } catch (e) { this.showToast(e.message); }
       this.tagMgr.busy = false;
     },

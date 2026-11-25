@@ -170,7 +170,11 @@ public static class Api
             using var conn = db.Open();
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
-                SELECT tag, COUNT(*) AS n FROM movie_tags GROUP BY tag ORDER BY n DESC, tag;
+                SELECT name, n FROM (
+                    SELECT tag AS name, COUNT(*) AS n FROM movie_tags GROUP BY tag
+                    UNION
+                    SELECT name, (SELECT COUNT(*) FROM movie_tags mt WHERE mt.tag = tags.name) AS n FROM tags
+                ) ORDER BY n DESC, name;
                 """;
             var tags = new List<object>();
             using (var r = cmd.ExecuteReader())
@@ -218,7 +222,11 @@ public static class Api
             var tagRules = new List<object>();
             using (var r = cmd.ExecuteReader())
                 while (r.Read()) tagRules.Add(new { source = r.GetString(0), target = r.GetString(1) });
-            return Results.Ok(new { tags, years, series, seriesFacets, labelFacets, actors, tagRules, stats = new { total, avg = Math.Round(avg, 2), thisYear } });
+            cmd.CommandText = "SELECT tag, grp FROM tag_group WHERE grp <> ''";
+            var tagGroups = new Dictionary<string, string>();
+            using (var r = cmd.ExecuteReader())
+                while (r.Read()) tagGroups[r.GetString(0)] = r.GetString(1);
+            return Results.Ok(new { tags, years, series, seriesFacets, labelFacets, actors, tagRules, tagGroups, stats = new { total, avg = Math.Round(avg, 2), thisYear } });
         });
 
         app.MapPost("/api/tags/rename", (TagRenameInput input) =>
@@ -250,6 +258,14 @@ public static class Api
                 del.CommandText = "DELETE FROM movie_tags WHERE tag=$t";
                 del.Parameters.AddWithValue("$t", t);
                 del.ExecuteNonQuery();
+                using var delGrp = conn.CreateCommand();
+                delGrp.CommandText = "DELETE FROM tag_group WHERE tag=$t";
+                delGrp.Parameters.AddWithValue("$t", t);
+                delGrp.ExecuteNonQuery();
+                using var delReg = conn.CreateCommand();
+                delReg.CommandText = "DELETE FROM tags WHERE name=$t";
+                delReg.Parameters.AddWithValue("$t", t);
+                delReg.ExecuteNonQuery();
                 using var rule = conn.CreateCommand();
                 rule.CommandText = "INSERT OR REPLACE INTO tag_rules(source,target) VALUES($t,'')";
                 rule.Parameters.AddWithValue("$t", t);
@@ -262,18 +278,40 @@ public static class Api
             return Results.Ok(new { ok = true });
         });
 
-        app.MapPost("/api/tags/bulk-add", (TagBulkAddInput input) =>
+        app.MapPost("/api/tags/add", (TagAddInput input) =>
         {
             var tag = input.Tag?.Trim() ?? "";
             if (tag.Length == 0) return Results.BadRequest("标签名不能为空");
-            var (whereSql, pars) = BuildMovieFilter(input.Q, input.Tags, input.Series, input.Cast, input.Label, input.MinRate, input.Year);
             using var conn = db.Open();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = $"INSERT OR IGNORE INTO movie_tags(movie_id,tag) SELECT m.id,$tag FROM movies m {whereSql}";
-            cmd.Parameters.AddWithValue("$tag", tag);
-            foreach (var p in pars) cmd.Parameters.Add(new SqliteParameter(p.ParameterName, p.Value));
-            var n = cmd.ExecuteNonQuery();
-            return Results.Ok(new { added = n });
+            cmd.CommandText = "INSERT OR IGNORE INTO tags(name) VALUES($t)";
+            cmd.Parameters.AddWithValue("$t", tag);
+            cmd.ExecuteNonQuery();
+            return Results.Ok(new { ok = true });
+        });
+
+        app.MapPost("/api/tags/group", (TagGroupInput input) =>
+        {
+            var grp = input.Grp?.Trim() ?? "";
+            using var conn = db.Open();
+            foreach (var raw in input.Tags ?? [])
+            {
+                var t = raw.Trim();
+                if (t.Length == 0) continue;
+                using var cmd = conn.CreateCommand();
+                if (grp.Length == 0)
+                {
+                    cmd.CommandText = "DELETE FROM tag_group WHERE tag=$t";
+                }
+                else
+                {
+                    cmd.CommandText = "INSERT INTO tag_group(tag,grp) VALUES($t,$g) ON CONFLICT(tag) DO UPDATE SET grp=$g";
+                    cmd.Parameters.AddWithValue("$g", grp);
+                }
+                cmd.Parameters.AddWithValue("$t", t);
+                cmd.ExecuteNonQuery();
+            }
+            return Results.Ok(new { ok = true });
         });
 
         app.MapPost("/api/movies/{id:int}/poster", async (int id, HttpRequest request) =>
@@ -1153,6 +1191,10 @@ public static class Api
             ins.Parameters.AddWithValue("$id", movieId);
             ins.Parameters.AddWithValue("$tag", tag);
             ins.ExecuteNonQuery();
+            using var reg = conn.CreateCommand();
+            reg.CommandText = "INSERT OR IGNORE INTO tags(name) VALUES($tag)";
+            reg.Parameters.AddWithValue("$tag", tag);
+            reg.ExecuteNonQuery();
         }
     }
 
@@ -1219,6 +1261,16 @@ public static class Api
             del.CommandText = "DELETE FROM movie_tags WHERE tag=$s";
             del.Parameters.AddWithValue("$s", s);
             del.ExecuteNonQuery();
+            using var mvGrp = conn.CreateCommand();
+            mvGrp.CommandText = "INSERT OR IGNORE INTO tag_group(tag,grp) SELECT $t,grp FROM tag_group WHERE tag=$s; DELETE FROM tag_group WHERE tag=$s";
+            mvGrp.Parameters.AddWithValue("$t", target);
+            mvGrp.Parameters.AddWithValue("$s", s);
+            mvGrp.ExecuteNonQuery();
+            using var mvReg = conn.CreateCommand();
+            mvReg.CommandText = "INSERT OR IGNORE INTO tags(name) SELECT $t FROM tags WHERE name=$s; DELETE FROM tags WHERE name=$s";
+            mvReg.Parameters.AddWithValue("$t", target);
+            mvReg.Parameters.AddWithValue("$s", s);
+            mvReg.ExecuteNonQuery();
             using var rule = conn.CreateCommand();
             rule.CommandText = "INSERT OR REPLACE INTO tag_rules(source,target) VALUES($s,$t)";
             rule.Parameters.AddWithValue("$t", target);
