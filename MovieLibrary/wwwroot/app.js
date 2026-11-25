@@ -208,6 +208,18 @@ const app = createApp({
       this.facetFocus = name;
       this.setSection(section);
     },
+    goCast(name) {
+      this.detail = null;
+      this.filters.cast = name;
+      this.section = 'library';
+      this.reload();
+    },
+    goLabel(name) {
+      this.detail = null;
+      this.filters.label = name;
+      this.section = 'library';
+      this.reload();
+    },
     toggleTag(t) {
       const i = this.filters.tags.indexOf(t);
       if (i >= 0) this.filters.tags.splice(i, 1); else this.filters.tags.push(t);

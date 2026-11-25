@@ -238,12 +238,12 @@
             <div class="dsub" v-if="detail.code">{{ detail.title }}</div>
             <div class="drow" v-if="detail.originalTitle && detail.originalTitle !== detail.title"><span class="k">原题</span><span class="v">{{ detail.originalTitle }}</span></div>
             <div class="dgrid">
-              <div class="drow" v-if="detail.cast"><span class="k">主演</span><span class="v"><a @click="goFacet('actors', detail.cast)" title="查看演员页">{{ detail.cast }}</a></span></div>
+              <div class="drow" v-if="detail.cast"><span class="k">主演</span><span class="v"><a @click="goCast(detail.cast)" title="按此演员筛选片库">{{ detail.cast }}</a></span></div>
               <div class="drow"><span class="k">导演</span><span class="v">{{ detail.director || '—' }}</span></div>
               <div class="drow" v-if="detail.duration"><span class="k">时长</span><span class="v">{{ detail.duration }} 分钟</span></div>
               <div class="drow" v-if="detail.releaseDate"><span class="k">发行日</span><span class="v">{{ detail.releaseDate }}</span></div>
               <div class="drow" v-if="detail.company"><span class="k">公司</span><span class="v">{{ detail.company }}</span></div>
-              <div class="drow" v-if="detail.label"><span class="k">厂牌</span><span class="v"><a @click="goFacet('companies', detail.label)" title="查看厂牌页">{{ detail.label }}</a></span></div>
+              <div class="drow" v-if="detail.label"><span class="k">厂牌</span><span class="v"><a @click="goLabel(detail.label)" title="按此厂牌筛选片库">{{ detail.label }}</a></span></div>
               <div class="drow" v-if="detail.series"><span class="k">系列</span><span class="v"><a @click="setSeries(detail.series);detail=null" title="按系列筛选">{{ detail.series }}</a></span></div>
               <div class="drow" v-if="detail.source"><span class="k">来源</span><span class="v">{{ detail.source }}</span></div>
             </div>
