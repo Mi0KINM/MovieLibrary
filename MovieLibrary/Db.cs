@@ -26,8 +26,15 @@ public sealed class Db
                 cast TEXT NOT NULL DEFAULT '',
                 company TEXT NOT NULL DEFAULT '',
                 series TEXT NOT NULL DEFAULT '',
+                original_title TEXT NOT NULL DEFAULT '',
+                label TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '',
+                code TEXT NOT NULL DEFAULT '',
+                release_date TEXT NOT NULL DEFAULT '',
+                duration INTEGER NOT NULL DEFAULT 0,
                 rating REAL NOT NULL DEFAULT 0,
                 review TEXT NOT NULL DEFAULT '',
+                comment TEXT NOT NULL DEFAULT '',
                 poster TEXT NOT NULL DEFAULT '',
                 thumb TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
@@ -43,7 +50,12 @@ public sealed class Db
                 kind TEXT NOT NULL,
                 path TEXT NOT NULL,
                 note TEXT NOT NULL DEFAULT '',
+                source_url TEXT NOT NULL DEFAULT '',
                 sort INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS settings(
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_movies_year ON movies(year);
             CREATE INDEX IF NOT EXISTS idx_movies_rating ON movies(rating);
@@ -55,13 +67,30 @@ public sealed class Db
         var cols = new HashSet<string>();
         using (var r = info.ExecuteReader())
             while (r.Read()) cols.Add(r.GetString(1));
-        foreach (var name in new[] { "cast", "company", "series" })
+        foreach (var name in new[] { "cast", "company", "series", "code", "release_date", "original_title", "label", "source", "comment" })
             if (!cols.Contains(name))
             {
                 using var alter = conn.CreateCommand();
                 alter.CommandText = $"ALTER TABLE movies ADD COLUMN {name} TEXT NOT NULL DEFAULT ''";
                 alter.ExecuteNonQuery();
             }
+        if (!cols.Contains("duration"))
+        {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE movies ADD COLUMN duration INTEGER NOT NULL DEFAULT 0";
+            alter.ExecuteNonQuery();
+        }
+        using var attInfo = conn.CreateCommand();
+        attInfo.CommandText = "PRAGMA table_info(attachments)";
+        var attCols = new HashSet<string>();
+        using (var r = attInfo.ExecuteReader())
+            while (r.Read()) attCols.Add(r.GetString(1));
+        if (!attCols.Contains("source_url"))
+        {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE attachments ADD COLUMN source_url TEXT NOT NULL DEFAULT ''";
+            alter.ExecuteNonQuery();
+        }
     }
 
     public SqliteConnection Open()
@@ -70,10 +99,30 @@ public sealed class Db
         conn.Open();
         return conn;
     }
+
+    public string GetSetting(string key, string def = "")
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT value FROM settings WHERE key=$k";
+        cmd.Parameters.AddWithValue("$k", key);
+        var v = cmd.ExecuteScalar();
+        return v is null || v is DBNull ? def : (string)v;
+    }
+
+    public void SetSetting(string key, string value)
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "INSERT INTO settings(key,value) VALUES($k,$v) ON CONFLICT(key) DO UPDATE SET value=$v";
+        cmd.Parameters.AddWithValue("$k", key);
+        cmd.Parameters.AddWithValue("$v", value ?? "");
+        cmd.ExecuteNonQuery();
+    }
 }
 
-public record MovieInput(string Title, int? Year, string? Director, string? Cast, string? Company, string? Series, double Rating, string? Review, string[]? Tags, string? Poster);
+public record MovieInput(string Title, int? Year, string? Director, string? Cast, string? Company, string? Series, string? Code, string? ReleaseDate, int? Duration, double Rating, string? Review, string[]? Tags, string? Poster, string? OriginalTitle = null, string? Label = null, string? Source = null, string? Comment = null);
 
-public record AttachmentDto(int Id, int MovieId, string Kind, string Path, int Sort);
+public record AttachmentDto(int Id, int MovieId, string Kind, string Path, int Sort, string SourceUrl = "");
 
-public record MovieDto(int Id, string Title, int? Year, string Director, string Cast, string Company, string Series, double Rating, string Review, string Poster, string Thumb, string[] Tags, string CreatedAt, AttachmentDto[] Attachments);
+public record MovieDto(int Id, string Title, int? Year, string Director, string Cast, string Company, string Series, string Code, string ReleaseDate, int Duration, double Rating, string Review, string Poster, string Thumb, string[] Tags, string CreatedAt, AttachmentDto[] Attachments, string OriginalTitle = "", string Label = "", string Source = "", string Comment = "");

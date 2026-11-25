@@ -3,11 +3,35 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>观影资料库</title>
+<title>AV收藏库</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div id="app" v-cloak>
+  <aside class="sidebar">
+    <button class="side-item" :class="{on: section==='library'}" @click="setSection('library')" title="片库">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></svg>
+      <span>片库</span>
+    </button>
+    <button class="side-item" :class="{on: section==='actors'}" @click="setSection('actors')" title="演员">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+      <span>演员</span>
+    </button>
+    <button class="side-item" :class="{on: section==='tags'}" @click="setSection('tags')" title="分类">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><circle cx="7" cy="7" r="1.5"/></svg>
+      <span>分类</span>
+    </button>
+    <button class="side-item" :class="{on: section==='series'}" @click="setSection('series')" title="系列">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+      <span>系列</span>
+    </button>
+    <div class="side-spacer"></div>
+    <button class="side-item" @click="openScrapeConfig" title="设置">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-2.7 1.1V21a2 2 0 1 1-4 0v-.1A1.6 1.6 0 0 0 7 19.4a1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.6 1.6 0 0 0 3 15H3a2 2 0 1 1 0-4h.1A1.6 1.6 0 0 0 4.6 9a1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.6 1.6 0 0 0 9 4.6V4a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 2.7 1.1l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.6 1.6 0 0 0 19.4 9H21a2 2 0 1 1 0 4z"/></svg>
+      <span>设置</span>
+    </button>
+  </aside>
+  <div class="main-wrap">
   <header class="topbar">
     <div class="brand">
       <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
@@ -15,34 +39,37 @@
         <path d="M2 9h20M7 4v5M12 4v5M17 4v5"/>
         <path d="M10 13l4 2.5-4 2.5z" fill="currentColor" stroke="none"/>
       </svg>
-      <span class="brand-name">观影资料库</span>
+      <span class="brand-name">AV收藏库</span>
     </div>
     <div class="stats" v-if="meta.stats.total > 0">
       <span><b>{{ meta.stats.total }}</b> 部</span>
-      <span class="dot"></span>
-      <span>均分 <b>{{ meta.stats.avg.toFixed(1) }}</b></span>
-      <span class="dot"></span>
-      <span>今年收录 <b>{{ meta.stats.thisYear }}</b> 部</span>
     </div>
     <div class="search">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
       <input v-model="filters.q" @input="onSearch" placeholder="搜索片名 / 导演 / 主演 / 公司 / 系列…">
       <button v-if="filters.q" class="clear-q" @click="filters.q='';reload()">×</button>
     </div>
-    <button class="btn primary" @click="openAdd">
+    <button class="icon-btn top" @click="openImport" title="导入文件夹（封面+预览图）">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 3v10M8 9l4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+    </button>
+    <button class="icon-btn top" @click="openScrape" title="刮削（输入番号自动保存）">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/><circle cx="12" cy="12" r="3.2"/></svg>
+    </button>
+    <button class="icon-btn top primary" @click="openAdd" title="手动输入">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 5v14M5 12h14"/></svg>
-      添加电影
     </button>
   </header>
 
-  <div class="filterbar">
-    <div class="chips">
-      <span class="chip" :class="{on: filters.tag===''}" @click="setTag('')">全部</span>
-      <span class="chip" v-for="t in meta.tags" :key="t.name" :class="{on: filters.tag===t.name}" @click="setTag(t.name)">
-        {{ t.name }}<i>{{ t.count }}</i>
-      </span>
+  <div class="filterbar" v-show="section==='library'">
+    <div class="active-filters">
+      <span class="chip on" v-if="filters.cast" @click="filters.cast='';reload()" title="点击清除演员筛选">演员：{{ filters.cast }} ×</span>
+      <span class="chip on" v-if="filters.tag" @click="setTag(filters.tag)" title="点击清除标签筛选">{{ filters.tag }} ×</span>
     </div>
     <div class="filter-right">
+      <button class="btn ghost small tag-filter-btn" :class="{on: filters.tag}" @click="tagPicker.open=true" title="标签筛选">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><circle cx="7" cy="7" r="1.5"/></svg>
+        标签筛选
+      </button>
       <select v-model.number="filters.minRate" @change="reload()" class="select" title="评分筛选">
         <option :value="0">全部评分</option>
         <option :value="4.5">4.5 星以上</option>
@@ -76,6 +103,7 @@
   </div>
 
   <main class="body">
+    <div v-show="section==='library'">
     <div v-if="!loading && movies.length===0" class="empty">
       <svg viewBox="0 0 120 120" fill="none" stroke="currentColor" stroke-width="2.5">
         <circle cx="60" cy="52" r="34"/>
@@ -85,14 +113,14 @@
         <path d="M60 86v14M40 100h40"/>
       </svg>
       <template v-if="hasFilter">
-        <p class="empty-title">没有符合条件的电影</p>
+        <p class="empty-title">没有符合条件的作品</p>
         <p class="empty-sub">试试放宽筛选，或清空搜索关键词</p>
         <button class="btn ghost" @click="clearFilters">清空筛选</button>
       </template>
       <template v-else>
-        <p class="empty-title">资料库还是空的</p>
-        <p class="empty-sub">记录你看过的第一部电影，开始积累你的观影档案</p>
-        <button class="btn primary" @click="openAdd">添加第一部电影</button>
+        <p class="empty-title">收藏库还是空的</p>
+        <p class="empty-sub">导入或添加你的第一部作品，开始建立私人收藏</p>
+        <button class="btn primary" @click="openAdd">添加第一部作品</button>
       </template>
     </div>
 
@@ -105,29 +133,28 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>
           </button>
           <div class="card-rate" v-if="m.rating>0">{{ m.rating.toFixed(1) }}</div>
-          <div class="card-hl" v-if="m.attachments.length" title="精彩瞬间数量">
+          <div class="card-hl" v-if="m.attachments.length" title="剧照数量">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.6"/><path d="M21 15.5l-5-5L5 19"/></svg>
             {{ m.attachments.length }}
           </div>
         </div>
         <div class="card-info">
-          <h3 class="card-title">{{ m.title }}</h3>
+          <h3 class="card-title"><span class="card-code" v-if="m.code">{{ m.code }}</span>{{ m.title }}</h3>
           <p class="card-meta">{{ m.year || '—' }}<template v-if="m.director"> · {{ m.director }}</template></p>
           <star-display :rating="m.rating"></star-display>
           <div class="card-tags" v-if="m.series || m.tags.length">
             <span class="minitag series" v-if="m.series" @click.stop="setSeries(m.series)" title="按系列筛选">{{ m.series }}</span>
             <span class="minitag" v-for="t in m.tags.slice(0,4)" :key="t" @click.stop="setTag(t)">{{ t }}</span>
           </div>
-          <p class="card-review" v-if="m.review">{{ m.review }}</p>
         </div>
       </article>
     </div>
 
     <table v-if="view==='list' && movies.length" class="table">
-      <thead><tr><th>片名</th><th>年份</th><th>导演</th><th>系列</th><th>评分</th><th>标签</th><th>评价</th></tr></thead>
+      <thead><tr><th>片名</th><th>年份</th><th>导演</th><th>系列</th><th>评分</th><th>标签</th><th>剧情简介</th></tr></thead>
       <tbody>
         <tr v-for="m in movies" :key="m.id" @click="openDetail(m)">
-          <td class="t-title">{{ m.title }}<span class="t-hl" v-if="m.attachments.length" title="精彩瞬间数量"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.6"/><path d="M21 15.5l-5-5L5 19"/></svg>{{ m.attachments.length }}</span></td>
+          <td class="t-title">{{ m.title }}<span class="t-hl" v-if="m.attachments.length" title="剧照数量"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.6"/><path d="M21 15.5l-5-5L5 19"/></svg>{{ m.attachments.length }}</span></td>
           <td>{{ m.year || '—' }}</td>
           <td>{{ m.director || '—' }}</td>
           <td><span class="minitag series" v-if="m.series" @click.stop="setSeries(m.series)">{{ m.series }}</span><template v-else>—</template></td>
@@ -143,7 +170,29 @@
       <span v-else class="load-hint">向下滚动加载更多</span>
     </div>
     <p v-if="movies.length && movies.length >= total" class="end-hint">— 已加载全部 {{ total }} 部 —</p>
+    </div>
+    <div v-if="section!=='library'" class="facet-view" :class="{wide: section==='actors'}">
+      <h3 class="facet-title">{{ facetTitle }}</h3>
+      <div v-if="section==='actors'" class="actor-grid">
+        <button class="actor-card" v-for="f in facetItems" :key="f.name" @click="pickFacet(f.name)" title="点击按此演员筛选片库">
+          <div class="actor-cover">
+            <img v-if="f.cover" :src="f.cover" loading="lazy" :alt="f.name">
+            <div v-else class="poster-ph">{{ f.name.charAt(0) }}</div>
+            <span class="actor-count">{{ f.count }} 部</span>
+          </div>
+          <div class="actor-name">{{ f.name }}</div>
+        </button>
+        <p v-if="!facetItems.length" class="facet-empty">暂无数据</p>
+      </div>
+      <div v-else class="facet-list">
+        <button class="facet-row" v-for="f in facetItems" :key="f.name" @click="pickFacet(f.name)" title="点击按此筛选片库">
+          <span class="n">{{ f.name }}</span><i>{{ f.count }}</i>
+        </button>
+        <p v-if="!facetItems.length" class="facet-empty">暂无数据</p>
+      </div>
+    </div>
   </main>
+  </div>
 
   <transition name="fade">
     <div v-if="detail" class="overlay" @click.self="detail=null">
@@ -156,12 +205,19 @@
             <div class="card-rate" v-if="detail.rating>0">{{ detail.rating.toFixed(1) }}</div>
           </div>
           <div class="drawer-rows">
-            <h2>{{ detail.title }}</h2>
-            <div class="drow"><span class="k">年份</span><span class="v">{{ detail.year || '—' }}</span></div>
-            <div class="drow"><span class="k">导演</span><span class="v">{{ detail.director || '—' }}</span></div>
-            <div class="drow" v-if="detail.cast"><span class="k">主演</span><span class="v">{{ detail.cast }}</span></div>
-            <div class="drow" v-if="detail.company"><span class="k">公司</span><span class="v">{{ detail.company }}</span></div>
-            <div class="drow" v-if="detail.series"><span class="k">系列</span><span class="v"><a @click="setSeries(detail.series);detail=null" title="按系列筛选">{{ detail.series }}</a></span></div>
+            <h2>{{ detail.code || detail.title }}</h2>
+            <div class="dsub" v-if="detail.code">{{ detail.title }}</div>
+            <div class="drow" v-if="detail.originalTitle && detail.originalTitle !== detail.title"><span class="k">原题</span><span class="v">{{ detail.originalTitle }}</span></div>
+            <div class="dgrid">
+              <div class="drow" v-if="detail.cast"><span class="k">主演</span><span class="v">{{ detail.cast }}</span></div>
+              <div class="drow"><span class="k">导演</span><span class="v">{{ detail.director || '—' }}</span></div>
+              <div class="drow" v-if="detail.duration"><span class="k">时长</span><span class="v">{{ detail.duration }} 分钟</span></div>
+              <div class="drow" v-if="detail.releaseDate"><span class="k">发行日</span><span class="v">{{ detail.releaseDate }}</span></div>
+              <div class="drow" v-if="detail.company"><span class="k">公司</span><span class="v">{{ detail.company }}</span></div>
+              <div class="drow" v-if="detail.label"><span class="k">厂牌</span><span class="v">{{ detail.label }}</span></div>
+              <div class="drow" v-if="detail.series"><span class="k">系列</span><span class="v"><a @click="setSeries(detail.series);detail=null" title="按系列筛选">{{ detail.series }}</a></span></div>
+              <div class="drow" v-if="detail.source"><span class="k">来源</span><span class="v">{{ detail.source }}</span></div>
+            </div>
             <div class="drow">
               <span class="k">评分</span>
               <span class="v rate">
@@ -178,18 +234,22 @@
             </div>
           </div>
         </div>
+        <div class="drawer-sec drawer-review" v-if="detail.review">
+          <h4>剧情简介</h4>
+          <p>{{ detail.review }}</p>
+        </div>
         <div class="drawer-sec drawer-highlights">
           <div class="hl-head">
-            <h4>精彩瞬间<i v-if="detail.attachments.length">{{ detail.attachments.length }}</i></h4>
+            <h4>剧照<i v-if="detail.attachments.length">{{ detail.attachments.length }}</i></h4>
           </div>
           <div class="hl-grid" :class="{drop: dropIndex!==null}" @dragover.prevent @drop.prevent="onHighlightDrop">
             <div class="hl-cell" v-for="(a,i) in detail.attachments" :key="a.id"
                  draggable="true" :class="{dragging: dragIndex===i, droptarget: dropIndex===i && dragIndex!==i}"
                  @dragstart="onThumbDragStart(i)" @dragover.prevent="onThumbDragOver(i)" @drop.prevent.stop="onThumbDrop(i, $event)"
                  @dragend="dragIndex=null;dropIndex=null" @click="openLightbox(i)" title="点击查看大图">
-              <img :src="a.path" :alt="'精彩瞬间'" loading="lazy">
+              <img :src="a.path" :alt="'剧照'" loading="lazy">
               <span class="gif-tag" v-if="a.kind==='gif'">GIF</span>
-              <button class="hl-del" title="删除这张精彩瞬间" @click.stop="removeAttachment(a)">×</button>
+              <button class="hl-del" title="删除这张剧照" @click.stop="removeAttachment(a)">×</button>
             </div>
             <button class="hl-up" :disabled="hlBusy" @click="$refs.hlInput.click()">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M5 12h14"/></svg>
@@ -198,9 +258,9 @@
             <input ref="hlInput" type="file" accept=".jpg,.jpeg,.png,.webp,.gif,.bmp" multiple hidden :disabled="hlBusy" @change="onHighlightFiles">
           </div>
         </div>
-        <div class="drawer-sec drawer-review" v-if="detail.review">
-          <h4>我的评价</h4>
-          <p>{{ detail.review }}</p>
+        <div class="drawer-sec drawer-comment" v-if="detail.comment">
+          <h4>我的点评</h4>
+          <p>{{ detail.comment }}</p>
         </div>
         <div class="drawer-actions">
           <button class="icon-btn edit" title="编辑" @click="openEdit(detail)">
@@ -222,13 +282,13 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M15 5l-7 7 7 7"/></svg>
         </button>
         <div class="lb-media">
-          <img :src="currentAttachment.path" alt="精彩瞬间">
+          <img :src="currentAttachment.path" alt="剧照">
         </div>
         <button class="lb-nav next" v-if="detail && lightbox.index < detail.attachments.length-1" @click="lbStep(1)" title="下一张（→）">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M9 5l7 7-7 7"/></svg>
         </button>
         <div class="lb-bar">
-          <span class="lb-count">{{ lightbox.index+1 }} / {{ detail.attachments.length }}<i v-if="currentAttachment.kind==='gif'">GIF</i></span>
+          <span class="lb-count"><b>{{ lightbox.index+1 }}</b><em>/</em>{{ detail.attachments.length }}<i v-if="currentAttachment.kind==='gif'">GIF</i></span>
         </div>
       </div>
     </div>
@@ -237,10 +297,37 @@
   <transition name="fade">
     <div v-if="modal.open" class="overlay" @click.self="closeModal">
       <div class="modal">
-        <h3>{{ modal.mode==='add' ? '添加电影' : '编辑电影' }}</h3>
+        <h3>{{ modal.mode==='scrape' ? '刮削作品' : modal.mode==='add' ? '手动输入' : '编辑作品' }}</h3>
+        <div class="scrape">
+          <div class="scrape-input">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/><circle cx="12" cy="12" r="3.2"/></svg>
+            <input ref="scrapeInput" v-model.trim="scrape.code" placeholder="输入番号在线刮削，如 SSNI-111" @keyup.enter="doScrape" :disabled="scrape.busy || saving">
+            <button class="btn primary small" :disabled="scrape.busy || saving || !scrape.code" @click="doScrape">
+              {{ scrape.busy ? '刮削中…' : saving ? '保存中…' : '从 OpenAver 获取' }}
+            </button>
+            <button class="scrape-cfg" title="配置 OpenAver 连接" @click="openScrapeConfig">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-2.7 1.1V21a2 2 0 1 1-4 0v-.1A1.6 1.6 0 0 0 7 19.4a1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.6 1.6 0 0 0 3 15H3a2 2 0 1 1 0-4h.1A1.6 1.6 0 0 0 4.6 9a1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.6 1.6 0 0 0 9 4.6V4a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 2.7 1.1l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.6 1.6 0 0 0 19.4 9H21a2 2 0 1 1 0 4z"/></svg>
+            </button>
+          </div>
+          <div class="scrape-result" v-if="scrape.done">
+            <template v-if="scrape.found">
+              <span class="ok">✓ 已匹配《{{ scrape.title }}》<i v-if="scrape.sourceUrl"> · <a :href="scrape.sourceUrl" target="_blank" rel="noopener">来源</a></i></span>
+              <label class="scrape-samples" v-if="scrape.sampleCount>0 && modal.mode!=='scrape'" title="保存后自动下载这些预览图作为剧照">
+                <input type="checkbox" v-model="scrape.wantSamples"> 同时下载 {{ scrape.sampleCount }} 张剧照
+              </label>
+              <span class="scrape-auto" v-if="modal.mode==='scrape' && scrape.found">{{ saving ? '自动保存中…' : '匹配后自动保存' }}</span>
+            </template>
+            <span class="err" v-else>{{ scrape.message }}</span>
+          </div>
+        </div>
+        <template v-if="modal.mode!=='scrape'">
         <div class="field">
           <label>片名 <i>*</i></label>
           <input v-model.trim="modal.form.title" placeholder="例如：星际穿越" ref="titleInput" @keyup.enter="saveMovie">
+        </div>
+        <div class="field">
+          <label>原题</label>
+          <input v-model.trim="modal.form.originalTitle" placeholder="日文原题（刮削自动填充）">
         </div>
         <div class="field-row">
           <div class="field">
@@ -265,6 +352,30 @@
             <label>系列</label>
             <input v-model.trim="modal.form.series" list="series-options" placeholder="如：漫威宇宙">
           </div>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label>番号</label>
+            <input v-model.trim="modal.form.code" placeholder="如：SSIS-123">
+          </div>
+          <div class="field">
+            <label>发行日</label>
+            <input v-model.trim="modal.form.releaseDate" placeholder="2024-01-01">
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label>厂牌</label>
+            <input v-model.trim="modal.form.label" placeholder="レーベル（刮削自动填充）">
+          </div>
+          <div class="field">
+            <label>来源</label>
+            <input v-model.trim="modal.form.source" placeholder="javbus / javdb 等">
+          </div>
+        </div>
+        <div class="field">
+          <label>时长（分钟）</label>
+          <input v-model="modal.form.duration" type="number" min="0" placeholder="120">
         </div>
         <datalist id="series-options">
           <option v-for="s in meta.series" :value="s"></option>
@@ -301,14 +412,86 @@
           </div>
         </div>
         <div class="field">
-          <label>评价</label>
-          <textarea v-model="modal.form.review" rows="4" placeholder="写点观后感…"></textarea>
+          <label>剧情简介</label>
+          <textarea v-model="modal.form.review" rows="4" placeholder="剧情简介…"></textarea>
         </div>
-        <div class="modal-btns">
+        <div class="field">
+          <label>我的点评</label>
+          <textarea v-model="modal.form.comment" rows="3" placeholder="写点自己的看法…"></textarea>
+        </div>
+        </template>
+        <div class="modal-btns" v-if="modal.mode!=='scrape'">
           <button class="btn ghost" @click="closeModal">取消</button>
           <button class="btn primary" :disabled="saving || !modal.form.title" @click="saveMovie">
             {{ saving ? '保存中…' : '保存' }}
           </button>
+        </div>
+        <div class="modal-btns" v-else>
+          <button class="btn ghost" :disabled="saving" @click="closeModal">关闭</button>
+        </div>
+      </div>
+    </div>
+  </transition>
+
+  <transition name="fade">
+    <div v-if="imp.open" class="overlay" @click.self="imp.open=false">
+      <div class="modal imp-modal">
+        <h3>文件夹批量导入</h3>
+        <p class="imp-hint">每个子文件夹 = 一部作品：优先读取 NFO 元数据（番号 / 标题 / 发行日 / 时长 / 演员 / 片商 / 系列 / 标签 / 简介），无 NFO 时用文件夹名识别番号；cover / -poster 作封面，extrafanart/（或其余图片）作预览图。仅导入图片与元数据，不涉及视频。</p>
+        <div class="imp-row">
+          <input v-model.trim="imp.root" placeholder="例如 D:\收藏\作品合集" @keyup.enter="scanImport">
+          <button class="btn ghost" :disabled="imp.busy || !imp.root" @click="scanImport">扫描</button>
+        </div>
+        <div class="imp-list" v-if="imp.items.length">
+          <label class="imp-item" v-for="it in imp.items" :key="it.folder">
+            <input type="checkbox" v-model="it.pick">
+            <span class="t">
+              <b v-if="it.code" class="imp-code">{{ it.code }}</b>{{ it.title }}<span v-if="it.hasNfo" class="imp-nfo" title="检测到 NFO 元数据，将自动填充字段">NFO</span>
+            </span>
+            <span class="m">封面 {{ it.cover || '—' }} · 预览 {{ it.previews }} 张</span>
+          </label>
+        </div>
+        <p class="imp-empty" v-else-if="imp.scanned">{{ imp.msg }}</p>
+        <div class="modal-btns">
+          <button class="btn ghost" @click="imp.open=false">取消</button>
+          <button class="btn primary" :disabled="imp.busy || !imp.items.some(i => i.pick)" @click="runImport">
+            {{ imp.busy ? '导入中…' : '导入所选' }}
+          </button>
+        </div>
+      </div>
+    </div>
+  </transition>
+
+  <transition name="fade">
+    <div v-if="scrapeCfg.open" class="overlay" @click.self="scrapeCfg.open=false">
+      <div class="modal cfg-modal">
+        <h3>OpenAver 连接配置</h3>
+        <p class="imp-hint">打开 OpenAver 桌面应用 → 进入「设置 / Settings → AI API」页，复制其中显示的服务地址（含端口）填入下方。保存时会自动测试连接。留空则关闭在线刮削。</p>
+        <div class="field">
+          <label>服务地址</label>
+          <input v-model.trim="scrapeCfg.baseUrl" placeholder="http://127.0.0.1:8000" @keyup.enter="saveScrapeConfig">
+        </div>
+        <p class="cfg-msg" :class="scrapeCfg.ok===false ? 'err' : 'ok'" v-if="scrapeCfg.msg">{{ scrapeCfg.msg }}</p>
+        <div class="modal-btns">
+          <button class="btn ghost" @click="scrapeCfg.open=false">取消</button>
+          <button class="btn primary" :disabled="scrapeCfg.busy" @click="saveScrapeConfig">{{ scrapeCfg.busy ? '测试中…' : '保存并测试' }}</button>
+        </div>
+      </div>
+    </div>
+  </transition>
+
+  <transition name="fade">
+    <div v-if="tagPicker.open" class="overlay" @click.self="tagPicker.open=false">
+      <div class="modal tag-modal">
+        <h3>标签筛选</h3>
+        <div class="chips picker">
+          <span class="chip" :class="{on: !filters.tag}" @click="pickTagPicker('')">全部</span>
+          <span class="chip" v-for="t in meta.tags" :key="t.name" :class="{on: filters.tag===t.name}" @click="pickTagPicker(t.name)">
+            {{ t.name }}<i>{{ t.count }}</i>
+          </span>
+        </div>
+        <div class="modal-btns">
+          <button class="btn ghost" @click="tagPicker.open=false">关闭</button>
         </div>
       </div>
     </div>

@@ -13,7 +13,7 @@ public sealed class MainForm : Form
     {
         _url = url;
         _dataDir = dataDir;
-        Text = "观影资料库";
+        Text = "AV收藏库";
         var wa = Screen.PrimaryScreen.WorkingArea;
         Width = (int)(wa.Width * 0.8);
         Height = (int)(wa.Height * 0.82);

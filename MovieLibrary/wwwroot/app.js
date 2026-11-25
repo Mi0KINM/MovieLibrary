@@ -38,8 +38,16 @@ async function api(url, options) {
   const res = await fetch(url, options);
   if (!res.ok) {
     let msg = `请求失败 (${res.status})`;
-    try { const t = await res.text(); if (t && t.length < 200) msg = t.replace(/"/g, ''); } catch {}
-    throw new Error(msg);
+    let data = null;
+    try {
+      const t = await res.text();
+      if (t && t.length < 200) msg = t.replace(/"/g, '');
+      data = JSON.parse(t);
+    } catch {}
+    const e = new Error(msg);
+    e.status = res.status;
+    e.data = data;
+    throw e;
   }
   const text = await res.text();
   return text ? JSON.parse(text) : null;
@@ -50,24 +58,38 @@ const app = createApp({
   data() {
     return {
       movies: [], total: 0, page: 1, pageSize: 48, loading: false,
-      meta: { tags: [], years: [], series: [], stats: { total: 0, avg: 0, thisYear: 0 } },
-      filters: { q: '', tag: '', series: '', minRate: 0, year: '', sort: 'added' },
+      meta: { tags: [], years: [], series: [], seriesFacets: [], actors: [], stats: { total: 0, avg: 0, thisYear: 0 } },
+      filters: { q: '', tag: '', series: '', cast: '', minRate: 0, year: '', sort: 'added' },
+      section: 'library',
+      tagPicker: { open: false },
       view: localStorage.getItem('mv-view') || 'grid',
       detail: null,
       modal: {
         open: false, mode: 'add', editId: null,
-        form: { title: '', year: '', director: '', cast: '', company: '', series: '', rating: 0, tags: [], review: '', posterLink: '' },
+        form: { title: '', year: '', director: '', cast: '', company: '', series: '', originalTitle: '', label: '', source: '', code: '', releaseDate: '', duration: '', rating: 0, tags: [], review: '', comment: '', posterLink: '' },
         poster: '', posterFile: null, posterPreview: ''
       },
       tagInput: '', saving: false,
+      scrape: { code: '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [] },
+      scrapeCfg: { open: false, baseUrl: '', busy: false, ok: null, msg: '' },
       lightbox: { open: false, index: 0 },
       dragIndex: null, dropIndex: null, hlBusy: false,
+      imp: { open: false, busy: false, root: '', items: [], scanned: false, msg: '' },
       toast: null, toastTimer: null, searchTimer: null, observer: null
     };
   },
   computed: {
     hasFilter() {
-      return this.filters.q || this.filters.tag || this.filters.series || this.filters.minRate > 0 || this.filters.year;
+      return this.filters.q || this.filters.tag || this.filters.series || this.filters.cast || this.filters.minRate > 0 || this.filters.year;
+    },
+    facetItems() {
+      if (this.section === 'actors') return this.meta.actors || [];
+      if (this.section === 'tags') return this.meta.tags || [];
+      if (this.section === 'series') return this.meta.seriesFacets || [];
+      return [];
+    },
+    facetTitle() {
+      return { actors: '演员', tags: '分类', series: '系列' }[this.section] || '';
     },
     suggestedTags() {
       return this.meta.tags.map(t => t.name).filter(t => !this.modal.form.tags.includes(t)).slice(0, 8);
@@ -123,6 +145,7 @@ const app = createApp({
       if (this.filters.q) p.set('q', this.filters.q);
       if (this.filters.tag) p.set('tag', this.filters.tag);
       if (this.filters.series) p.set('series', this.filters.series);
+      if (this.filters.cast) p.set('cast', this.filters.cast);
       if (this.filters.minRate > 0) p.set('minRate', this.filters.minRate);
       if (this.filters.year) p.set('year', this.filters.year);
       p.set('sort', this.filters.sort);
@@ -147,8 +170,21 @@ const app = createApp({
     },
     reload() { this.loadMovies(true); },
     onSearch() {
+      if (this.section !== 'library') this.section = 'library';
       clearTimeout(this.searchTimer);
       this.searchTimer = setTimeout(() => this.reload(), 300);
+    },
+    setSection(s) { this.section = s; },
+    pickFacet(name) {
+      if (this.section === 'actors') this.filters.cast = name;
+      else if (this.section === 'tags') this.filters.tag = this.filters.tag === name ? '' : name;
+      else if (this.section === 'series') this.filters.series = this.filters.series === name ? '' : name;
+      this.section = 'library';
+      this.reload();
+    },
+    pickTagPicker(t) {
+      this.setTag(t);
+      this.tagPicker.open = false;
     },
     setTag(t) {
       this.filters.tag = this.filters.tag === t ? '' : t;
@@ -159,17 +195,24 @@ const app = createApp({
       this.reload();
     },
     clearFilters() {
-      this.filters = { q: '', tag: '', series: '', minRate: 0, year: '', sort: this.filters.sort };
+      this.filters = { q: '', tag: '', series: '', cast: '', minRate: 0, year: '', sort: this.filters.sort };
       this.reload();
     },
     openDetail(m) { this.detail = m; },
     blankForm() {
-      return { title: '', year: '', director: '', cast: '', company: '', series: '', rating: 0, tags: [], review: '', posterLink: '' };
+      return { title: '', year: '', director: '', cast: '', company: '', series: '', originalTitle: '', label: '', source: '', code: '', releaseDate: '', duration: '', rating: 0, tags: [], review: '', comment: '', posterLink: '' };
     },
     openAdd() {
       this.modal = { open: true, mode: 'add', editId: null, form: this.blankForm(), poster: '', posterFile: null, posterPreview: '' };
       this.tagInput = '';
+      this.resetScrape('');
       nextTick(() => this.$refs.titleInput?.focus());
+    },
+    openScrape() {
+      this.modal = { open: true, mode: 'scrape', editId: null, form: this.blankForm(), poster: '', posterFile: null, posterPreview: '' };
+      this.tagInput = '';
+      this.resetScrape('');
+      nextTick(() => this.$refs.scrapeInput?.focus());
     },
     openEdit(m) {
       this.modal = {
@@ -177,12 +220,15 @@ const app = createApp({
         form: {
           title: m.title, year: m.year ? String(m.year) : '', director: m.director,
           cast: m.cast, company: m.company, series: m.series,
+          originalTitle: m.originalTitle || '', label: m.label || '', source: m.source || '',
+          code: m.code, releaseDate: m.releaseDate, duration: m.duration ? String(m.duration) : '',
           rating: m.rating, tags: [...m.tags],
-          review: m.review, posterLink: m.poster.startsWith('/posters/') ? '' : m.poster
+          review: m.review, comment: m.comment, posterLink: m.poster.startsWith('/posters/') ? '' : m.poster
         },
         poster: m.poster, posterFile: null, posterPreview: m.thumb || m.poster
       };
       this.tagInput = '';
+      this.resetScrape(m.code || '');
       this.detail = null;
       nextTick(() => this.$refs.titleInput?.focus());
     },
@@ -233,15 +279,39 @@ const app = createApp({
         cast: f.cast,
         company: f.company,
         series: f.series,
+        originalTitle: f.originalTitle,
+        label: f.label,
+        source: f.source,
+        code: f.code,
+        releaseDate: f.releaseDate,
+        duration: f.duration ? parseInt(f.duration, 10) : null,
         rating: f.rating,
         review: f.review,
+        comment: f.comment,
         tags: f.tags,
         poster: this.modal.poster
       };
       try {
         let saved;
-        if (this.modal.mode === 'add') {
-          saved = await api('/api/movies', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        let updatedExisting = false;
+        if (this.modal.mode !== 'edit') {
+          try {
+            saved = await api('/api/movies', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+          } catch (e) {
+            if (e.status === 409 && e.data?.duplicateId) {
+              const old = await api('/api/movies/' + e.data.duplicateId);
+              body.rating = old.rating;
+              body.review = old.review;
+              body.comment = old.comment;
+              body.tags = [...new Set([...(old.tags || []), ...body.tags])];
+              if (old.poster) {
+                this.modal.posterFile = null;
+                if (!body.poster) body.poster = old.poster;
+              }
+              saved = await api('/api/movies/' + e.data.duplicateId, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+              updatedExisting = true;
+            } else throw e;
+          }
         } else {
           saved = await api('/api/movies/' + this.modal.editId, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
         }
@@ -252,8 +322,16 @@ const app = createApp({
           saved.poster = up.poster;
           saved.thumb = up.thumb;
         }
+        let sampleNote = '';
+        if (this.scrape.wantSamples && this.scrape.sampleUrls.length) {
+          try {
+            const sr = await api(`/api/movies/${saved.id}/scrape-samples`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ urls: this.scrape.sampleUrls }) });
+            if (sr.added > 0) sampleNote = `，${sr.added} 张剧照`;
+          } catch (e) { sampleNote = '，剧照下载失败'; }
+        }
         this.modal.open = false;
-        this.showToast(this.modal.mode === 'add' ? `已收录《${saved.title}》` : `已保存《${saved.title}》`);
+        const verb = updatedExisting ? '已更新' : this.modal.mode === 'scrape' ? '已刮削' : this.modal.mode === 'add' ? '已收录' : '已保存';
+        this.showToast(`${verb}《${saved.title}》` + sampleNote);
         await Promise.all([this.reload(), this.loadMeta()]);
         if (this.detail?.id === saved.id) await this.refreshMovie(saved.id);
       } catch (e) {
@@ -309,11 +387,11 @@ const app = createApp({
         list.splice(list.indexOf(a), 1);
         if (!list.length) this.lightbox.open = false;
         else this.lightbox.index = Math.min(this.lightbox.index, list.length - 1);
-        this.showToast('已删除该精彩瞬间', '撤销', async () => {
+        this.showToast('已删除该剧照', '撤销', async () => {
           try {
             await api('/api/attachments/restore', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(deleted) });
             await this.refreshMovie(movieId);
-            this.showToast('已恢复该精彩瞬间');
+            this.showToast('已恢复该剧照');
           } catch (e) { this.showToast(e.message); }
         }, 6000);
       } catch (e) { this.showToast(e.message); }
@@ -332,7 +410,7 @@ const app = createApp({
         }
         if (n) {
           await this.refreshMovie(this.detail.id);
-          this.showToast(`已添加 ${n} 个精彩瞬间`);
+          this.showToast(`已添加 ${n} 个剧照`);
         }
       } catch (e) {
         this.showToast(e.message);
@@ -366,6 +444,127 @@ const app = createApp({
       api(`/api/movies/${this.detail.id}/attachments/reorder`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(list.map(a => a.id)) })
         .then(() => this.refreshMovie(this.detail.id))
         .catch(e => { this.showToast(e.message); this.refreshMovie(this.detail.id); });
+    },
+    openImport() {
+      this.imp = { open: true, busy: false, root: this.imp.root || '', items: [], scanned: false, msg: '' };
+    },
+    async scanImport() {
+      if (this.imp.busy || !this.imp.root) return;
+      this.imp.busy = true;
+      this.imp.scanned = false;
+      this.imp.items = [];
+      try {
+        const r = await api('/api/import/scan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ root: this.imp.root }) });
+        this.imp.items = r.items.map(i => ({ ...i, pick: true }));
+        this.imp.scanned = true;
+        this.imp.msg = this.imp.items.length ? '' : '该目录下没有含图片的子文件夹';
+      } catch (e) {
+        this.imp.scanned = true;
+        this.imp.msg = e.message;
+      } finally {
+        this.imp.busy = false;
+      }
+    },
+    async runImport() {
+      const folders = this.imp.items.filter(i => i.pick).map(i => i.folder);
+      if (this.imp.busy || !folders.length) return;
+      this.imp.busy = true;
+      try {
+        const r = await api('/api/import/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ root: this.imp.root, folders }) });
+        this.imp.open = false;
+        await Promise.all([this.reload(), this.loadMeta()]);
+        const extra = r.errors && r.errors.length ? `，${r.errors.length} 个失败` : '';
+        this.showToast(`已导入 ${r.done} 部作品${extra}`);
+      } catch (e) {
+        this.showToast(e.message);
+      } finally {
+        this.imp.busy = false;
+      }
+    },
+    resetScrape(code) {
+      this.scrape = { code: code || '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [] };
+    },
+    async openScrapeConfig() {
+      this.scrapeCfg = { open: true, baseUrl: '', busy: false, ok: null, msg: '' };
+      try {
+        const r = await api('/api/scrape/config');
+        this.scrapeCfg.baseUrl = r.baseUrl || '';
+      } catch (e) { this.scrapeCfg.msg = e.message; this.scrapeCfg.ok = false; }
+    },
+    async saveScrapeConfig() {
+      if (this.scrapeCfg.busy) return;
+      this.scrapeCfg.busy = true;
+      this.scrapeCfg.msg = '';
+      try {
+        const r = await api('/api/scrape/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ baseUrl: this.scrapeCfg.baseUrl }) });
+        this.scrapeCfg.ok = r.ok;
+        this.scrapeCfg.msg = r.message;
+        this.scrapeCfg.baseUrl = r.baseUrl;
+        if (r.ok && r.baseUrl) setTimeout(() => { this.scrapeCfg.open = false; }, 700);
+      } catch (e) {
+        this.scrapeCfg.ok = false;
+        this.scrapeCfg.msg = e.message;
+      } finally {
+        this.scrapeCfg.busy = false;
+      }
+    },
+    async doScrape() {
+      if (this.scrape.busy || !this.scrape.code) return;
+      this.scrape.busy = true;
+      this.scrape.done = false;
+      this.scrape.found = false;
+      try {
+        const r = await api('/api/scrape/openaver/lookup?code=' + encodeURIComponent(this.scrape.code));
+        this.scrape.done = true;
+        this.scrape.found = !!r.found;
+        if (!r.found) { this.scrape.message = r.message || '未找到'; return; }
+        this.applyScrape(r);
+        if (this.modal.mode === 'scrape') await this.saveMovie();
+      } catch (e) {
+        this.scrape.done = true;
+        this.scrape.found = false;
+        this.scrape.message = e.message;
+      } finally {
+        this.scrape.busy = false;
+      }
+    },
+    applyScrape(r) {
+      const f = this.modal.form;
+      if (r.title) f.title = r.title;
+      if (r.code) f.code = r.code;
+      if (r.year) f.year = String(r.year);
+      if (r.director) f.director = r.director;
+      if (r.cast) f.cast = r.cast;
+      if (r.company) f.company = r.company;
+      if (r.series) f.series = r.series;
+      if (r.originalTitle) f.originalTitle = r.originalTitle;
+      if (r.label) f.label = r.label;
+      if (r.source) f.source = r.source;
+      if (r.releaseDate) f.releaseDate = r.releaseDate;
+      if (r.duration) f.duration = String(r.duration);
+      if (r.review) f.review = r.review;
+      if (r.tags && r.tags.length) for (const t of r.tags) if (!f.tags.includes(t)) f.tags.push(t);
+      this.scrape.title = r.title || f.title;
+      this.scrape.sourceUrl = r.sourceUrl || '';
+      this.scrape.sampleUrls = r.sampleUrls || [];
+      this.scrape.sampleCount = this.scrape.sampleUrls.length;
+      this.scrape.wantSamples = this.scrape.sampleCount > 0;
+      if (r.coverDataUrl) {
+        this.modal.posterPreview = r.coverDataUrl;
+        this.modal.posterFile = this.dataUrlToFile(r.coverDataUrl, 'cover.jpg');
+        this.modal.form.posterLink = '';
+        this.modal.poster = '';
+      }
+    },
+    dataUrlToFile(dataUrl, name) {
+      try {
+        const [meta, b64] = dataUrl.split(',');
+        const mime = (meta.match(/data:(.*?);/) || [])[1] || 'image/jpeg';
+        const bin = atob(b64);
+        const arr = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+        return new File([arr], name, { type: mime });
+      } catch { return null; }
     },
     showToast(text, actionText, action, ms = 3500) {
       clearTimeout(this.toastTimer);

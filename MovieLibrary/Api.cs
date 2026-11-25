@@ -1,7 +1,11 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Net.Http;
 using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using System.Xml.Linq;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -35,7 +39,7 @@ public static class Api
             RequestPath = "/posters"
         });
 
-        app.MapGet("/api/movies", (string? q, string? tag, string? series, double? minRate, int? year, string? sort, int page, int pageSize) =>
+        app.MapGet("/api/movies", (string? q, string? tag, string? series, string? cast, double? minRate, int? year, string? sort, int page, int pageSize) =>
         {
             page = Math.Max(1, page);
             pageSize = Math.Clamp(pageSize, 1, 100);
@@ -52,6 +56,8 @@ public static class Api
                 Add("EXISTS(SELECT 1 FROM movie_tags t WHERE t.movie_id=m.id AND t.tag=$tag)", "$tag", tag);
             if (!string.IsNullOrWhiteSpace(series))
                 Add("m.series = $series", "$series", series);
+            if (!string.IsNullOrWhiteSpace(cast))
+                Add("m.cast LIKE $cast", "$cast", $"%{cast.Trim()}%");
             if (minRate is > 0)
                 Add("m.rating >= $minRate", "$minRate", minRate.Value);
             if (year.HasValue)
@@ -90,6 +96,16 @@ public static class Api
         {
             if (string.IsNullOrWhiteSpace(input.Title)) return Results.BadRequest("片名不能为空");
             using var conn = db.Open();
+            var code = input.Code?.Trim() ?? "";
+            if (code.Length > 0)
+            {
+                using var dup = conn.CreateCommand();
+                dup.CommandText = "SELECT id, title FROM movies WHERE code=$code COLLATE NOCASE LIMIT 1";
+                dup.Parameters.AddWithValue("$code", code);
+                using var rd = dup.ExecuteReader();
+                if (rd.Read())
+                    return Results.Conflict(new { duplicateId = rd.GetInt64(0), title = rd.GetString(1) });
+            }
             using var tx = conn.BeginTransaction();
             var id = InsertMovie(conn, input, null);
             tx.Commit();
@@ -107,7 +123,9 @@ public static class Api
             cmd.CommandText = """
                 UPDATE movies SET title=$title, year=$year, director=$director,
                     cast=$cast, company=$company, series=$series,
-                    rating=$rating, review=$review, poster=$poster, thumb=$thumb WHERE id=$id
+                    original_title=$original_title, label=$label, source=$source,
+                    code=$code, release_date=$release_date, duration=$duration,
+                    rating=$rating, review=$review, comment=$comment, poster=$poster, thumb=$thumb WHERE id=$id
                 """;
             BindInput(cmd, input);
             var newPoster = input.Poster?.Trim() ?? "";
@@ -139,8 +157,8 @@ public static class Api
             using var tx = conn.BeginTransaction();
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
-                INSERT INTO movies(id,title,year,director,cast,company,series,rating,review,poster,thumb,created_at)
-                VALUES($id,$title,$year,$director,$cast,$company,$series,$rating,$review,$poster,$thumb,$created)
+                INSERT INTO movies(id,title,year,director,cast,company,series,original_title,label,source,rating,review,comment,poster,thumb,created_at)
+                VALUES($id,$title,$year,$director,$cast,$company,$series,$original_title,$label,$source,$rating,$review,$comment,$poster,$thumb,$created)
                 """;
             cmd.Parameters.AddWithValue("$id", movie.Id);
             cmd.Parameters.AddWithValue("$title", movie.Title);
@@ -149,8 +167,12 @@ public static class Api
             cmd.Parameters.AddWithValue("$cast", movie.Cast);
             cmd.Parameters.AddWithValue("$company", movie.Company);
             cmd.Parameters.AddWithValue("$series", movie.Series);
+            cmd.Parameters.AddWithValue("$original_title", movie.OriginalTitle);
+            cmd.Parameters.AddWithValue("$label", movie.Label);
+            cmd.Parameters.AddWithValue("$source", movie.Source);
             cmd.Parameters.AddWithValue("$rating", movie.Rating);
             cmd.Parameters.AddWithValue("$review", movie.Review);
+            cmd.Parameters.AddWithValue("$comment", movie.Comment);
             cmd.Parameters.AddWithValue("$poster", movie.Poster);
             cmd.Parameters.AddWithValue("$thumb", movie.Thumb);
             cmd.Parameters.AddWithValue("$created", movie.CreatedAt);
@@ -180,6 +202,26 @@ public static class Api
             var series = new List<string>();
             using (var r = cmd.ExecuteReader())
                 while (r.Read()) series.Add(r.GetString(0));
+            cmd.CommandText = "SELECT series, COUNT(*) AS n FROM movies WHERE series <> '' GROUP BY series ORDER BY n DESC, series COLLATE NOCASE";
+            var seriesFacets = new List<object>();
+            using (var r = cmd.ExecuteReader())
+                while (r.Read()) seriesFacets.Add(new { name = r.GetString(0), count = r.GetInt32(1) });
+            cmd.CommandText = "SELECT m.cast, m.thumb, m.poster FROM movies m WHERE m.cast <> '' ORDER BY m.id DESC";
+            var actorAgg = new Dictionary<string, (int Count, string? Cover)>(StringComparer.OrdinalIgnoreCase);
+            using (var r = cmd.ExecuteReader())
+                while (r.Read())
+                {
+                    var cover = r.IsDBNull(1) ? (r.IsDBNull(2) ? null : r.GetString(2)) : r.GetString(1);
+                    foreach (var part in r.GetString(0).Split('/', '、', ',', '，'))
+                    {
+                        var name = part.Trim();
+                        if (name.Length == 0) continue;
+                        var cur = actorAgg.GetValueOrDefault(name);
+                        actorAgg[name] = (cur.Count + 1, cur.Count == 0 ? cover : cur.Cover);
+                    }
+                }
+            var actors = actorAgg.OrderByDescending(kv => kv.Value.Count).ThenBy(kv => kv.Key, StringComparer.Ordinal)
+                .Select(kv => (object)new { name = kv.Key, count = kv.Value.Count, cover = kv.Value.Cover }).ToList();
             cmd.CommandText = "SELECT COUNT(*), COALESCE(AVG(NULLIF(rating,0)),0) FROM movies";
             long total = 0; double avg = 0;
             using (var r = cmd.ExecuteReader())
@@ -187,7 +229,7 @@ public static class Api
             cmd.CommandText = "SELECT COUNT(*) FROM movies WHERE created_at LIKE $prefix";
             cmd.Parameters.AddWithValue("$prefix", DateTime.Now.Year + "%");
             var thisYear = Convert.ToInt32(cmd.ExecuteScalar());
-            return Results.Ok(new { tags, years, series, stats = new { total, avg = Math.Round(avg, 2), thisYear } });
+            return Results.Ok(new { tags, years, series, seriesFacets, actors, stats = new { total, avg = Math.Round(avg, 2), thisYear } });
         });
 
         app.MapPost("/api/movies/{id:int}/poster", async (int id, HttpRequest request) =>
@@ -314,27 +356,599 @@ public static class Api
             return Results.Ok(GetAttachment(conn, a.Id));
         });
 
+        app.MapPost("/api/import/scan", (ImportScanInput input) =>
+        {
+            var root = input.Root?.Trim() ?? "";
+            if (root.Length == 0 || !Directory.Exists(root)) return Results.BadRequest("目录不存在");
+            var items = new List<object>();
+            foreach (var dir in Directory.EnumerateDirectories(root).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
+            {
+                var imgs = ListImages(dir);
+                var nfo = TryParseNfo(dir);
+                var samples = ListSampleImages(dir);
+                var pool = imgs.Count > 0 ? imgs : samples;
+                if (pool.Count == 0 && nfo is null) continue;
+                var name = Path.GetFileName(dir);
+                var cover = pool.Count > 0 ? PickCoverSmart(dir, pool, nfo) : null;
+                var previews = samples.Count > 0 && imgs.Count > 0
+                    ? samples.Count
+                    : Math.Max(0, pool.Count - (cover is null ? 0 : 1));
+                items.Add(new
+                {
+                    folder = dir,
+                    title = nfo?.Title ?? name,
+                    code = nfo?.Code ?? ParseCode(name),
+                    cover = cover is null ? "" : Path.GetFileName(cover),
+                    previews,
+                    hasNfo = nfo is not null
+                });
+            }
+            return Results.Ok(new { items });
+        });
+
+        app.MapPost("/api/import/run", (ImportRunInput input) =>
+        {
+            var root = input.Root?.Trim() ?? "";
+            if (root.Length == 0 || !Directory.Exists(root)) return Results.BadRequest("目录不存在");
+            var rootFull = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
+            var done = 0;
+            var errors = new List<string>();
+            using var conn = db.Open();
+            foreach (var folder in input.Folders ?? [])
+            {
+                var dir = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar);
+                if (Path.GetDirectoryName(dir)?.Replace('\\', '/') != rootFull.Replace('\\', '/'))
+                {
+                    errors.Add(folder + "：不是扫描根目录的直接子文件夹");
+                    continue;
+                }
+                var imgs = ListImages(dir);
+                var nfo = TryParseNfo(dir);
+                var samples = ListSampleImages(dir);
+                var pool = imgs.Count > 0 ? imgs : samples;
+                if (pool.Count == 0)
+                {
+                    errors.Add(folder + "：没有图片");
+                    continue;
+                }
+                try
+                {
+                    using var tx = conn.BeginTransaction();
+                    var folderName = Path.GetFileName(dir);
+                    var cover = PickCoverSmart(dir, pool, nfo);
+                    var highlights = samples.Count > 0 && imgs.Count > 0
+                        ? samples
+                        : pool.Where(f => f != cover).ToList();
+                    var input2 = new MovieInput(
+                        nfo?.Title ?? folderName,
+                        nfo?.Year,
+                        nfo?.Director,
+                        nfo?.Cast,
+                        nfo?.Company,
+                        nfo?.Series,
+                        nfo?.Code ?? ParseCode(folderName),
+                        nfo?.ReleaseDate,
+                        nfo?.Duration,
+                        0,
+                        nfo?.Plot,
+                        nfo?.Tags,
+                        "",
+                        nfo?.OriginalTitle,
+                        nfo?.Label,
+                        null);
+                    var id = (int)InsertMovie(conn, input2, null);
+                    var movieDir = Path.Combine(postersDir, id.ToString());
+                    Directory.CreateDirectory(movieDir);
+                    var ts = DateTimeOffset.Now.ToUnixTimeMilliseconds();
+                    var coverExt = Path.GetExtension(cover).ToLowerInvariant();
+                    var coverName = $"poster_{ts}{coverExt}";
+                    File.Copy(cover, Path.Combine(movieDir, coverName), true);
+                    string thumbUrl;
+                    try
+                    {
+                        var thumbName = $"thumb_{coverName}";
+                        MakeThumbnail(Path.Combine(movieDir, coverName), Path.Combine(movieDir, thumbName));
+                        thumbUrl = $"/posters/{id}/" + thumbName;
+                    }
+                    catch
+                    {
+                        thumbUrl = $"/posters/{id}/" + coverName;
+                    }
+                    using (var cmd = conn.CreateCommand())
+                    {
+                        cmd.CommandText = "UPDATE movies SET poster=$poster, thumb=$thumb WHERE id=$id";
+                        cmd.Parameters.AddWithValue("$poster", $"/posters/{id}/" + coverName);
+                        cmd.Parameters.AddWithValue("$thumb", thumbUrl);
+                        cmd.Parameters.AddWithValue("$id", id);
+                        cmd.ExecuteNonQuery();
+                    }
+                    var sort = 0;
+                    foreach (var img in highlights.Where(f => f != cover))
+                    {
+                        var ext = Path.GetExtension(img).ToLowerInvariant();
+                        var name = $"hl_{ts}_{sort}{ext}";
+                        File.Copy(img, Path.Combine(movieDir, name), true);
+                        InsertAttachmentRow(conn, new AttachmentDto(0, id, ext == ".gif" ? "gif" : "image", $"/posters/{id}/" + name, sort));
+                        sort++;
+                    }
+                    tx.Commit();
+                    done++;
+                }
+                catch (Exception ex)
+                {
+                    errors.Add(folder + "：" + ex.Message);
+                }
+            }
+            return Results.Ok(new { done, errors });
+        });
+
+        app.MapGet("/api/scrape/config", () =>
+            Results.Ok(new { baseUrl = db.GetSetting(OpenAverKey, "") }));
+
+        app.MapPut("/api/scrape/config", async (ScrapeConfigInput input) =>
+        {
+            var baseUrl = NormalizeBase(input.BaseUrl);
+            db.SetSetting(OpenAverKey, baseUrl);
+            if (baseUrl.Length == 0) return Results.Ok(new { baseUrl, ok = true, message = "已清除，在线刮削已关闭" });
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                var resp = await Http.GetAsync(baseUrl + "/api/capabilities", cts.Token);
+                return resp.IsSuccessStatusCode
+                    ? Results.Ok(new { baseUrl, ok = true, message = "连接成功" })
+                    : Results.Ok(new { baseUrl, ok = false, message = $"OpenAver 返回 {(int)resp.StatusCode}" });
+            }
+            catch (Exception ex)
+            {
+                return Results.Ok(new { baseUrl, ok = false, message = "无法连接：" + RootMsg(ex) });
+            }
+        });
+
+        app.MapGet("/api/scrape/openaver/lookup", async (string? code) =>
+        {
+            var baseUrl = db.GetSetting(OpenAverKey, "");
+            if (baseUrl.Length == 0) return Results.BadRequest("请先配置 OpenAver 地址");
+            var q = code?.Trim() ?? "";
+            if (q.Length < 2) return Results.BadRequest("请输入番号（至少 2 个字符）");
+            JsonElement item;
+            try
+            {
+                var url = $"{baseUrl}/api/search?q={Uri.EscapeDataString(q)}&mode=exact";
+                using var resp = await Http.GetAsync(url);
+                if (!resp.IsSuccessStatusCode)
+                    return Results.Ok(new { found = false, message = $"OpenAver 返回 {(int)resp.StatusCode}" });
+                using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+                var root = doc.RootElement;
+                var success = root.TryGetProperty("success", out var s) && s.ValueKind == JsonValueKind.True;
+                if (!success)
+                {
+                    var err = GetStr(root, "error");
+                    return Results.Ok(new { found = false, message = string.IsNullOrEmpty(err) ? $"未找到「{q}」" : err });
+                }
+                if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array || data.GetArrayLength() == 0)
+                    return Results.Ok(new { found = false, message = $"未找到「{q}」" });
+                item = data[0].Clone();
+            }
+            catch (Exception ex)
+            {
+                return Results.Ok(new { found = false, message = "无法连接 OpenAver：" + RootMsg(ex) });
+            }
+            var m = MapVideo(item);
+            var sampleUrls = m.SampleUrls;
+            // dmm 主源的剧照列表含 CDN 缺号（404）；javbus 源是页面真实列表，按文件名去重合并补缺
+            if (m.Source != "javbus")
+            {
+                try
+                {
+                    using var resp2 = await Http.GetAsync($"{baseUrl}/api/search?q={Uri.EscapeDataString(q)}&mode=exact&source=javbus");
+                    if (resp2.IsSuccessStatusCode)
+                    {
+                        using var doc2 = JsonDocument.Parse(await resp2.Content.ReadAsStringAsync());
+                        var root2 = doc2.RootElement;
+                        if (root2.TryGetProperty("success", out var s2) && s2.ValueKind == JsonValueKind.True
+                            && root2.TryGetProperty("data", out var d2) && d2.ValueKind == JsonValueKind.Array && d2.GetArrayLength() > 0
+                            && d2[0].TryGetProperty("sample_images", out var si2) && si2.ValueKind == JsonValueKind.Array)
+                        {
+                            var seen = new HashSet<string>(sampleUrls.Select(u => u[(u.LastIndexOf('/') + 1)..]), StringComparer.OrdinalIgnoreCase);
+                            var merged = sampleUrls.ToList();
+                            foreach (var e in si2.EnumerateArray())
+                            {
+                                var u = e.GetString();
+                                if (string.IsNullOrEmpty(u) || !u.StartsWith("http")) continue;
+                                if (seen.Add(u[(u.LastIndexOf('/') + 1)..])) merged.Add(u);
+                            }
+                            sampleUrls = merged.ToArray();
+                        }
+                    }
+                }
+                catch { }
+            }
+            // 上游 CDN 缺号（404）任何源都没有；探测过滤后 sampleUrls 只含真实存在的图
+            var probes = sampleUrls.Select(async u =>
+            {
+                try
+                {
+                    using var pr = await Http.GetAsync($"{baseUrl}/api/proxy-image?url={Uri.EscapeDataString(u)}", HttpCompletionOption.ResponseHeadersRead);
+                    return (u, ok: pr.StatusCode != System.Net.HttpStatusCode.NotFound);
+                }
+                catch { return (u, ok: true); }
+            });
+            sampleUrls = (await Task.WhenAll(probes)).Where(r => r.ok).Select(r => r.u).ToArray();
+            var coverDataUrl = m.CoverUrl.Length > 0 ? await TryDownloadDataUrl(baseUrl, m.CoverUrl) : "";
+            return Results.Ok(new
+            {
+                found = true,
+                code = m.Code,
+                title = m.Title,
+                year = m.Year,
+                director = m.Director,
+                cast = m.Cast,
+                company = m.Company,
+                series = m.Series,
+                originalTitle = m.OriginalTitle,
+                label = m.Label,
+                source = m.Source,
+                releaseDate = m.ReleaseDate,
+                duration = m.Duration,
+                review = m.Review,
+                tags = m.Tags,
+                coverDataUrl,
+                sampleUrls,
+                sourceUrl = m.Url
+            });
+        });
+
+        app.MapPost("/api/movies/{id:int}/scrape-samples", async (int id, ScrapeSamplesInput input) =>
+        {
+            var baseUrl = db.GetSetting(OpenAverKey, "");
+            if (baseUrl.Length == 0) return Results.BadRequest("请先配置 OpenAver 地址");
+            using var conn = db.Open();
+            if (GetMovie(conn, id) is null) return Results.NotFound();
+            var urls = (input.Urls ?? []).Where(u => !string.IsNullOrWhiteSpace(u) && u.StartsWith("http")).ToArray();
+            if (urls.Length == 0) return Results.Ok(new { added = 0 });
+            var existing = ReadAttachments(conn, id);
+            var sort = existing.Length;
+            var downloaded = new HashSet<string>(existing.Select(a => a.SourceUrl).Where(s => s.Length > 0), StringComparer.OrdinalIgnoreCase);
+            var dir = Path.Combine(postersDir, id.ToString());
+            Directory.CreateDirectory(dir);
+            // 旧版本下载的附件没有 source_url，靠内容哈希兜底去重
+            var hashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var f in Directory.EnumerateFiles(dir))
+                hashes.Add(Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(File.ReadAllBytes(f))));
+            var added = 0;
+            foreach (var u in urls)
+            {
+                if (!downloaded.Add(u)) continue;
+                try
+                {
+                    var bytes = await Http.GetByteArrayAsync($"{baseUrl}/api/proxy-image?url={Uri.EscapeDataString(u)}");
+                    if (bytes.Length == 0) continue;
+                    if (!hashes.Add(Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(bytes)))) continue;
+                    var ext = ExtFromBytes(bytes);
+                    var name = $"hl_{DateTimeOffset.Now.ToUnixTimeMilliseconds()}_{sort}{ext}";
+                    await File.WriteAllBytesAsync(Path.Combine(dir, name), bytes);
+                    InsertAttachmentRow(conn, new AttachmentDto(0, id, ext == ".gif" ? "gif" : "image", $"/posters/{id}/" + name, sort, u));
+                    sort++;
+                    added++;
+                }
+                catch { }
+            }
+            return Results.Ok(new { added });
+        });
+
         return app;
     }
+
+    private static readonly HashSet<string> ImgExts = new() { ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp" };
+    private static readonly HashSet<string> CoverNames = new() { "cover", "poster", "封面", "folder" };
+
+    private static List<string> ListImages(string dir) =>
+        Directory.EnumerateFiles(dir)
+            .Where(f => ImgExts.Contains(Path.GetExtension(f).ToLowerInvariant()))
+            .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+    private static string PickCover(List<string> imgs) =>
+        imgs.FirstOrDefault(f => CoverNames.Contains(Path.GetFileNameWithoutExtension(f).ToLowerInvariant())) ?? imgs[0];
+
+    private static readonly System.Text.RegularExpressions.Regex CodeRx =
+        new(@"^([A-Za-z]{2,6})-?(\d{2,5})", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static string ParseCode(string folderName)
+    {
+        var m = CodeRx.Match(folderName.Trim());
+        return m.Success ? m.Groups[1].Value.ToUpperInvariant() + "-" + m.Groups[2].Value : "";
+    }
+
+    private sealed record NfoData(
+        string? Title, int? Year, string? Director, string? Cast, string? Company,
+        string? Series, string? Code, string? ReleaseDate, int? Duration, string? Plot,
+        string[] Tags, string? PosterFile, string? OriginalTitle = null, string? Label = null);
+
+    private static readonly string[] SampleDirNames = { "extrafanart", "extrasamples", "samples", "sample", "剧照", "预览" };
+
+    private static List<string> ListSampleImages(string dir)
+    {
+        var list = new List<string>();
+        foreach (var name in SampleDirNames)
+        {
+            var sub = Path.Combine(dir, name);
+            if (!Directory.Exists(sub)) continue;
+            list.AddRange(Directory.EnumerateFiles(sub)
+                .Where(f => ImgExts.Contains(Path.GetExtension(f).ToLowerInvariant())));
+        }
+        return list.OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private static string? FindNfo(string dir)
+    {
+        try
+        {
+            var files = Directory.EnumerateFiles(dir, "*.nfo").ToList();
+            if (files.Count == 0) return null;
+            return files.FirstOrDefault(f => string.Equals(Path.GetFileNameWithoutExtension(f), "movie", StringComparison.OrdinalIgnoreCase))
+                ?? files.OrderBy(f => f, StringComparer.OrdinalIgnoreCase).First();
+        }
+        catch { return null; }
+    }
+
+    private static NfoData? TryParseNfo(string dir)
+    {
+        var path = FindNfo(dir);
+        if (path is null) return null;
+        try
+        {
+            var root = XDocument.Load(path).Root;
+            if (root is null) return null;
+            string? One(string local)
+            {
+                var v = root.DescendantsAndSelf().FirstOrDefault(e => e.Name.LocalName == local)?.Value?.Trim();
+                return string.IsNullOrEmpty(v) ? null : v;
+            }
+            string[] Many(string local) =>
+                root.DescendantsAndSelf().Where(e => e.Name.LocalName == local)
+                    .Select(e => e.Value.Trim()).Where(v => v.Length > 0).Distinct().ToArray();
+            int? ToInt(string? s) => int.TryParse(s, out var n) && n > 0 ? n : null;
+            var actors = root.DescendantsAndSelf().Where(e => e.Name.LocalName == "actor")
+                .Select(a => a.Elements().FirstOrDefault(e => e.Name.LocalName == "name")?.Value?.Trim())
+                .Where(n => !string.IsNullOrEmpty(n)).Distinct().ToArray();
+            var code = One("id") ?? One("uniqueid");
+            var poster = One("poster");
+            return new NfoData(
+                One("title"),
+                ToInt(One("year")),
+                One("director"),
+                actors.Length > 0 ? string.Join(", ", actors) : null,
+                One("studio") ?? One("maker") ?? One("label"),
+                One("series"),
+                code,
+                One("premiered") ?? One("releasedate") ?? One("release"),
+                ToInt(One("runtime")),
+                One("plot") ?? One("outline"),
+                Many("genre").Concat(Many("tag")).Distinct().ToArray(),
+                string.IsNullOrWhiteSpace(poster) ? null : Path.GetFileName(poster.Trim()),
+                One("originaltitle"),
+                One("label"));
+        }
+        catch { return null; }
+    }
+
+    private static string PickCoverSmart(string dir, List<string> pool, NfoData? nfo)
+    {
+        if (nfo?.PosterFile is { Length: > 0 } pf)
+        {
+            var p = Path.Combine(dir, pf);
+            if (File.Exists(p)) return p;
+        }
+        string? BySuffix(string suffix) =>
+            pool.FirstOrDefault(f => Path.GetFileNameWithoutExtension(f).EndsWith(suffix, StringComparison.OrdinalIgnoreCase));
+        return BySuffix("-poster")
+            ?? pool.FirstOrDefault(f => CoverNames.Contains(Path.GetFileNameWithoutExtension(f).ToLowerInvariant()))
+            ?? BySuffix("-fanart")
+            ?? BySuffix("fanart")
+            ?? PickCover(pool);
+    }
+
+    private record ImportScanInput(string? Root);
+    private record ImportRunInput(string? Root, string[]? Folders);
+
+    // ── OpenAver 在线刮削 ────────────────────────────────
+    private const string OpenAverKey = "openaver_base";
+    private record ScrapeConfigInput(string? BaseUrl);
+    private record ScrapeSamplesInput(string[]? Urls);
+
+    // OpenAver 始终在本地回环，必须绕过环境代理（127.0.0.1:2216）否则连不上
+    private static readonly HttpClient Http = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = true })
+    {
+        Timeout = TimeSpan.FromSeconds(60)
+    };
+
+    private sealed record MappedVideo(
+        string Code, string Title, int? Year, string Director, string Cast, string Company,
+        string Series, string ReleaseDate, int? Duration, string Review, string[] Tags,
+        string CoverUrl, string[] SampleUrls, string Url,
+        string OriginalTitle, string Label, string Source);
+
+    private static string NormalizeBase(string? url)
+    {
+        var u = (url ?? "").Trim().TrimEnd('/');
+        if (u.Length == 0) return "";
+        if (!u.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !u.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            u = "http://" + u;
+        return u;
+    }
+
+    private static string RootMsg(Exception ex)
+    {
+        while (ex.InnerException is not null) ex = ex.InnerException;
+        return ex.Message;
+    }
+
+    private static MappedVideo MapVideo(JsonElement v)
+    {
+        string S(params string[] names)
+        {
+            foreach (var n in names) { var s = GetStr(v, n); if (!string.IsNullOrEmpty(s)) return s; }
+            return "";
+        }
+        var code = S("number", "code", "id");
+        var originalTitle = S("original_title", "originalTitle");
+        var title = S("title", "name");
+        if (title.Length == 0) title = originalTitle;
+        // OpenAver 搜索结果的 title 即日文原题（未翻译），无独立 original_title 键
+        if (originalTitle.Length == 0 && title.Any(c => c >= 0x3040 && c <= 0x30FF)) originalTitle = title;
+        var director = S("director");
+        var cast = JoinActors(v);
+        var company = S("maker", "studio", "company");
+        var label = S("label");
+        var source = S("source");
+        var series = S("series");
+        var releaseDate = S("date", "release_date", "releaseDate", "premiered");
+        int? year = null;
+        if (int.TryParse(S("year"), out var yi) && yi > 0) year = yi;
+        else if (releaseDate.Length >= 4 && int.TryParse(releaseDate[..4], out var yr) && yr > 0) year = yr;
+        int? duration = null;
+        if (int.TryParse(ExtractNumber(S("duration", "runtime")), out var di) && di > 0) duration = di;
+        var review = S("_summary", "summary", "plot", "outline", "description");
+        return new MappedVideo(
+            code, title, year, director, cast, company, series, releaseDate, duration, review,
+            GetTags(v), S("cover", "cover_url", "preview_cover_url", "coverUrl"), GetSampleUrls(v),
+            S("url", "detail_url", "source_url"), originalTitle, label, source);
+    }
+
+    private static string? GetStr(JsonElement e, string name)
+    {
+        if (e.ValueKind != JsonValueKind.Object || !e.TryGetProperty(name, out var p)) return null;
+        var s = p.ValueKind switch
+        {
+            JsonValueKind.String => p.GetString(),
+            JsonValueKind.Number => p.GetRawText(),
+            JsonValueKind.True => "true",
+            JsonValueKind.False => "false",
+            _ => null
+        };
+        return string.IsNullOrWhiteSpace(s) ? null : s.Trim();
+    }
+
+    private static string ExtractNumber(string s)
+    {
+        var sb = new StringBuilder();
+        foreach (var ch in s)
+        {
+            if (char.IsDigit(ch)) sb.Append(ch);
+            else if (sb.Length > 0) break;
+        }
+        return sb.ToString();
+    }
+
+    private static readonly char[] ListSep = { ',', '、', '/', ';', '|' };
+
+    private static string JoinActors(JsonElement v)
+    {
+        if (v.ValueKind != JsonValueKind.Object || !v.TryGetProperty("actors", out var a)) return "";
+        var names = new List<string>();
+        if (a.ValueKind == JsonValueKind.Array)
+            foreach (var el in a.EnumerateArray())
+            {
+                if (el.ValueKind == JsonValueKind.String) { var s = el.GetString(); if (!string.IsNullOrWhiteSpace(s)) names.Add(s.Trim()); }
+                else if (el.ValueKind == JsonValueKind.Object)
+                {
+                    var n = GetStr(el, "name") ?? GetStr(el, "actor") ?? GetStr(el, "title");
+                    if (!string.IsNullOrWhiteSpace(n)) names.Add(n);
+                }
+            }
+        else if (a.ValueKind == JsonValueKind.String)
+            names.AddRange((a.GetString() ?? "").Split(ListSep, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+        return string.Join(", ", names.Where(n => n.Length > 0).Distinct());
+    }
+
+    private static string[] GetTags(JsonElement v)
+    {
+        if (v.ValueKind != JsonValueKind.Object || !v.TryGetProperty("tags", out var t)) return [];
+        var list = new List<string>();
+        if (t.ValueKind == JsonValueKind.Array)
+            foreach (var el in t.EnumerateArray())
+            {
+                if (el.ValueKind == JsonValueKind.String) { var s = el.GetString(); if (!string.IsNullOrWhiteSpace(s)) list.Add(s.Trim()); }
+                else if (el.ValueKind == JsonValueKind.Object) { var n = GetStr(el, "name") ?? GetStr(el, "tag"); if (!string.IsNullOrWhiteSpace(n)) list.Add(n); }
+            }
+        else if (t.ValueKind == JsonValueKind.String)
+            list.AddRange((t.GetString() ?? "").Split(ListSep, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+        return list.Where(x => x.Length > 0).Distinct().ToArray();
+    }
+
+    private static string[] GetSampleUrls(JsonElement v)
+    {
+        if (v.ValueKind != JsonValueKind.Object) return [];
+        foreach (var key in new[] { "sample_images", "preview_sample_images", "samples", "sample" })
+        {
+            if (!v.TryGetProperty(key, out var arr) || arr.ValueKind != JsonValueKind.Array) continue;
+            var list = new List<string>();
+            foreach (var el in arr.EnumerateArray())
+            {
+                string? u = el.ValueKind switch
+                {
+                    JsonValueKind.String => el.GetString(),
+                    JsonValueKind.Object => GetStr(el, "url") ?? GetStr(el, "src") ?? GetStr(el, "href"),
+                    _ => null
+                };
+                if (!string.IsNullOrWhiteSpace(u) && u.StartsWith("http")) list.Add(u);
+            }
+            if (list.Count > 0) return list.ToArray();
+        }
+        return [];
+    }
+
+    private static async Task<string> TryDownloadDataUrl(string baseUrl, string remoteUrl)
+    {
+        try
+        {
+            var bytes = await Http.GetByteArrayAsync($"{baseUrl}/api/proxy-image?url={Uri.EscapeDataString(remoteUrl)}");
+            if (bytes.Length == 0) return "";
+            return $"data:{GuessMime(bytes)};base64,{Convert.ToBase64String(bytes)}";
+        }
+        catch { return ""; }
+    }
+
+    private static string GuessMime(byte[] b) => ExtFromBytes(b) switch
+    {
+        ".png" => "image/png",
+        ".gif" => "image/gif",
+        ".webp" => "image/webp",
+        ".bmp" => "image/bmp",
+        _ => "image/jpeg"
+    };
+
+    private static string ExtFromBytes(byte[] b)
+    {
+        if (b.Length >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return ".jpg";
+        if (b.Length >= 8 && b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) return ".png";
+        if (b.Length >= 6 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F') return ".gif";
+        if (b.Length >= 2 && b[0] == 'B' && b[1] == 'M') return ".bmp";
+        if (b.Length >= 12 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P') return ".webp";
+        return ".jpg";
+    }
+
 
     private static int InsertAttachmentRow(SqliteConnection conn, AttachmentDto a)
     {
         using var cmd = conn.CreateCommand();
         cmd.CommandText = a.Id > 0
             ? """
-              INSERT INTO attachments(id,movie_id,kind,path,note,sort)
-              VALUES($id,$mid,$kind,$path,'',$sort);
+              INSERT INTO attachments(id,movie_id,kind,path,note,source_url,sort)
+              VALUES($id,$mid,$kind,$path,'',$surl,$sort);
               SELECT $id;
               """
             : """
-              INSERT INTO attachments(movie_id,kind,path,note,sort)
-              VALUES($mid,$kind,$path,'',$sort);
+              INSERT INTO attachments(movie_id,kind,path,note,source_url,sort)
+              VALUES($mid,$kind,$path,'',$surl,$sort);
               SELECT last_insert_rowid();
               """;
         if (a.Id > 0) cmd.Parameters.AddWithValue("$id", a.Id);
         cmd.Parameters.AddWithValue("$mid", a.MovieId);
         cmd.Parameters.AddWithValue("$kind", a.Kind);
         cmd.Parameters.AddWithValue("$path", a.Path);
+        cmd.Parameters.AddWithValue("$surl", a.SourceUrl);
         cmd.Parameters.AddWithValue("$sort", a.Sort);
         return Convert.ToInt32(cmd.ExecuteScalar());
     }
@@ -342,10 +956,10 @@ public static class Api
     private static AttachmentDto? GetAttachment(SqliteConnection conn, int id)
     {
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT id,movie_id,kind,path,sort FROM attachments WHERE id=$id";
+        cmd.CommandText = "SELECT id,movie_id,kind,path,sort,source_url FROM attachments WHERE id=$id";
         cmd.Parameters.AddWithValue("$id", id);
         using var r = cmd.ExecuteReader();
-        return r.Read() ? new AttachmentDto(r.GetInt32(0), r.GetInt32(1), r.GetString(2), r.GetString(3), r.GetInt32(4)) : null;
+        return r.Read() ? new AttachmentDto(r.GetInt32(0), r.GetInt32(1), r.GetString(2), r.GetString(3), r.GetInt32(4), r.GetString(5)) : null;
     }
 
     public static void PurgeOrphanFiles(Db db, string postersDir)
@@ -432,13 +1046,24 @@ public static class Api
     private static void BindInput(SqliteCommand cmd, MovieInput input)
     {
         cmd.Parameters.AddWithValue("$title", input.Title.Trim());
-        cmd.Parameters.AddWithValue("$year", (object?)input.Year ?? DBNull.Value);
+        var year = input.Year;
+        if (year is null or 0 && input.ReleaseDate is { Length: >= 4 } rd
+            && int.TryParse(rd[..4], out var ry) && ry is >= 1888 and <= 2100)
+            year = ry;
+        cmd.Parameters.AddWithValue("$year", (object?)year ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$director", input.Director?.Trim() ?? "");
         cmd.Parameters.AddWithValue("$cast", input.Cast?.Trim() ?? "");
         cmd.Parameters.AddWithValue("$company", input.Company?.Trim() ?? "");
         cmd.Parameters.AddWithValue("$series", input.Series?.Trim() ?? "");
+        cmd.Parameters.AddWithValue("$original_title", input.OriginalTitle?.Trim() ?? "");
+        cmd.Parameters.AddWithValue("$label", input.Label?.Trim() ?? "");
+        cmd.Parameters.AddWithValue("$source", input.Source?.Trim() ?? "");
+        cmd.Parameters.AddWithValue("$code", input.Code?.Trim() ?? "");
+        cmd.Parameters.AddWithValue("$release_date", input.ReleaseDate?.Trim() ?? "");
+        cmd.Parameters.AddWithValue("$duration", input.Duration ?? 0);
         cmd.Parameters.AddWithValue("$rating", Math.Clamp(input.Rating, 0, 5));
         cmd.Parameters.AddWithValue("$review", input.Review ?? "");
+        cmd.Parameters.AddWithValue("$comment", input.Comment ?? "");
         var poster = input.Poster?.Trim() ?? "";
         cmd.Parameters.AddWithValue("$poster", poster);
         cmd.Parameters.AddWithValue("$thumb", poster.StartsWith("/posters/") ? "" : poster);
@@ -449,12 +1074,12 @@ public static class Api
         using var cmd = conn.CreateCommand();
         cmd.CommandText = id.HasValue
             ? """
-              INSERT INTO movies(id,title,year,director,cast,company,series,rating,review,poster,thumb)
-              VALUES($id,$title,$year,$director,$cast,$company,$series,$rating,$review,$poster,$thumb);
+              INSERT INTO movies(id,title,year,director,cast,company,series,original_title,label,source,code,release_date,duration,rating,review,comment,poster,thumb)
+              VALUES($id,$title,$year,$director,$cast,$company,$series,$original_title,$label,$source,$code,$release_date,$duration,$rating,$review,$comment,$poster,$thumb);
               """
             : """
-              INSERT INTO movies(title,year,director,cast,company,series,rating,review,poster,thumb)
-              VALUES($title,$year,$director,$cast,$company,$series,$rating,$review,$poster,$thumb);
+              INSERT INTO movies(title,year,director,cast,company,series,original_title,label,source,code,release_date,duration,rating,review,comment,poster,thumb)
+              VALUES($title,$year,$director,$cast,$company,$series,$original_title,$label,$source,$code,$release_date,$duration,$rating,$review,$comment,$poster,$thumb);
               SELECT last_insert_rowid();
               """;
         BindInput(cmd, input);
@@ -501,13 +1126,20 @@ public static class Api
                 r.GetString(r.GetOrdinal("cast")),
                 r.GetString(r.GetOrdinal("company")),
                 r.GetString(r.GetOrdinal("series")),
+                r.GetString(r.GetOrdinal("code")),
+                r.GetString(r.GetOrdinal("release_date")),
+                r.GetInt32(r.GetOrdinal("duration")),
                 r.GetDouble(r.GetOrdinal("rating")),
                 r.GetString(r.GetOrdinal("review")),
                 r.GetString(r.GetOrdinal("poster")),
                 r.GetString(r.GetOrdinal("thumb")),
                 [],
                 r.GetString(r.GetOrdinal("created_at")),
-                []));
+                [],
+                r.GetString(r.GetOrdinal("original_title")),
+                r.GetString(r.GetOrdinal("label")),
+                r.GetString(r.GetOrdinal("source")),
+                r.GetString(r.GetOrdinal("comment"))));
         }
         r.Close();
         for (var i = 0; i < list.Count; i++)
@@ -526,12 +1158,12 @@ public static class Api
     private static AttachmentDto[] ReadAttachments(SqliteConnection conn, int movieId)
     {
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT id,movie_id,kind,path,sort FROM attachments WHERE movie_id=$id ORDER BY sort, id";
+        cmd.CommandText = "SELECT id,movie_id,kind,path,sort,source_url FROM attachments WHERE movie_id=$id ORDER BY sort, id";
         cmd.Parameters.AddWithValue("$id", movieId);
         var list = new List<AttachmentDto>();
         using var r = cmd.ExecuteReader();
         while (r.Read())
-            list.Add(new AttachmentDto(r.GetInt32(0), r.GetInt32(1), r.GetString(2), r.GetString(3), r.GetInt32(4)));
+            list.Add(new AttachmentDto(r.GetInt32(0), r.GetInt32(1), r.GetString(2), r.GetString(3), r.GetInt32(4), r.GetString(5)));
         return list.ToArray();
     }
 
