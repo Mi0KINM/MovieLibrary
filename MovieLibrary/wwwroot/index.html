@@ -17,13 +17,13 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>
       <span>演员</span>
     </button>
+    <button class="side-item" :class="{on: section==='companies'}" @click="setSection('companies')" title="厂牌">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="5.5"/><path d="M15.2 12.6 17 21l-5-2.8L7 21l1.8-8.4"/></svg>
+      <span>厂牌</span>
+    </button>
     <button class="side-item" :class="{on: section==='tags'}" @click="setSection('tags')" title="分类">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><circle cx="7" cy="7" r="1.5"/></svg>
       <span>分类</span>
-    </button>
-    <button class="side-item" :class="{on: section==='series'}" @click="setSection('series')" title="系列">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
-      <span>系列</span>
     </button>
     <div class="side-spacer"></div>
     <button class="side-item" @click="openScrapeConfig" title="设置">
@@ -63,10 +63,11 @@
   <div class="filterbar" v-show="section==='library'">
     <div class="active-filters">
       <span class="chip on" v-if="filters.cast" @click="filters.cast='';reload()" title="点击清除演员筛选">演员：{{ filters.cast }} ×</span>
-      <span class="chip on" v-if="filters.tag" @click="setTag(filters.tag)" title="点击清除标签筛选">{{ filters.tag }} ×</span>
+      <span class="chip on" v-if="filters.label" @click="filters.label='';reload()" title="点击清除厂牌筛选">厂牌：{{ filters.label }} ×</span>
+      <span class="chip on" v-for="t in filters.tags" :key="t" @click="toggleTag(t)" title="点击清除该标签筛选">{{ t }} ×</span>
     </div>
     <div class="filter-right">
-      <button class="btn ghost small tag-filter-btn" :class="{on: filters.tag}" @click="tagPicker.open=true" title="标签筛选">
+      <button class="btn ghost small tag-filter-btn" :class="{on: filters.tags.length}" @click="tagPicker.open=true" title="标签筛选（可多选）">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><circle cx="7" cy="7" r="1.5"/></svg>
         标签筛选
       </button>
@@ -89,7 +90,7 @@
         <option value="added">最近添加</option>
         <option value="rating">评分最高</option>
         <option value="year">年份最新</option>
-        <option value="title">片名 A→Z</option>
+        <option value="code">A-Z</option>
       </select>
       <div class="viewtoggle">
         <button :class="{on: view==='grid'}" @click="setView('grid')" title="卡片视图">
@@ -133,14 +134,12 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>
           </button>
           <div class="card-rate" v-if="m.rating>0">{{ m.rating.toFixed(1) }}</div>
-          <div class="card-hl" v-if="m.attachments.length" title="剧照数量">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.6"/><path d="M21 15.5l-5-5L5 19"/></svg>
-            {{ m.attachments.length }}
-          </div>
+          <div class="card-date" v-if="m.releaseDate" title="发行日期">{{ m.releaseDate }}</div>
         </div>
         <div class="card-info">
-          <h3 class="card-title"><span class="card-code" v-if="m.code">{{ m.code }}</span>{{ m.title }}</h3>
-          <p class="card-meta">{{ m.year || '—' }}<template v-if="m.director"> · {{ m.director }}</template></p>
+          <div class="card-code" v-if="m.code">{{ m.code }}</div>
+          <h3 class="card-title">{{ m.title }}</h3>
+          <p class="card-meta">{{ m.cast || '—' }}</p>
           <star-display :rating="m.rating"></star-display>
           <div class="card-tags" v-if="m.series || m.tags.length">
             <span class="minitag series" v-if="m.series" @click.stop="setSeries(m.series)" title="按系列筛选">{{ m.series }}</span>
@@ -171,10 +170,10 @@
     </div>
     <p v-if="movies.length && movies.length >= total" class="end-hint">— 已加载全部 {{ total }} 部 —</p>
     </div>
-    <div v-if="section!=='library'" class="facet-view" :class="{wide: section==='actors'}">
+    <div v-if="section!=='library'" class="facet-view" :class="{wide: section==='actors' || section==='tags' || section==='companies'}">
       <h3 class="facet-title">{{ facetTitle }}</h3>
       <div v-if="section==='actors'" class="actor-grid">
-        <button class="actor-card" v-for="f in facetItems" :key="f.name" @click="pickFacet(f.name)" title="点击按此演员筛选片库">
+        <button class="actor-card" :class="{focus: facetFocus && facetFocus.includes(f.name)}" v-for="f in meta.actors" :key="f.name" @click="pickFacet(f.name)" title="点击按此演员筛选片库">
           <div class="actor-cover">
             <img v-if="f.cover" :src="f.cover" loading="lazy" :alt="f.name">
             <div v-else class="poster-ph">{{ f.name.charAt(0) }}</div>
@@ -182,14 +181,34 @@
           </div>
           <div class="actor-name">{{ f.name }}</div>
         </button>
-        <p v-if="!facetItems.length" class="facet-empty">暂无数据</p>
+        <p v-if="!meta.actors.length" class="facet-empty">暂无数据</p>
       </div>
-      <div v-else class="facet-list">
-        <button class="facet-row" v-for="f in facetItems" :key="f.name" @click="pickFacet(f.name)" title="点击按此筛选片库">
-          <span class="n">{{ f.name }}</span><i>{{ f.count }}</i>
+      <div v-if="section==='companies'" class="actor-grid">
+        <button class="actor-card" :class="{focus: facetFocus===f.name}" v-for="f in meta.labelFacets" :key="f.name" @click="pickLabelFacet(f.name)" title="点击按此厂牌筛选片库">
+          <div class="actor-cover">
+            <div class="poster-ph">{{ f.name.charAt(0) }}</div>
+            <span class="actor-count">{{ f.count }} 部</span>
+          </div>
+          <div class="actor-name">{{ f.name }}</div>
         </button>
-        <p v-if="!facetItems.length" class="facet-empty">暂无数据</p>
+        <p v-if="!meta.labelFacets.length" class="facet-empty">暂无数据</p>
       </div>
+      <template v-if="section==='tags'">
+        <h4 class="facet-sub">标签<small>可多选</small><button class="btn ghost small" @click="openTagMgr" title="合并/改名/删除标签，规则对今后导入自动生效">标签管理</button></h4>
+        <div class="tag-chips">
+          <button class="tag-chip" :class="{on: filters.tags.includes(f.name)}" v-for="f in meta.tags" :key="f.name" @click="pickTagView(f.name)" title="点击筛选该标签，可多选">
+            {{ f.name }}<i>{{ f.count }}</i>
+          </button>
+          <p v-if="!meta.tags.length" class="facet-empty">暂无数据</p>
+        </div>
+        <h4 class="facet-sub">系列</h4>
+        <div class="tag-chips">
+          <button class="tag-chip" :class="{on: filters.series===f.name}" v-for="f in meta.seriesFacets" :key="f.name" @click="pickSeriesView(f.name)" title="点击按此系列筛选片库">
+            {{ f.name }}<i>{{ f.count }}</i>
+          </button>
+          <p v-if="!meta.seriesFacets.length" class="facet-empty">暂无数据</p>
+        </div>
+      </template>
     </div>
   </main>
   </div>
@@ -209,12 +228,12 @@
             <div class="dsub" v-if="detail.code">{{ detail.title }}</div>
             <div class="drow" v-if="detail.originalTitle && detail.originalTitle !== detail.title"><span class="k">原题</span><span class="v">{{ detail.originalTitle }}</span></div>
             <div class="dgrid">
-              <div class="drow" v-if="detail.cast"><span class="k">主演</span><span class="v">{{ detail.cast }}</span></div>
+              <div class="drow" v-if="detail.cast"><span class="k">主演</span><span class="v"><a @click="goFacet('actors', detail.cast)" title="查看演员页">{{ detail.cast }}</a></span></div>
               <div class="drow"><span class="k">导演</span><span class="v">{{ detail.director || '—' }}</span></div>
               <div class="drow" v-if="detail.duration"><span class="k">时长</span><span class="v">{{ detail.duration }} 分钟</span></div>
               <div class="drow" v-if="detail.releaseDate"><span class="k">发行日</span><span class="v">{{ detail.releaseDate }}</span></div>
               <div class="drow" v-if="detail.company"><span class="k">公司</span><span class="v">{{ detail.company }}</span></div>
-              <div class="drow" v-if="detail.label"><span class="k">厂牌</span><span class="v">{{ detail.label }}</span></div>
+              <div class="drow" v-if="detail.label"><span class="k">厂牌</span><span class="v"><a @click="goFacet('companies', detail.label)" title="查看厂牌页">{{ detail.label }}</a></span></div>
               <div class="drow" v-if="detail.series"><span class="k">系列</span><span class="v"><a @click="setSeries(detail.series);detail=null" title="按系列筛选">{{ detail.series }}</a></span></div>
               <div class="drow" v-if="detail.source"><span class="k">来源</span><span class="v">{{ detail.source }}</span></div>
             </div>
@@ -483,15 +502,58 @@
   <transition name="fade">
     <div v-if="tagPicker.open" class="overlay" @click.self="tagPicker.open=false">
       <div class="modal tag-modal">
-        <h3>标签筛选</h3>
+        <h3>标签筛选<small class="picker-hint">可多选，再点已选标签取消</small></h3>
+        <input class="input picker-search" v-model.trim="tagPicker.q" placeholder="搜索标签…">
         <div class="chips picker">
-          <span class="chip" :class="{on: !filters.tag}" @click="pickTagPicker('')">全部</span>
-          <span class="chip" v-for="t in meta.tags" :key="t.name" :class="{on: filters.tag===t.name}" @click="pickTagPicker(t.name)">
+          <span class="chip" :class="{on: !filters.tags.length}" @click="pickTagPicker('')">全部</span>
+          <span class="chip" v-for="t in pickerTags" :key="t.name" :class="{on: filters.tags.includes(t.name)}" @click="pickTagPicker(t.name)">
             {{ t.name }}<i>{{ t.count }}</i>
           </span>
         </div>
         <div class="modal-btns">
           <button class="btn ghost" @click="tagPicker.open=false">关闭</button>
+        </div>
+      </div>
+    </div>
+  </transition>
+
+  <transition name="fade">
+    <div v-if="tagMgr.open" class="overlay" @click.self="tagMgr.open=false">
+      <div class="modal tag-mgr">
+        <h3>标签管理<small class="picker-hint">改名/合并/删除会记入规则，今后导入自动套用，无需每次手改</small></h3>
+        <div class="tm-list">
+          <div class="tm-row" v-for="t in meta.tags" :key="t.name">
+            <input type="checkbox" :checked="tagMgr.sel.includes(t.name)" @change="toggleTagSel(t.name)">
+            <template v-if="tagMgr.editing===t.name">
+              <input class="input tm-edit" v-model.trim="tagMgr.editValue" @keyup.enter="commitRename(t.name)" placeholder="新标签名">
+              <button class="btn primary small" :disabled="tagMgr.busy || !tagMgr.editValue" @click="commitRename(t.name)">保存</button>
+              <button class="btn ghost small" @click="tagMgr.editing=null">取消</button>
+            </template>
+            <template v-else>
+              <span class="tm-name">{{ t.name }}</span>
+              <i class="tm-count">{{ t.count }}</i>
+              <span class="tm-spacer"></span>
+              <button class="btn ghost small" @click="startRename(t)">改名</button>
+              <button class="btn ghost small danger" :disabled="tagMgr.busy" @click="deleteTags([t.name])">删除</button>
+            </template>
+          </div>
+          <div v-if="!meta.tags.length" class="tm-empty">暂无标签</div>
+        </div>
+        <div class="tm-bar">
+          <input class="input" v-model.trim="tagMgr.mergeTarget" placeholder="合并到（留空＝首个勾选项）">
+          <button class="btn primary small" :disabled="tagMgr.busy || tagMgr.sel.length<2" @click="mergeTags">合并勾选（{{ tagMgr.sel.length }}）</button>
+          <button class="btn ghost small danger" :disabled="tagMgr.busy || !tagMgr.sel.length" @click="deleteTags(tagMgr.sel)">删除勾选</button>
+        </div>
+        <div class="tm-bar">
+          <input class="input" v-model.trim="tagMgr.addTag" placeholder="新标签名">
+          <button class="btn primary small" :disabled="tagMgr.busy || !tagMgr.addTag" @click="bulkAddTag">加到当前筛选（{{ total }} 部）</button>
+        </div>
+        <div class="tm-rules" v-if="meta.tagRules && meta.tagRules.length">
+          <b>导入规则</b>
+          <span v-for="r in meta.tagRules" :key="r.source" class="tm-rule">{{ r.source }} → {{ r.target || '（丢弃）' }}</span>
+        </div>
+        <div class="modal-btns">
+          <button class="btn ghost" @click="tagMgr.open=false">关闭</button>
         </div>
       </div>
     </div>

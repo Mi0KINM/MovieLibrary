@@ -58,10 +58,12 @@ const app = createApp({
   data() {
     return {
       movies: [], total: 0, page: 1, pageSize: 48, loading: false,
-      meta: { tags: [], years: [], series: [], seriesFacets: [], actors: [], stats: { total: 0, avg: 0, thisYear: 0 } },
-      filters: { q: '', tag: '', series: '', cast: '', minRate: 0, year: '', sort: 'added' },
+      meta: { tags: [], years: [], series: [], seriesFacets: [], labelFacets: [], actors: [], stats: { total: 0, avg: 0, thisYear: 0 } },
+      filters: { q: '', tags: [], series: '', cast: '', label: '', minRate: 0, year: '', sort: 'added' },
       section: 'library',
-      tagPicker: { open: false },
+      facetFocus: '',
+      tagPicker: { open: false, q: '' },
+      tagMgr: { open: false, sel: [], editing: null, editValue: '', mergeTarget: '', addTag: '', busy: false },
       view: localStorage.getItem('mv-view') || 'grid',
       detail: null,
       modal: {
@@ -80,16 +82,15 @@ const app = createApp({
   },
   computed: {
     hasFilter() {
-      return this.filters.q || this.filters.tag || this.filters.series || this.filters.cast || this.filters.minRate > 0 || this.filters.year;
-    },
-    facetItems() {
-      if (this.section === 'actors') return this.meta.actors || [];
-      if (this.section === 'tags') return this.meta.tags || [];
-      if (this.section === 'series') return this.meta.seriesFacets || [];
-      return [];
+      return this.filters.q || this.filters.tags.length || this.filters.series || this.filters.cast || this.filters.label || this.filters.minRate > 0 || this.filters.year;
     },
     facetTitle() {
-      return { actors: '演员', tags: '分类', series: '系列' }[this.section] || '';
+      return { actors: '演员', tags: '分类', companies: '厂牌' }[this.section] || '';
+    },
+    pickerTags() {
+      const q = this.tagPicker.q.toLowerCase();
+      if (!q) return this.meta.tags;
+      return this.meta.tags.filter(t => t.name.toLowerCase().includes(q));
     },
     suggestedTags() {
       return this.meta.tags.map(t => t.name).filter(t => !this.modal.form.tags.includes(t)).slice(0, 8);
@@ -143,9 +144,10 @@ const app = createApp({
     buildQuery() {
       const p = new URLSearchParams();
       if (this.filters.q) p.set('q', this.filters.q);
-      if (this.filters.tag) p.set('tag', this.filters.tag);
+      this.filters.tags.forEach(t => p.append('tag', t));
       if (this.filters.series) p.set('series', this.filters.series);
       if (this.filters.cast) p.set('cast', this.filters.cast);
+      if (this.filters.label) p.set('label', this.filters.label);
       if (this.filters.minRate > 0) p.set('minRate', this.filters.minRate);
       if (this.filters.year) p.set('year', this.filters.year);
       p.set('sort', this.filters.sort);
@@ -176,26 +178,93 @@ const app = createApp({
     },
     setSection(s) { this.section = s; },
     pickFacet(name) {
-      if (this.section === 'actors') this.filters.cast = name;
-      else if (this.section === 'tags') this.filters.tag = this.filters.tag === name ? '' : name;
-      else if (this.section === 'series') this.filters.series = this.filters.series === name ? '' : name;
+      this.filters.cast = name;
       this.section = 'library';
       this.reload();
     },
-    pickTagPicker(t) {
-      this.setTag(t);
-      this.tagPicker.open = false;
-    },
-    setTag(t) {
-      this.filters.tag = this.filters.tag === t ? '' : t;
+    pickLabelFacet(name) {
+      this.filters.label = name;
+      this.section = 'library';
       this.reload();
     },
-    setSeries(s) {
+    goFacet(section, name) {
+      this.detail = null;
+      this.facetFocus = name;
+      this.setSection(section);
+    },
+    toggleTag(t) {
+      const i = this.filters.tags.indexOf(t);
+      if (i >= 0) this.filters.tags.splice(i, 1); else this.filters.tags.push(t);
+      this.reload();
+    },
+    pickTagView(t) {
+      this.toggleTag(t);
+      this.section = 'library';
+    },
+    pickSeriesView(s) {
       this.filters.series = this.filters.series === s ? '' : s;
+      this.section = 'library';
       this.reload();
+    },
+    openTagMgr() { this.tagMgr = { open: true, sel: [], editing: null, editValue: '', mergeTarget: '', addTag: '', busy: false }; },
+    toggleTagSel(t) {
+      const i = this.tagMgr.sel.indexOf(t);
+      if (i >= 0) this.tagMgr.sel.splice(i, 1); else this.tagMgr.sel.push(t);
+    },
+    startRename(t) { this.tagMgr.editing = t.name; this.tagMgr.editValue = t.name; },
+    async commitRename(src) {
+      const target = this.tagMgr.editValue;
+      if (!target || target === src) { this.tagMgr.editing = null; return; }
+      this.tagMgr.busy = true;
+      try {
+        await api('/api/tags/rename', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source: src, target }) });
+        this.tagMgr.editing = null;
+        this.tagMgr.sel = this.tagMgr.sel.map(x => x === src ? target : x);
+        await Promise.all([this.loadMeta(), this.reload()]);
+        this.showToast(`已改名：${src} → ${target}`);
+      } catch (e) { this.showToast(e.message); }
+      this.tagMgr.busy = false;
+    },
+    async mergeTags() {
+      const target = this.tagMgr.mergeTarget || this.tagMgr.sel[0];
+      if (!confirm(`将 ${this.tagMgr.sel.length} 个标签合并为「${target}」？`)) return;
+      this.tagMgr.busy = true;
+      try {
+        await api('/api/tags/merge', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sources: this.tagMgr.sel, target }) });
+        this.tagMgr.sel = []; this.tagMgr.mergeTarget = '';
+        await Promise.all([this.loadMeta(), this.reload()]);
+        this.showToast(`已合并到「${target}」`);
+      } catch (e) { this.showToast(e.message); }
+      this.tagMgr.busy = false;
+    },
+    async deleteTags(tags) {
+      if (!confirm(`删除标签：${tags.join('、')}？（今后导入将自动丢弃同名标签）`)) return;
+      this.tagMgr.busy = true;
+      try {
+        await api('/api/tags/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tags }) });
+        this.tagMgr.sel = this.tagMgr.sel.filter(x => !tags.includes(x));
+        await Promise.all([this.loadMeta(), this.reload()]);
+        this.showToast('已删除');
+      } catch (e) { this.showToast(e.message); }
+      this.tagMgr.busy = false;
+    },
+    async bulkAddTag() {
+      const body = { tag: this.tagMgr.addTag, q: this.filters.q || null, tags: this.filters.tags, series: this.filters.series || null, cast: this.filters.cast || null, label: this.filters.label || null, minRate: this.filters.minRate > 0 ? this.filters.minRate : null, year: this.filters.year ? Number(this.filters.year) : null };
+      this.tagMgr.busy = true;
+      try {
+        const r = await api('/api/tags/bulk-add', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        this.tagMgr.addTag = '';
+        await Promise.all([this.loadMeta(), this.reload()]);
+        this.showToast(`已加到 ${r.added} 部`);
+      } catch (e) { this.showToast(e.message); }
+      this.tagMgr.busy = false;
+    },
+    pickTagPicker(t) {
+      if (t === '') { this.filters.tags = []; this.reload(); this.tagPicker.open = false; return; }
+      this.toggleTag(t);
     },
     clearFilters() {
-      this.filters = { q: '', tag: '', series: '', cast: '', minRate: 0, year: '', sort: this.filters.sort };
+      this.filters = { q: '', tags: [], series: '', cast: '', label: '', minRate: 0, year: '', sort: this.filters.sort };
       this.reload();
     },
     openDetail(m) { this.detail = m; },

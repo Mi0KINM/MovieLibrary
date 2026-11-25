@@ -39,37 +39,18 @@ public static class Api
             RequestPath = "/posters"
         });
 
-        app.MapGet("/api/movies", (string? q, string? tag, string? series, string? cast, double? minRate, int? year, string? sort, int page, int pageSize) =>
+        app.MapGet("/api/movies", (string? q, string?[] tag, string? series, string? cast, string? label, double? minRate, int? year, string? sort, int page, int pageSize) =>
         {
             page = Math.Max(1, page);
             pageSize = Math.Clamp(pageSize, 1, 100);
-            var where = new List<string>();
-            var pars = new List<SqliteParameter>();
-            void Add(string cond, string name, object? value)
-            {
-                where.Add(cond);
-                pars.Add(new SqliteParameter(name, value ?? DBNull.Value));
-            }
-            if (!string.IsNullOrWhiteSpace(q))
-                Add("(m.title LIKE $q OR m.director LIKE $q OR m.cast LIKE $q OR m.company LIKE $q OR m.series LIKE $q OR m.review LIKE $q)", "$q", $"%{q.Trim()}%");
-            if (!string.IsNullOrWhiteSpace(tag))
-                Add("EXISTS(SELECT 1 FROM movie_tags t WHERE t.movie_id=m.id AND t.tag=$tag)", "$tag", tag);
-            if (!string.IsNullOrWhiteSpace(series))
-                Add("m.series = $series", "$series", series);
-            if (!string.IsNullOrWhiteSpace(cast))
-                Add("m.cast LIKE $cast", "$cast", $"%{cast.Trim()}%");
-            if (minRate is > 0)
-                Add("m.rating >= $minRate", "$minRate", minRate.Value);
-            if (year.HasValue)
-                Add("m.year = $year", "$year", year.Value);
+            var (whereSql, pars) = BuildMovieFilter(q, tag, series, cast, label, minRate, year);
             var order = sort switch
             {
                 "rating" => "m.rating DESC, m.id DESC",
                 "year" => "m.year DESC, m.id DESC",
-                "title" => "m.title COLLATE NOCASE ASC, m.id DESC",
+                "code" => "m.code COLLATE NOCASE ASC, m.id DESC",
                 _ => "m.id DESC"
             };
-            var whereSql = where.Count > 0 ? "WHERE " + string.Join(" AND ", where) : "";
             using var conn = db.Open();
             using var countCmd = conn.CreateCommand();
             countCmd.CommandText = $"SELECT COUNT(*) FROM movies m {whereSql}";
@@ -206,6 +187,10 @@ public static class Api
             var seriesFacets = new List<object>();
             using (var r = cmd.ExecuteReader())
                 while (r.Read()) seriesFacets.Add(new { name = r.GetString(0), count = r.GetInt32(1) });
+            cmd.CommandText = "SELECT label, COUNT(*) AS n FROM movies WHERE label <> '' GROUP BY label ORDER BY n DESC, label COLLATE NOCASE";
+            var labelFacets = new List<object>();
+            using (var r = cmd.ExecuteReader())
+                while (r.Read()) labelFacets.Add(new { name = r.GetString(0), count = r.GetInt32(1) });
             cmd.CommandText = "SELECT m.cast, m.thumb, m.poster FROM movies m WHERE m.cast <> '' ORDER BY m.id DESC";
             var actorAgg = new Dictionary<string, (int Count, string? Cover)>(StringComparer.OrdinalIgnoreCase);
             using (var r = cmd.ExecuteReader())
@@ -229,7 +214,66 @@ public static class Api
             cmd.CommandText = "SELECT COUNT(*) FROM movies WHERE created_at LIKE $prefix";
             cmd.Parameters.AddWithValue("$prefix", DateTime.Now.Year + "%");
             var thisYear = Convert.ToInt32(cmd.ExecuteScalar());
-            return Results.Ok(new { tags, years, series, seriesFacets, actors, stats = new { total, avg = Math.Round(avg, 2), thisYear } });
+            cmd.CommandText = "SELECT source, target FROM tag_rules ORDER BY source";
+            var tagRules = new List<object>();
+            using (var r = cmd.ExecuteReader())
+                while (r.Read()) tagRules.Add(new { source = r.GetString(0), target = r.GetString(1) });
+            return Results.Ok(new { tags, years, series, seriesFacets, labelFacets, actors, tagRules, stats = new { total, avg = Math.Round(avg, 2), thisYear } });
+        });
+
+        app.MapPost("/api/tags/rename", (TagRenameInput input) =>
+        {
+            var target = input.Target?.Trim() ?? "";
+            if (target.Length == 0) return Results.BadRequest("目标标签名不能为空");
+            using var conn = db.Open();
+            ApplyTagRules(conn, [input.Source ?? ""], target);
+            return Results.Ok(new { ok = true });
+        });
+
+        app.MapPost("/api/tags/merge", (TagMergeInput input) =>
+        {
+            var target = input.Target?.Trim() ?? "";
+            if (target.Length == 0) return Results.BadRequest("目标标签名不能为空");
+            using var conn = db.Open();
+            ApplyTagRules(conn, input.Sources ?? [], target);
+            return Results.Ok(new { ok = true });
+        });
+
+        app.MapPost("/api/tags/delete", (TagDeleteInput input) =>
+        {
+            using var conn = db.Open();
+            foreach (var raw in input.Tags ?? [])
+            {
+                var t = raw.Trim();
+                if (t.Length == 0) continue;
+                using var del = conn.CreateCommand();
+                del.CommandText = "DELETE FROM movie_tags WHERE tag=$t";
+                del.Parameters.AddWithValue("$t", t);
+                del.ExecuteNonQuery();
+                using var rule = conn.CreateCommand();
+                rule.CommandText = "INSERT OR REPLACE INTO tag_rules(source,target) VALUES($t,'')";
+                rule.Parameters.AddWithValue("$t", t);
+                rule.ExecuteNonQuery();
+                using var rechain = conn.CreateCommand();
+                rechain.CommandText = "UPDATE tag_rules SET target='' WHERE target=$t";
+                rechain.Parameters.AddWithValue("$t", t);
+                rechain.ExecuteNonQuery();
+            }
+            return Results.Ok(new { ok = true });
+        });
+
+        app.MapPost("/api/tags/bulk-add", (TagBulkAddInput input) =>
+        {
+            var tag = input.Tag?.Trim() ?? "";
+            if (tag.Length == 0) return Results.BadRequest("标签名不能为空");
+            var (whereSql, pars) = BuildMovieFilter(input.Q, input.Tags, input.Series, input.Cast, input.Label, input.MinRate, input.Year);
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"INSERT OR IGNORE INTO movie_tags(movie_id,tag) SELECT m.id,$tag FROM movies m {whereSql}";
+            cmd.Parameters.AddWithValue("$tag", tag);
+            foreach (var p in pars) cmd.Parameters.Add(new SqliteParameter(p.ParameterName, p.Value));
+            var n = cmd.ExecuteNonQuery();
+            return Results.Ok(new { added = n });
         });
 
         app.MapPost("/api/movies/{id:int}/poster", async (int id, HttpRequest request) =>
@@ -1102,7 +1146,7 @@ public static class Api
         del.Parameters.AddWithValue("$id", movieId);
         del.ExecuteNonQuery();
         if (tags is null) return;
-        foreach (var tag in tags.Select(t => t.Trim()).Where(t => t.Length > 0).Distinct())
+        foreach (var tag in NormalizeTags(conn, tags))
         {
             using var ins = conn.CreateCommand();
             ins.CommandText = "INSERT OR IGNORE INTO movie_tags(movie_id,tag) VALUES($id,$tag)";
@@ -1110,6 +1154,83 @@ public static class Api
             ins.Parameters.AddWithValue("$tag", tag);
             ins.ExecuteNonQuery();
         }
+    }
+
+    private static (string WhereSql, List<SqliteParameter> Pars) BuildMovieFilter(string? q, string?[] tag, string? series, string? cast, string? label, double? minRate, int? year)
+    {
+        var where = new List<string>();
+        var pars = new List<SqliteParameter>();
+        void Add(string cond, string name, object? value)
+        {
+            where.Add(cond);
+            pars.Add(new SqliteParameter(name, value ?? DBNull.Value));
+        }
+        if (!string.IsNullOrWhiteSpace(q))
+            Add("(m.title LIKE $q OR m.director LIKE $q OR m.cast LIKE $q OR m.company LIKE $q OR m.series LIKE $q OR m.review LIKE $q)", "$q", $"%{q.Trim()}%");
+        if (tag is not null)
+        {
+            var ti = 0;
+            foreach (var t in tag)
+            {
+                if (string.IsNullOrWhiteSpace(t)) continue;
+                Add($"EXISTS(SELECT 1 FROM movie_tags t WHERE t.movie_id=m.id AND t.tag=$tg{ti})", $"$tg{ti}", t);
+                ti++;
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(series))
+            Add("m.series = $series", "$series", series);
+        if (!string.IsNullOrWhiteSpace(cast))
+            Add("m.cast LIKE $cast", "$cast", $"%{cast.Trim()}%");
+        if (!string.IsNullOrWhiteSpace(label))
+            Add("m.label = $label", "$label", label);
+        if (minRate is > 0)
+            Add("m.rating >= $minRate", "$minRate", minRate.Value);
+        if (year.HasValue)
+            Add("m.year = $year", "$year", year.Value);
+        return (where.Count > 0 ? "WHERE " + string.Join(" AND ", where) : "", pars);
+    }
+
+    private static IEnumerable<string> NormalizeTags(SqliteConnection conn, string[] tags)
+    {
+        var rules = new Dictionary<string, string>();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT source, target FROM tag_rules";
+        using (var r = cmd.ExecuteReader())
+            while (r.Read()) rules[r.GetString(0)] = r.GetString(1);
+        return tags.Select(t => t.Trim())
+            .Select(t => rules.TryGetValue(t, out var tgt) ? tgt : t)
+            .Where(t => t.Length > 0)
+            .Distinct();
+    }
+
+    private static int ApplyTagRules(SqliteConnection conn, string[] sources, string target)
+    {
+        var n = 0;
+        foreach (var raw in sources)
+        {
+            var s = raw.Trim();
+            if (s.Length == 0 || s == target) continue;
+            using var mv = conn.CreateCommand();
+            mv.CommandText = "UPDATE OR IGNORE movie_tags SET tag=$t WHERE tag=$s";
+            mv.Parameters.AddWithValue("$t", target);
+            mv.Parameters.AddWithValue("$s", s);
+            n += mv.ExecuteNonQuery();
+            using var del = conn.CreateCommand();
+            del.CommandText = "DELETE FROM movie_tags WHERE tag=$s";
+            del.Parameters.AddWithValue("$s", s);
+            del.ExecuteNonQuery();
+            using var rule = conn.CreateCommand();
+            rule.CommandText = "INSERT OR REPLACE INTO tag_rules(source,target) VALUES($s,$t)";
+            rule.Parameters.AddWithValue("$t", target);
+            rule.Parameters.AddWithValue("$s", s);
+            rule.ExecuteNonQuery();
+            using var rechain = conn.CreateCommand();
+            rechain.CommandText = "UPDATE tag_rules SET target=$t WHERE target=$s AND source<>$s";
+            rechain.Parameters.AddWithValue("$t", target);
+            rechain.Parameters.AddWithValue("$s", s);
+            rechain.ExecuteNonQuery();
+        }
+        return n;
     }
 
     private static List<MovieDto> ReadMovies(SqliteConnection conn, SqliteCommand cmd)
@@ -1189,13 +1310,16 @@ public static class Api
     private static void MakeThumbnail(string source, string dest)
     {
         using var img = Image.FromFile(source);
-        var width = Math.Min(400, img.Width);
-        var height = (int)Math.Round(img.Height * (double)width / img.Width);
+        // 完整封面（背+脊+front，宽高比≥1.2）只取右侧 front 做小 cover，排除中间书脊
+        var fw = img.Width * 5 >= img.Height * 6 ? (int)Math.Round(img.Width * 0.46) : img.Width;
+        var width = Math.Min(400, fw);
+        var height = (int)Math.Round(img.Height * (double)width / fw);
         using var bmp = new Bitmap(width, height);
         using (var g = Graphics.FromImage(bmp))
         {
             g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            g.DrawImage(img, 0, 0, width, height);
+            g.DrawImage(img, new System.Drawing.Rectangle(0, 0, width, height),
+                new System.Drawing.Rectangle(img.Width - fw, 0, fw, img.Height), GraphicsUnit.Pixel);
         }
         var jpegCodec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
         using var ep = new EncoderParameters(1);

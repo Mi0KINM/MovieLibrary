@@ -161,8 +161,8 @@ input, select, textarea { font-family: inherit; }
 }
 @keyframes card-in { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
 .card:hover { transform: translateY(-4px); box-shadow: var(--shadow); border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); }
-.poster { position: relative; aspect-ratio: 2 / 2.6; overflow: hidden; background: var(--surface); }
-.poster img { width: 100%; height: 100%; object-fit: cover; object-position: right center; display: block; transition: transform .3s ease; }
+.poster { position: relative; aspect-ratio: 368 / 536; overflow: hidden; background: var(--surface); } /* 与小 cover 的 front 裁切同比例，封面满格不裁边 */
+.poster img { width: 100%; height: 100%; object-fit: cover; object-position: center; display: block; transition: transform .3s ease; }
 .card:hover .poster img { transform: scale(1.04); }
 .poster-ph {
   width: 100%; height: 100%; display: flex; align-items: center; justify-content: center;
@@ -190,9 +190,9 @@ input, select, textarea { font-family: inherit; }
 .card-info { padding: 11px 13px 13px; }
 .card-title { font-size: 14.5px; font-weight: 600; margin-bottom: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .card-code {
-  display: inline-block; margin-right: 6px; padding: 1px 6px; border-radius: 5px;
+  display: inline-block; margin: 0 0 4px; padding: 1px 6px; border-radius: 5px;
   background: #f3e7c9; color: #8a6d1f; font-size: 10.5px; font-weight: 700;
-  letter-spacing: .3px; vertical-align: 1.5px;
+  letter-spacing: .3px;
 }
 .card-meta { font-size: 11.5px; color: var(--muted); margin-bottom: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .card-tags { margin-top: 8px; display: flex; gap: 4px; flex-wrap: wrap; }
@@ -408,15 +408,13 @@ input, select, textarea { font-family: inherit; }
 .toast-enter-from, .toast-leave-to { opacity: 0; transform: translateX(-50%) translateY(16px); }
 
 /* ── 剧照 ─────────────────────── */
-.card-hl {
+.card-date {
   position: absolute; right: 8px; bottom: 8px;
-  display: flex; align-items: center; gap: 4px;
   background: rgba(10, 12, 18, 0.78); backdrop-filter: blur(4px);
   border: 1px solid rgba(255, 255, 255, 0.16);
   color: #e8eaf0; font-size: 11.5px; font-weight: 700;
   padding: 2px 8px; border-radius: 7px;
 }
-.card-hl svg { width: 13px; height: 13px; color: var(--amber-hi); }
 .t-hl {
   display: inline-flex; align-items: center; gap: 3px; vertical-align: 1px;
   margin-left: 8px; padding: 1px 7px; border-radius: 5px;
@@ -541,19 +539,42 @@ input, select, textarea { font-family: inherit; }
   color: #e8eaf0; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 7px;
 }
 .actor-name { padding: 9px 12px; font-size: 13.5px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.facet-title { font-size: 16px; font-weight: 700; margin-bottom: 14px; }
-.facet-list { display: flex; flex-direction: column; gap: 6px; }
-.facet-row {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 10px 14px; background: var(--panel); border: 1px solid var(--border-soft);
-  border-radius: 10px; cursor: pointer; font-size: 13px; color: var(--text); transition: all .15s;
+.tag-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.tag-chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px;
+  background: var(--panel); border: 1px solid var(--border-soft); border-radius: 999px;
+  cursor: pointer; font-size: 12.5px; color: var(--text); transition: all .15s;
 }
-.facet-row:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 5%, var(--panel)); }
-.facet-row .n { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.facet-row i { font-style: normal; flex-shrink: 0; font-size: 11px; color: var(--faint); background: var(--surface2); padding: 1px 8px; border-radius: 999px; }
+.tag-chip:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 6%, var(--panel)); }
+.tag-chip i { font-style: normal; font-size: 11px; color: var(--faint); background: var(--surface2); padding: 0 7px; border-radius: 999px; line-height: 16px; }
+.tag-chip.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--panel)); font-weight: 600; }
+.tag-chip.on i { background: color-mix(in srgb, var(--accent) 22%, var(--surface2)); }
+.facet-sub { font-size: 13px; font-weight: 700; color: var(--muted); margin: 20px 0 10px; }
+.facet-sub small { font-weight: 400; color: var(--faint); margin-left: 6px; }
+.facet-title + .facet-sub { margin-top: 4px; }
+.picker-hint { font-size: 12px; font-weight: 400; color: var(--faint); margin-left: 8px; }
+.facet-title { font-size: 16px; font-weight: 700; margin-bottom: 14px; }
 .facet-empty { text-align: center; color: var(--faint); font-size: 13px; padding: 30px 0; }
 .tag-modal { width: min(600px, 94vw); }
 .chips.picker { flex: none; max-height: 52vh; overflow-y: auto; padding: 2px; }
+.tag-mgr { width: min(640px, 94vw); }
+.tm-list { max-height: 42vh; overflow-y: auto; border: 1px solid var(--border-soft); border-radius: 8px; padding: 4px; }
+.tm-row { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; }
+.tm-row:hover { background: var(--surface2); }
+.tm-name { font-size: 13px; }
+.tm-count { font-style: normal; font-size: 11px; color: var(--faint); background: var(--surface2); border-radius: 5px; padding: 1px 6px; }
+.tm-spacer { flex: 1; }
+.tm-edit { width: 180px; }
+.tm-empty { padding: 18px; text-align: center; color: var(--faint); font-size: 12.5px; }
+.tm-bar { display: flex; gap: 8px; margin-top: 10px; align-items: center; }
+.tm-bar .input { flex: 1; }
+.tm-rules { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 11.5px; color: var(--muted); }
+.tm-rule { background: var(--surface2); border-radius: 5px; padding: 2px 7px; }
+.btn.danger { color: #ff8080; }
+.btn.danger:hover { background: rgba(255, 128, 128, 0.12); }
+.actor-card.focus { outline: 2px solid var(--accent); outline-offset: 2px; }
+.picker-search { margin: 0 0 10px; }
+.facet-sub .btn { margin-left: 10px; vertical-align: middle; }
 .scrape-auto { color: var(--muted); font-size: 12px; }
 
 @media (max-width: 760px) {

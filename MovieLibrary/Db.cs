@@ -57,6 +57,10 @@ public sealed class Db
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL DEFAULT ''
             );
+            CREATE TABLE IF NOT EXISTS tag_rules(
+                source TEXT PRIMARY KEY,
+                target TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_movies_year ON movies(year);
             CREATE INDEX IF NOT EXISTS idx_movies_rating ON movies(rating);
             CREATE INDEX IF NOT EXISTS idx_movie_tags_tag ON movie_tags(tag);
@@ -126,3 +130,11 @@ public record MovieInput(string Title, int? Year, string? Director, string? Cast
 public record AttachmentDto(int Id, int MovieId, string Kind, string Path, int Sort, string SourceUrl = "");
 
 public record MovieDto(int Id, string Title, int? Year, string Director, string Cast, string Company, string Series, string Code, string ReleaseDate, int Duration, double Rating, string Review, string Poster, string Thumb, string[] Tags, string CreatedAt, AttachmentDto[] Attachments, string OriginalTitle = "", string Label = "", string Source = "", string Comment = "");
+
+public record TagRenameInput(string Source, string Target);
+
+public record TagMergeInput(string[] Sources, string Target);
+
+public record TagDeleteInput(string[] Tags);
+
+public record TagBulkAddInput(string Tag, string? Q, string?[] Tags, string? Series, string? Cast, string? Label, double? MinRate, int? Year);
