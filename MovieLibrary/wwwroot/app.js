@@ -74,7 +74,8 @@ const app = createApp({
       },
       tagInput: '', saving: false,
       scrape: { code: '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [] },
-      scrapeCfg: { open: false, baseUrl: '', busy: false, ok: null, msg: '' },
+      scrapeCfg: { open: false, baseUrl: '', backend: 'openaver', amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', busy: false, ok: null, msg: '' },
+      scrapeBackend: 'openaver',
       lightbox: { open: false, index: 0 },
       dragIndex: null, dropIndex: null, hlBusy: false,
       imp: { open: false, busy: false, root: '', items: [], scanned: false, msg: '' },
@@ -208,6 +209,9 @@ const app = createApp({
       this.facetFocus = name;
       this.setSection(section);
     },
+    castList(s) {
+      return (s || '').split(/[,，、/;| ]+/).map(x => x.trim()).filter(Boolean);
+    },
     goCast(name) {
       this.detail = null;
       this.filters.cast = name;
@@ -319,7 +323,11 @@ const app = createApp({
       this.modal = { open: true, mode: 'scrape', editId: null, form: this.blankForm(), poster: '', posterFile: null, posterPreview: '' };
       this.tagInput = '';
       this.resetScrape('');
+      this.refreshScrapeBackend();
       nextTick(() => this.$refs.scrapeInput?.focus());
+    },
+    async refreshScrapeBackend() {
+      try { const r = await api('/api/scrape/config'); this.scrapeBackend = r.backend || 'openaver'; } catch (e) { }
     },
     openEdit(m) {
       this.modal = {
@@ -592,10 +600,13 @@ const app = createApp({
       this.scrape = { code: code || '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [] };
     },
     async openScrapeConfig() {
-      this.scrapeCfg = { open: true, baseUrl: '', busy: false, ok: null, msg: '' };
+      this.scrapeCfg = { open: true, baseUrl: '', backend: 'openaver', amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', busy: false, ok: null, msg: '' };
       try {
         const r = await api('/api/scrape/config');
         this.scrapeCfg.baseUrl = r.baseUrl || '';
+        this.scrapeCfg.backend = r.backend || 'openaver';
+        this.scrapeCfg.amaneBaseUrl = r.amaneBaseUrl || 'http://127.0.0.1:18000';
+        this.scrapeCfg.amaneToken = r.amaneToken || '';
       } catch (e) { this.scrapeCfg.msg = e.message; this.scrapeCfg.ok = false; }
     },
     async saveScrapeConfig() {
@@ -603,11 +614,14 @@ const app = createApp({
       this.scrapeCfg.busy = true;
       this.scrapeCfg.msg = '';
       try {
-        const r = await api('/api/scrape/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ baseUrl: this.scrapeCfg.baseUrl }) });
+        const r = await api('/api/scrape/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ baseUrl: this.scrapeCfg.baseUrl, backend: this.scrapeCfg.backend, amaneBaseUrl: this.scrapeCfg.amaneBaseUrl, amaneToken: this.scrapeCfg.amaneToken }) });
         this.scrapeCfg.ok = r.ok;
         this.scrapeCfg.msg = r.message;
         this.scrapeCfg.baseUrl = r.baseUrl;
-        if (r.ok && r.baseUrl) setTimeout(() => { this.scrapeCfg.open = false; }, 700);
+        this.scrapeCfg.backend = r.backend;
+        this.scrapeCfg.amaneBaseUrl = r.amaneBaseUrl;
+        this.scrapeBackend = r.backend || 'openaver';
+        if (r.ok) setTimeout(() => { this.scrapeCfg.open = false; }, 700);
       } catch (e) {
         this.scrapeCfg.ok = false;
         this.scrapeCfg.msg = e.message;

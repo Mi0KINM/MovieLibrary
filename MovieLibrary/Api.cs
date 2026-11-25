@@ -201,7 +201,7 @@ public static class Api
                 while (r.Read())
                 {
                     var cover = r.IsDBNull(1) ? (r.IsDBNull(2) ? null : r.GetString(2)) : r.GetString(1);
-                    foreach (var part in r.GetString(0).Split('/', '、', ',', '，'))
+                    foreach (var part in r.GetString(0).Split('/', '、', ',', '，', ' '))
                     {
                         var name = part.Trim();
                         if (name.Length == 0) continue;
@@ -565,38 +565,61 @@ public static class Api
         });
 
         app.MapGet("/api/scrape/config", () =>
-            Results.Ok(new { baseUrl = db.GetSetting(OpenAverKey, "") }));
+            Results.Ok(new
+            {
+                baseUrl = db.GetSetting(OpenAverKey, ""),
+                backend = db.GetSetting(BackendKey, "openaver"),
+                amaneBaseUrl = db.GetSetting(AmaneBaseKey, AmaneDefaultBase),
+                amaneToken = db.GetSetting(AmaneTokenKey, "")
+            }));
 
         app.MapPut("/api/scrape/config", async (ScrapeConfigInput input) =>
         {
-            var baseUrl = NormalizeBase(input.BaseUrl);
-            db.SetSetting(OpenAverKey, baseUrl);
-            if (baseUrl.Length == 0) return Results.Ok(new { baseUrl, ok = true, message = "已清除，在线刮削已关闭" });
+            var backend = input.Backend == "amane" ? "amane" : "openaver";
+            db.SetSetting(BackendKey, backend);
+            // null 表示前端未提交该字段（如只切换后端），保留原值；显式空串才是清除
+            if (input.BaseUrl is not null) db.SetSetting(OpenAverKey, NormalizeBase(input.BaseUrl));
+            if (input.AmaneBaseUrl is not null) db.SetSetting(AmaneBaseKey, NormalizeBase(input.AmaneBaseUrl) is { Length: > 0 } ab ? ab : AmaneDefaultBase);
+            var baseUrl = db.GetSetting(OpenAverKey, "");
+            var amaneBase = db.GetSetting(AmaneBaseKey, AmaneDefaultBase);
+            if (input.AmaneToken is not null) db.SetSetting(AmaneTokenKey, input.AmaneToken.Trim());
             try
             {
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                var resp = await Http.GetAsync(baseUrl + "/api/capabilities", cts.Token);
-                return resp.IsSuccessStatusCode
-                    ? Results.Ok(new { baseUrl, ok = true, message = "连接成功" })
-                    : Results.Ok(new { baseUrl, ok = false, message = $"OpenAver 返回 {(int)resp.StatusCode}" });
+                if (backend == "amane")
+                {
+                    using var req = AmaneRequest(HttpMethod.Get, amaneBase + "/api/health", AmaneToken(db));
+                    using var resp = await Http.SendAsync(req, cts.Token);
+                    if (resp.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                        return Results.Ok(new { baseUrl, backend, amaneBaseUrl = amaneBase, ok = false, message = "Amane token 不正确（401/403）" });
+                    return resp.IsSuccessStatusCode
+                        ? Results.Ok(new { baseUrl, backend, amaneBaseUrl = amaneBase, ok = true, message = "Amane 连接成功" })
+                        : Results.Ok(new { baseUrl, backend, amaneBaseUrl = amaneBase, ok = false, message = $"Amane 返回 {(int)resp.StatusCode}" });
+                }
+                if (baseUrl.Length == 0) return Results.Ok(new { baseUrl, backend, amaneBaseUrl = amaneBase, ok = true, message = "已清除，在线刮削已关闭" });
+                var resp2 = await Http.GetAsync(baseUrl + "/api/capabilities", cts.Token);
+                return resp2.IsSuccessStatusCode
+                    ? Results.Ok(new { baseUrl, backend, amaneBaseUrl = amaneBase, ok = true, message = "连接成功" })
+                    : Results.Ok(new { baseUrl, backend, amaneBaseUrl = amaneBase, ok = false, message = $"OpenAver 返回 {(int)resp2.StatusCode}" });
             }
             catch (Exception ex)
             {
-                return Results.Ok(new { baseUrl, ok = false, message = "无法连接：" + RootMsg(ex) });
+                return Results.Ok(new { baseUrl, backend, amaneBaseUrl = amaneBase, ok = false, message = "无法连接：" + RootMsg(ex) });
             }
         });
 
         app.MapGet("/api/scrape/openaver/lookup", async (string? code) =>
         {
+            var q = (code?.Trim() ?? "").ToUpperInvariant();
+            if (q.Length < 2) return Results.BadRequest("请输入番号（至少 2 个字符）");
+            if (db.GetSetting(BackendKey, "openaver") == "amane") return await AmaneLookup(db, q);
             var baseUrl = db.GetSetting(OpenAverKey, "");
             if (baseUrl.Length == 0) return Results.BadRequest("请先配置 OpenAver 地址");
-            var q = code?.Trim() ?? "";
-            if (q.Length < 2) return Results.BadRequest("请输入番号（至少 2 个字符）");
             JsonElement item;
             try
             {
                 var url = $"{baseUrl}/api/search?q={Uri.EscapeDataString(q)}&mode=exact";
-                using var resp = await Http.GetAsync(url);
+                using var resp = await GetWithRetryAsync(url);
                 if (!resp.IsSuccessStatusCode)
                     return Results.Ok(new { found = false, message = $"OpenAver 返回 {(int)resp.StatusCode}" });
                 using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
@@ -617,29 +640,35 @@ public static class Api
             }
             var m = MapVideo(item);
             var sampleUrls = m.SampleUrls;
+            var coverUrls = m.CoverUrls.ToList();
             // dmm 主源的剧照列表含 CDN 缺号（404）；javbus 源是页面真实列表，按文件名去重合并补缺
             if (m.Source != "javbus")
             {
                 try
                 {
-                    using var resp2 = await Http.GetAsync($"{baseUrl}/api/search?q={Uri.EscapeDataString(q)}&mode=exact&source=javbus");
+                    using var resp2 = await GetWithRetryAsync($"{baseUrl}/api/search?q={Uri.EscapeDataString(q)}&mode=exact&source=javbus");
                     if (resp2.IsSuccessStatusCode)
                     {
                         using var doc2 = JsonDocument.Parse(await resp2.Content.ReadAsStringAsync());
                         var root2 = doc2.RootElement;
                         if (root2.TryGetProperty("success", out var s2) && s2.ValueKind == JsonValueKind.True
-                            && root2.TryGetProperty("data", out var d2) && d2.ValueKind == JsonValueKind.Array && d2.GetArrayLength() > 0
-                            && d2[0].TryGetProperty("sample_images", out var si2) && si2.ValueKind == JsonValueKind.Array)
+                            && root2.TryGetProperty("data", out var d2) && d2.ValueKind == JsonValueKind.Array && d2.GetArrayLength() > 0)
                         {
-                            var seen = new HashSet<string>(sampleUrls.Select(u => u[(u.LastIndexOf('/') + 1)..]), StringComparer.OrdinalIgnoreCase);
-                            var merged = sampleUrls.ToList();
-                            foreach (var e in si2.EnumerateArray())
+                            // 主源封面全部失败时用 javbus 封面兜底
+                            foreach (var cu in GetCoverUrls(d2[0]))
+                                if (!coverUrls.Contains(cu)) coverUrls.Add(cu);
+                            if (d2[0].TryGetProperty("sample_images", out var si2) && si2.ValueKind == JsonValueKind.Array)
                             {
-                                var u = e.GetString();
-                                if (string.IsNullOrEmpty(u) || !u.StartsWith("http")) continue;
-                                if (seen.Add(u[(u.LastIndexOf('/') + 1)..])) merged.Add(u);
+                                var seen = new HashSet<string>(sampleUrls.Select(u => u[(u.LastIndexOf('/') + 1)..]), StringComparer.OrdinalIgnoreCase);
+                                var merged = sampleUrls.ToList();
+                                foreach (var e in si2.EnumerateArray())
+                                {
+                                    var u = e.GetString();
+                                    if (string.IsNullOrEmpty(u) || !u.StartsWith("http")) continue;
+                                    if (seen.Add(u[(u.LastIndexOf('/') + 1)..])) merged.Add(u);
+                                }
+                                sampleUrls = merged.ToArray();
                             }
-                            sampleUrls = merged.ToArray();
                         }
                     }
                 }
@@ -650,13 +679,14 @@ public static class Api
             {
                 try
                 {
-                    using var pr = await Http.GetAsync($"{baseUrl}/api/proxy-image?url={Uri.EscapeDataString(u)}", HttpCompletionOption.ResponseHeadersRead);
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                    using var pr = await Http.GetAsync($"{baseUrl}/api/proxy-image?url={Uri.EscapeDataString(u)}", HttpCompletionOption.ResponseHeadersRead, cts.Token);
                     return (u, ok: pr.StatusCode != System.Net.HttpStatusCode.NotFound);
                 }
                 catch { return (u, ok: true); }
             });
             sampleUrls = (await Task.WhenAll(probes)).Where(r => r.ok).Select(r => r.u).ToArray();
-            var coverDataUrl = m.CoverUrl.Length > 0 ? await TryDownloadDataUrl(baseUrl, m.CoverUrl) : "";
+            var coverDataUrl = await TryDownloadDataUrl(baseUrl, coverUrls);
             return Results.Ok(new
             {
                 found = true,
@@ -683,7 +713,8 @@ public static class Api
         app.MapPost("/api/movies/{id:int}/scrape-samples", async (int id, ScrapeSamplesInput input) =>
         {
             var baseUrl = db.GetSetting(OpenAverKey, "");
-            if (baseUrl.Length == 0) return Results.BadRequest("请先配置 OpenAver 地址");
+            var amaneBase = AmaneBase(db);
+            var amaneToken = AmaneToken(db);
             using var conn = db.Open();
             if (GetMovie(conn, id) is null) return Results.NotFound();
             var urls = (input.Urls ?? []).Where(u => !string.IsNullOrWhiteSpace(u) && u.StartsWith("http")).ToArray();
@@ -698,22 +729,33 @@ public static class Api
             foreach (var f in Directory.EnumerateFiles(dir))
                 hashes.Add(Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(File.ReadAllBytes(f))));
             var added = 0;
-            foreach (var u in urls)
+            var pending = urls.Where(u => downloaded.Add(u)).ToArray();
+            using var sem = new SemaphoreSlim(5);
+            var fetches = pending.Select(async u =>
             {
-                if (!downloaded.Add(u)) continue;
+                await sem.WaitAsync();
                 try
                 {
-                    var bytes = await Http.GetByteArrayAsync($"{baseUrl}/api/proxy-image?url={Uri.EscapeDataString(u)}");
-                    if (bytes.Length == 0) continue;
-                    if (!hashes.Add(Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(bytes)))) continue;
-                    var ext = ExtFromBytes(bytes);
-                    var name = $"hl_{DateTimeOffset.Now.ToUnixTimeMilliseconds()}_{sort}{ext}";
-                    await File.WriteAllBytesAsync(Path.Combine(dir, name), bytes);
-                    InsertAttachmentRow(conn, new AttachmentDto(0, id, ext == ".gif" ? "gif" : "image", $"/posters/{id}/" + name, sort, u));
-                    sort++;
-                    added++;
+                    // Amane 后端产出的资源 URL 指向本机 Amane，直接带 token 拉取；其余走 OpenAver proxy-image
+                    if (u.StartsWith(amaneBase, StringComparison.OrdinalIgnoreCase))
+                        return (u, bytes: (byte[]?)await AmaneGetBytesAsync(u, amaneToken));
+                    if (baseUrl.Length == 0) return (u, bytes: (byte[]?)[]);
+                    return (u, bytes: (byte[]?)await GetImageBytesAsync($"{baseUrl}/api/proxy-image?url={Uri.EscapeDataString(u)}"));
                 }
-                catch { }
+                catch { return (u, bytes: (byte[]?)null); }
+                finally { sem.Release(); }
+            });
+            var fetched = await Task.WhenAll(fetches);
+            foreach (var (u, bytes) in fetched)
+            {
+                if (bytes is null || bytes.Length == 0) continue;
+                if (!hashes.Add(Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(bytes)))) continue;
+                var ext = ExtFromBytes(bytes);
+                var name = $"hl_{DateTimeOffset.Now.ToUnixTimeMilliseconds()}_{sort}{ext}";
+                await File.WriteAllBytesAsync(Path.Combine(dir, name), bytes);
+                InsertAttachmentRow(conn, new AttachmentDto(0, id, ext == ".gif" ? "gif" : "image", $"/posters/{id}/" + name, sort, u));
+                sort++;
+                added++;
             }
             return Results.Ok(new { added });
         });
@@ -836,7 +878,11 @@ public static class Api
 
     // ── OpenAver 在线刮削 ────────────────────────────────
     private const string OpenAverKey = "openaver_base";
-    private record ScrapeConfigInput(string? BaseUrl);
+    private const string BackendKey = "scrape_backend";
+    private const string AmaneBaseKey = "amane_base";
+    private const string AmaneTokenKey = "amane_token";
+    private const string AmaneDefaultBase = "http://127.0.0.1:18000";
+    private record ScrapeConfigInput(string? BaseUrl, string? Backend, string? AmaneBaseUrl, string? AmaneToken);
     private record ScrapeSamplesInput(string[]? Urls);
 
     // OpenAver 始终在本地回环，必须绕过环境代理（127.0.0.1:2216）否则连不上
@@ -848,7 +894,7 @@ public static class Api
     private sealed record MappedVideo(
         string Code, string Title, int? Year, string Director, string Cast, string Company,
         string Series, string ReleaseDate, int? Duration, string Review, string[] Tags,
-        string CoverUrl, string[] SampleUrls, string Url,
+        string[] CoverUrls, string[] SampleUrls, string Url,
         string OriginalTitle, string Label, string Source);
 
     private static string NormalizeBase(string? url)
@@ -864,6 +910,214 @@ public static class Api
     {
         while (ex.InnerException is not null) ex = ex.InnerException;
         return ex.Message;
+    }
+
+    // ── Amane 刮削后端 ────────────────────────────────────
+    private static string AmaneBase(Db db) => db.GetSetting(AmaneBaseKey, AmaneDefaultBase);
+
+    // 用户未在设置里覆盖 token 时，自动读 Amane 桌面版数据目录里的 token 文件
+    private static string AmaneToken(Db db)
+    {
+        var t = db.GetSetting(AmaneTokenKey, "").Trim();
+        if (t.Length > 0) return t;
+        try
+        {
+            var p = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Amane", "token");
+            if (File.Exists(p)) return File.ReadAllText(p).Trim();
+        }
+        catch { }
+        return "";
+    }
+
+    private static HttpRequestMessage AmaneRequest(HttpMethod method, string url, string token, string? jsonBody = null)
+    {
+        var req = new HttpRequestMessage(method, url);
+        if (token.Length > 0) req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + token);
+        if (jsonBody is not null) req.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+        return req;
+    }
+
+    private static async Task<byte[]> AmaneGetBytesAsync(string url, string token)
+    {
+        try
+        {
+            using var req = AmaneRequest(HttpMethod.Get, url, token);
+            using var resp = await Http.SendAsync(req);
+            if (!resp.IsSuccessStatusCode) return [];
+            return await resp.Content.ReadAsByteArrayAsync();
+        }
+        catch { return []; }
+    }
+
+    private static async Task<IResult> AmaneLookup(Db db, string q)
+    {
+        var baseU = AmaneBase(db);
+        var token = AmaneToken(db);
+        JsonElement meta;
+        try
+        {
+            using var createReq = AmaneRequest(HttpMethod.Post, baseU + "/api/tasks", token,
+                JsonSerializer.Serialize(new { type = "scrape", number = q }));
+            using var createResp = await Http.SendAsync(createReq);
+            if (createResp.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                return Results.Ok(new { found = false, message = "Amane token 不正确（401/403），请在刮削设置中检查" });
+            if (!createResp.IsSuccessStatusCode)
+                return Results.Ok(new { found = false, message = $"Amane 返回 {(int)createResp.StatusCode}" });
+            using var createDoc = JsonDocument.Parse(await createResp.Content.ReadAsStringAsync());
+            var taskId = GetStr(createDoc.RootElement, "id") ?? "";
+            if (taskId.Length == 0) return Results.Ok(new { found = false, message = "Amane 未返回任务 ID" });
+            // 首刮约 21s、缓存命中约 2.5s，轮询上限 3 分钟
+            var deadline = DateTime.UtcNow.AddSeconds(180);
+            string metaId = "";
+            while (true)
+            {
+                await Task.Delay(1200);
+                using var tReq = AmaneRequest(HttpMethod.Get, $"{baseU}/api/tasks/{Uri.EscapeDataString(taskId)}", token);
+                using var tResp = await Http.SendAsync(tReq);
+                if (!tResp.IsSuccessStatusCode) continue;
+                using var tDoc = JsonDocument.Parse(await tResp.Content.ReadAsStringAsync());
+                var status = GetStr(tDoc.RootElement, "status") ?? "";
+                if (status is "done" or "completed" or "success")
+                {
+                    metaId = tDoc.RootElement.TryGetProperty("result", out var res) ? GetStr(res, "metadata_id") ?? "" : "";
+                    break;
+                }
+                if (status is "failed" or "error" or "cancelled")
+                {
+                    var err = GetStr(tDoc.RootElement, "error") ?? GetStr(tDoc.RootElement, "message") ?? "";
+                    return Results.Ok(new { found = false, message = string.IsNullOrEmpty(err) ? $"Amane 刮削失败（{status}）" : err });
+                }
+                if (DateTime.UtcNow > deadline) return Results.Ok(new { found = false, message = "Amane 刮削超时（3 分钟）" });
+            }
+            if (metaId.Length == 0) return Results.Ok(new { found = false, message = "Amane 任务未返回元数据" });
+            using var mReq = AmaneRequest(HttpMethod.Get, $"{baseU}/api/metadata/{Uri.EscapeDataString(metaId)}", token);
+            using var mResp = await Http.SendAsync(mReq);
+            if (!mResp.IsSuccessStatusCode) return Results.Ok(new { found = false, message = $"读取 Amane 元数据失败（{(int)mResp.StatusCode}）" });
+            using var mDoc = JsonDocument.Parse(await mResp.Content.ReadAsStringAsync());
+            meta = mDoc.RootElement.TryGetProperty("metadata", out var mm) ? mm.Clone() : mDoc.RootElement.Clone();
+        }
+        catch (Exception ex)
+        {
+            return Results.Ok(new { found = false, message = "无法连接 Amane：" + RootMsg(ex) });
+        }
+        return await AmaneMapResult(baseU, token, meta);
+    }
+
+    private static async Task<IResult> AmaneMapResult(string baseU, string token, JsonElement meta)
+    {
+        var title = GetStr(meta, "title") ?? "";
+        var release = GetStr(meta, "release") ?? "";
+        int? year = null;
+        if (release.Length >= 4 && int.TryParse(release[..4], out var yr) && yr > 0) year = yr;
+        int? duration = null;
+        if (int.TryParse(ExtractNumber(GetStr(meta, "runtime") ?? ""), out var di) && di > 0) duration = di;
+        var originalTitle = title.Any(c => c >= 0x3040 && c <= 0x30FF) ? title : "";
+        var source = "";
+        if (meta.TryGetProperty("field_sources", out var fs) && fs.ValueKind == JsonValueKind.Object)
+            source = GetStr(fs, "title") ?? "";
+        if (source.Length == 0) source = "amane";
+        var sourceUrl = "";
+        if (meta.TryGetProperty("source_urls", out var su))
+        {
+            if (su.ValueKind == JsonValueKind.Array) sourceUrl = su.EnumerateArray().Select(e => e.ValueKind == JsonValueKind.String ? e.GetString() : null).FirstOrDefault(s => !string.IsNullOrEmpty(s)) ?? "";
+            else if (su.ValueKind == JsonValueKind.Object) sourceUrl = su.EnumerateObject().Select(p => p.Value.ValueKind == JsonValueKind.String ? p.Value.GetString() : null).FirstOrDefault(s => !string.IsNullOrEmpty(s)) ?? "";
+        }
+
+        // 剧照：优先 Amane 择优的 extrafanart；为空时合并各站点分组
+        var samples = AmaneStrings(meta, "extrafanart");
+        if (samples.Length == 0 && meta.TryGetProperty("extrafanart_urls", out var ef) && ef.ValueKind == JsonValueKind.Object)
+            samples = ef.EnumerateObject().SelectMany(p => AmaneStrings(p.Value)).Where(u => u.StartsWith("http")).Distinct().ToArray();
+        // 探测过滤：Amane proxy 对上游缺图/占位图返回 404（有负缓存），只保留真实可下载的
+        var probes = samples.Select(async u =>
+        {
+            var url = $"{baseU}/api/resources/proxy?url={Uri.EscapeDataString(u)}";
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                using var pr = AmaneRequest(HttpMethod.Get, url, token);
+                using var resp = await Http.SendAsync(pr, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+                return (url, ok: resp.StatusCode != System.Net.HttpStatusCode.NotFound);
+            }
+            catch { return (url, ok: true); }
+        });
+        var sampleUrls = (await Task.WhenAll(probes)).Where(r => r.ok).Select(r => r.url).Distinct().ToArray();
+
+        // 封面：物化资源直接本地拉取；外链候选走 Amane proxy 逐个回退
+        var coverDataUrl = "";
+        var poster = GetStr(meta, "poster_url") ?? "";
+        if (poster.StartsWith("/"))
+        {
+            var bytes = await AmaneGetBytesAsync(baseU + poster, token);
+            if (bytes.Length > 0) coverDataUrl = $"data:{GuessMime(bytes)};base64,{Convert.ToBase64String(bytes)}";
+        }
+        if (coverDataUrl.Length == 0)
+        {
+            var candidates = new List<string>();
+            if (poster.StartsWith("http")) candidates.Add(poster);
+            candidates.AddRange(AmaneStrings(meta, "poster_urls"));
+            candidates.AddRange(AmaneStrings(meta, "thumb_urls"));
+            foreach (var c in candidates.Where(c => c.StartsWith("http")).Distinct())
+            {
+                var bytes = await AmaneGetBytesAsync($"{baseU}/api/resources/proxy?url={Uri.EscapeDataString(c)}", token);
+                if (bytes.Length > 0) { coverDataUrl = $"data:{GuessMime(bytes)};base64,{Convert.ToBase64String(bytes)}"; break; }
+            }
+        }
+
+        return Results.Ok(new
+        {
+            found = true,
+            code = GetStr(meta, "number") ?? "",
+            title,
+            year,
+            director = string.Join(", ", AmaneStrings(meta, "directors")),
+            cast = string.Join(", ", AmaneStrings(meta, "actors").SelectMany(SplitActors).Distinct()),
+            company = GetStr(meta, "studio") ?? "",
+            series = AmaneSeriesName(meta),
+            originalTitle,
+            label = GetStr(meta, "publisher") ?? "",
+            source,
+            releaseDate = release,
+            duration,
+            review = GetStr(meta, "plot") ?? "",
+            tags = AmaneStrings(meta, "tags"),
+            coverDataUrl,
+            sampleUrls,
+            sourceUrl
+        });
+    }
+
+    private static string[] AmaneStrings(JsonElement e, string name)
+    {
+        if (e.ValueKind != JsonValueKind.Object || !e.TryGetProperty(name, out var arr) || arr.ValueKind != JsonValueKind.Array) return [];
+        var list = new List<string>();
+        foreach (var el in arr.EnumerateArray())
+        {
+            string? s = el.ValueKind switch
+            {
+                JsonValueKind.String => el.GetString(),
+                JsonValueKind.Object => GetStr(el, "name") ?? GetStr(el, "title"),
+                _ => null
+            };
+            if (!string.IsNullOrWhiteSpace(s)) list.Add(s.Trim());
+        }
+        return list.Distinct().ToArray();
+    }
+
+    private static string[] AmaneStrings(JsonElement arr)
+    {
+        if (arr.ValueKind != JsonValueKind.Array) return [];
+        return arr.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString() ?? "").Where(s => s.Length > 0).ToArray();
+    }
+
+    private static string AmaneSeriesName(JsonElement meta)
+    {
+        if (!meta.TryGetProperty("series", out var s)) return "";
+        return s.ValueKind switch
+        {
+            JsonValueKind.String => s.GetString() ?? "",
+            JsonValueKind.Object => GetStr(s, "name") ?? GetStr(s, "title") ?? "",
+            _ => ""
+        };
     }
 
     private static MappedVideo MapVideo(JsonElement v)
@@ -894,8 +1148,20 @@ public static class Api
         var review = S("_summary", "summary", "plot", "outline", "description");
         return new MappedVideo(
             code, title, year, director, cast, company, series, releaseDate, duration, review,
-            GetTags(v), S("cover", "cover_url", "preview_cover_url", "coverUrl"), GetSampleUrls(v),
+            GetTags(v), GetCoverUrls(v), GetSampleUrls(v),
             S("url", "detail_url", "source_url"), originalTitle, label, source);
+    }
+
+    // 封面候选：大图常被图床防盗链拦截，preview 缩略图更稳，按序回退逐个尝试
+    private static string[] GetCoverUrls(JsonElement v)
+    {
+        var list = new List<string>();
+        foreach (var n in new[] { "cover", "cover_url", "preview_cover_url", "coverUrl" })
+        {
+            var s = GetStr(v, n);
+            if (!string.IsNullOrEmpty(s) && s.StartsWith("http") && !list.Contains(s)) list.Add(s);
+        }
+        return list.ToArray();
     }
 
     private static string? GetStr(JsonElement e, string name)
@@ -924,6 +1190,11 @@ public static class Api
     }
 
     private static readonly char[] ListSep = { ',', '、', '/', ';', '|' };
+    // 演员名额外按空格/全角逗号拆：刮削源常把多主演塞进一个空格分隔的字符串；演员名均为中日文不含空格，误拆风险低
+    private static readonly char[] ActorSep = { ',', '，', '、', '/', ';', '|', ' ' };
+
+    private static string[] SplitActors(string s) =>
+        s.Split(ActorSep, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
     private static string JoinActors(JsonElement v)
     {
@@ -932,15 +1203,15 @@ public static class Api
         if (a.ValueKind == JsonValueKind.Array)
             foreach (var el in a.EnumerateArray())
             {
-                if (el.ValueKind == JsonValueKind.String) { var s = el.GetString(); if (!string.IsNullOrWhiteSpace(s)) names.Add(s.Trim()); }
+                if (el.ValueKind == JsonValueKind.String) { var s = el.GetString(); if (!string.IsNullOrWhiteSpace(s)) names.AddRange(SplitActors(s)); }
                 else if (el.ValueKind == JsonValueKind.Object)
                 {
                     var n = GetStr(el, "name") ?? GetStr(el, "actor") ?? GetStr(el, "title");
-                    if (!string.IsNullOrWhiteSpace(n)) names.Add(n);
+                    if (!string.IsNullOrWhiteSpace(n)) names.AddRange(SplitActors(n));
                 }
             }
         else if (a.ValueKind == JsonValueKind.String)
-            names.AddRange((a.GetString() ?? "").Split(ListSep, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+            names.AddRange(SplitActors(a.GetString() ?? ""));
         return string.Join(", ", names.Where(n => n.Length > 0).Distinct());
     }
 
@@ -981,15 +1252,44 @@ public static class Api
         return [];
     }
 
-    private static async Task<string> TryDownloadDataUrl(string baseUrl, string remoteUrl)
+    // GetAsync 只在网络错误/超时抛异常（404 等状态码不抛），失败自动重试一次
+    private static async Task<HttpResponseMessage> GetWithRetryAsync(string url)
+    {
+        try { return await Http.GetAsync(url); }
+        catch { await Task.Delay(500); return await Http.GetAsync(url); }
+    }
+
+    // 404 是上游确定性缺图（DMM CDN 常见），重试无意义；其他失败自动重试一次
+    private static async Task<byte[]> GetImageBytesAsync(string url)
     {
         try
         {
-            var bytes = await Http.GetByteArrayAsync($"{baseUrl}/api/proxy-image?url={Uri.EscapeDataString(remoteUrl)}");
-            if (bytes.Length == 0) return "";
-            return $"data:{GuessMime(bytes)};base64,{Convert.ToBase64String(bytes)}";
+            return await Http.GetByteArrayAsync(url);
         }
-        catch { return ""; }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            return [];
+        }
+        catch
+        {
+            await Task.Delay(500);
+            return await Http.GetByteArrayAsync(url);
+        }
+    }
+
+    private static async Task<string> TryDownloadDataUrl(string baseUrl, IReadOnlyList<string> remoteUrls)
+    {
+        foreach (var remoteUrl in remoteUrls)
+        {
+            try
+            {
+                var bytes = await GetImageBytesAsync($"{baseUrl}/api/proxy-image?url={Uri.EscapeDataString(remoteUrl)}");
+                if (bytes.Length == 0) continue;
+                return $"data:{GuessMime(bytes)};base64,{Convert.ToBase64String(bytes)}";
+            }
+            catch { }
+        }
+        return "";
     }
 
     private static string GuessMime(byte[] b) => ExtFromBytes(b) switch
