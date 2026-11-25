@@ -76,6 +76,9 @@ public sealed class Db
         using var backfill = conn.CreateCommand();
         backfill.CommandText = "INSERT OR IGNORE INTO tags(name) SELECT DISTINCT tag FROM movie_tags";
         backfill.ExecuteNonQuery();
+        using var upperCode = conn.CreateCommand();
+        upperCode.CommandText = "UPDATE movies SET code = UPPER(code) WHERE code <> '' AND code <> UPPER(code)";
+        upperCode.ExecuteNonQuery();
         using var info = conn.CreateCommand();
         info.CommandText = "PRAGMA table_info(movies)";
         var cols = new HashSet<string>();

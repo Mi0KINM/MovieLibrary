@@ -77,7 +77,7 @@ public static class Api
         {
             if (string.IsNullOrWhiteSpace(input.Title)) return Results.BadRequest("片名不能为空");
             using var conn = db.Open();
-            var code = input.Code?.Trim() ?? "";
+            var code = NormCode(input.Code);
             if (code.Length > 0)
             {
                 using var dup = conn.CreateCommand();
@@ -459,7 +459,7 @@ public static class Api
                 {
                     folder = dir,
                     title = nfo?.Title ?? name,
-                    code = nfo?.Code ?? ParseCode(name),
+                    code = NormCode(nfo?.Code ?? ParseCode(name)),
                     cover = cover is null ? "" : Path.GetFileName(cover),
                     previews,
                     hasNfo = nfo is not null
@@ -508,7 +508,7 @@ public static class Api
                         nfo?.Cast,
                         nfo?.Company,
                         nfo?.Series,
-                        nfo?.Code ?? ParseCode(folderName),
+                        NormCode(nfo?.Code ?? ParseCode(folderName)),
                         nfo?.ReleaseDate,
                         nfo?.Duration,
                         0,
@@ -783,6 +783,9 @@ public static class Api
         var m = CodeRx.Match(folderName.Trim());
         return m.Success ? m.Groups[1].Value.ToUpperInvariant() + "-" + m.Groups[2].Value : "";
     }
+
+    // 番号统一大写入库：卡片、详情标题等所有展示位自然一致
+    private static string NormCode(string? s) => (s ?? "").Trim().ToUpperInvariant();
 
     private sealed record NfoData(
         string? Title, int? Year, string? Director, string? Cast, string? Company,
@@ -1440,7 +1443,7 @@ public static class Api
         cmd.Parameters.AddWithValue("$original_title", input.OriginalTitle?.Trim() ?? "");
         cmd.Parameters.AddWithValue("$label", input.Label?.Trim() ?? "");
         cmd.Parameters.AddWithValue("$source", input.Source?.Trim() ?? "");
-        cmd.Parameters.AddWithValue("$code", input.Code?.Trim() ?? "");
+        cmd.Parameters.AddWithValue("$code", NormCode(input.Code));
         cmd.Parameters.AddWithValue("$release_date", input.ReleaseDate?.Trim() ?? "");
         cmd.Parameters.AddWithValue("$duration", input.Duration ?? 0);
         cmd.Parameters.AddWithValue("$rating", Math.Clamp(input.Rating, 0, 5));
