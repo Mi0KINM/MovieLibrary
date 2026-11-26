@@ -57,14 +57,15 @@ const app = createApp({
   components: { StarDisplay, StarInput },
   data() {
     return {
-      movies: [], total: 0, page: 1, pageSize: 48, loading: false,
-      meta: { tags: [], years: [], series: [], seriesFacets: [], labelFacets: [], actors: [], tagGroups: {}, stats: { total: 0, avg: 0, thisYear: 0 } },
+      movies: [], total: 0, page: 1, pageSize: 25, loading: false,
+      meta: { tags: [], years: [], series: [], seriesFacets: [], labelFacets: [], actors: [], tagRules: [], tagGroups: {}, stats: { total: 0, avg: 0, thisYear: 0 } },
       filters: { q: '', tags: [], series: '', cast: '', label: '', minRate: 0, year: '', sort: 'added' },
       section: 'library',
       facetTab: 'tags',
+      actorTab: 'active', actorPage: 1, actorPageSize: 30,
       facetFocus: '',
       tagPicker: { open: false, q: '' },
-      tagMgr: { open: false, sel: [], editing: null, editValue: '', mergeTarget: '', addTag: '', groups: {}, groupBulk: '', busy: false },
+      tagMgr: { open: false, tab: 'tags', sel: [], editing: null, editValue: '', mergeTarget: '', addTag: '', groups: {}, groupBulk: '', busy: false },
       view: localStorage.getItem('mv-view') || 'grid',
       detail: null,
       modal: {
@@ -74,12 +75,12 @@ const app = createApp({
       },
       tagInput: '', saving: false,
       scrape: { code: '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [] },
-      scrapeCfg: { open: false, baseUrl: '', backend: 'openaver', amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', busy: false, ok: null, msg: '' },
+      scrapeCfg: { open: false, baseUrl: '', backend: 'openaver', amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', busy: false, ok: null, msg: '' },
       scrapeBackend: 'openaver',
       lightbox: { open: false, index: 0 },
       dragIndex: null, dropIndex: null, hlBusy: false,
       imp: { open: false, busy: false, root: '', items: [], scanned: false, msg: '' },
-      toast: null, toastTimer: null, searchTimer: null, observer: null
+      toast: null, toastTimer: null, searchTimer: null
     };
   },
   computed: {
@@ -91,6 +92,13 @@ const app = createApp({
     },
     groupNameList() {
       return [...new Set(Object.values(this.meta.tagGroups || {}))];
+    },
+    batchCodes() {
+      return [...new Set((this.scrape.batchText || '').split(/[\s,，;；]+/).map(s => s.trim().toUpperCase()).filter(s => s.length >= 2))];
+    },
+    batchStats() {
+      const rs = this.scrape.batchResults || [];
+      return { ok: rs.filter(r => r.ok && !r.updated).length, upd: rs.filter(r => r.ok && r.updated).length, fail: rs.filter(r => !r.ok).length };
     },
     groupedTags() {
       const gm = this.meta.tagGroups || {};
@@ -110,10 +118,30 @@ const app = createApp({
       return this.meta.tags.filter(t => t.name.toLowerCase().includes(q));
     },
     suggestedTags() {
-      return this.meta.tags.map(t => t.name).filter(t => !this.modal.form.tags.includes(t)).slice(0, 8);
+      const kw = this.tagInput.trim().toUpperCase();
+      const names = this.meta.tags.map(t => t.name).filter(t => !this.modal.form.tags.includes(t));
+      return (kw ? names.filter(t => t.toUpperCase().includes(kw)) : names).slice(0, 8);
     },
     currentAttachment() {
       return (this.detail && this.detail.attachments[this.lightbox.index]) || null;
+    },
+    totalPages() {
+      return Math.max(1, Math.ceil(this.total / this.pageSize));
+    },
+    actorCounts() {
+      const c = { active: 0, retired: 0, trans: 0 };
+      for (const f of this.meta.actors) c[f.cat === 'retired' || f.cat === 'trans' ? f.cat : 'active']++;
+      return c;
+    },
+    actorFiltered() {
+      return this.meta.actors.filter(f => this.actorTab === 'active' ? (f.cat !== 'retired' && f.cat !== 'trans') : f.cat === this.actorTab);
+    },
+    actorTotalPages() {
+      return Math.max(1, Math.ceil(this.actorFiltered.length / this.actorPageSize));
+    },
+    actorPaged() {
+      const s = (this.actorPage - 1) * this.actorPageSize;
+      return this.actorFiltered.slice(s, s + this.actorPageSize);
     }
   },
   watch: {
@@ -122,14 +150,9 @@ const app = createApp({
   mounted() {
     this.loadMeta();
     this.loadMovies(true);
-    this.observer = new IntersectionObserver(entries => {
-      if (entries[0].isIntersecting && !this.loading && this.movies.length < this.total) this.loadMovies(false);
-    }, { rootMargin: '400px' });
-    this.observer.observe(document.getElementById('sentinel'));
     window.addEventListener('keydown', this.onKey);
   },
   beforeUnmount() {
-    this.observer?.disconnect();
     window.removeEventListener('keydown', this.onKey);
   },
   methods: {
@@ -175,16 +198,54 @@ const app = createApp({
     async loadMovies(reset) {
       if (this.loading) return;
       this.loading = true;
-      if (reset) { this.page = 1; this.movies = []; this.total = 0; }
+      if (reset) this.page = 1;
       try {
         const data = await api('/api/movies?' + this.buildQuery());
         this.total = data.total;
-        this.movies = reset ? data.items : this.movies.concat(data.items);
-        this.page++;
+        this.movies = data.items;
+        if (this.page > this.totalPages) {
+          this.page = this.totalPages;
+          const d2 = await api('/api/movies?' + this.buildQuery());
+          this.movies = d2.items;
+        }
       } catch (e) {
         this.showToast(e.message);
       } finally {
         this.loading = false;
+      }
+    },
+    goToPage(n) {
+      const p = Math.min(Math.max(1, n), this.totalPages);
+      if (p === this.page || this.loading) return;
+      this.page = p;
+      this.loadMovies(false).then(() => {
+        const sc = document.querySelector('main.body');
+        if (sc) sc.scrollTo({ top: 0 });
+        window.scrollTo({ top: 0 });
+      });
+    },
+    setActorTab(t) {
+      if (this.actorTab === t) return;
+      this.actorTab = t;
+      this.actorPage = 1;
+    },
+    goActorPage(n) {
+      const p = Math.min(Math.max(1, n), this.actorTotalPages);
+      if (p === this.actorPage) return;
+      this.actorPage = p;
+      nextTick(() => {
+        const sc = document.querySelector('main.body');
+        if (sc) sc.scrollTo({ top: 0 });
+        window.scrollTo({ top: 0 });
+      });
+    },
+    async cycleActorCat(f) {
+      const next = f.cat === 'retired' ? 'trans' : f.cat === 'trans' ? 'active' : 'retired';
+      try {
+        await api('/api/actors/category', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: f.name, cat: next === 'active' ? '' : next }) });
+        f.cat = next === 'active' ? '' : next;
+      } catch (e) {
+        this.showToast(e.message);
       }
     },
     reload() { this.loadMovies(true); },
@@ -193,7 +254,7 @@ const app = createApp({
       clearTimeout(this.searchTimer);
       this.searchTimer = setTimeout(() => this.reload(), 300);
     },
-    setSection(s) { this.section = s; if (s === 'tags') this.facetTab = 'tags'; },
+    setSection(s) { this.section = s; if (s === 'tags') this.facetTab = 'tags'; if (s === 'actors') this.actorPage = 1; },
     pickFacet(name) {
       this.filters.cast = name;
       this.section = 'library';
@@ -238,7 +299,20 @@ const app = createApp({
       this.section = 'library';
       this.reload();
     },
-    openTagMgr() { this.tagMgr = { open: true, sel: [], editing: null, editValue: '', mergeTarget: '', addTag: '', groups: Object.assign({}, this.meta.tagGroups || {}), groupBulk: '', busy: false }; },
+    async delTagRule(source) {
+      if (!confirm(`撤销规则「${source}」？今后导入遇到它将不再自动替换。`)) return;
+      this.tagMgr.busy = true;
+      try {
+        await api('/api/tags/rule/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source }) });
+        await this.loadMeta();
+        this.tagMgr.groups = Object.assign({}, this.meta.tagGroups || {});
+        this.showToast('已撤销规则');
+      } catch (e) {
+        this.showToast(e.message);
+      }
+      this.tagMgr.busy = false;
+    },
+    openTagMgr() { this.tagMgr = { open: true, tab: 'tags', sel: [], editing: null, editValue: '', mergeTarget: '', addTag: '', groups: Object.assign({}, this.meta.tagGroups || {}), groupBulk: '', busy: false }; },
     async saveTagGroup(tags, grp) {
       grp = (grp || '').trim();
       this.tagMgr.busy = true;
@@ -349,7 +423,7 @@ const app = createApp({
     },
     closeModal() { if (!this.saving) this.modal.open = false; },
     addTag() {
-      const t = this.tagInput.trim().replace(/,+$/, '');
+      const t = this.tagInput.trim().replace(/,+$/, '').toUpperCase();
       if (t && !this.modal.form.tags.includes(t)) this.modal.form.tags.push(t);
       this.tagInput = '';
     },
@@ -597,16 +671,17 @@ const app = createApp({
       }
     },
     resetScrape(code) {
-      this.scrape = { code: code || '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [] };
+      this.scrape = { code: code || '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [], batchMode: false, batchText: '', batchBusy: false, batchStop: false, batchResults: [], batchDone: 0 };
     },
     async openScrapeConfig() {
-      this.scrapeCfg = { open: true, baseUrl: '', backend: 'openaver', amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', busy: false, ok: null, msg: '' };
+      this.scrapeCfg = { open: true, baseUrl: '', backend: 'openaver', amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', busy: false, ok: null, msg: '' };
       try {
         const r = await api('/api/scrape/config');
         this.scrapeCfg.baseUrl = r.baseUrl || '';
         this.scrapeCfg.backend = r.backend || 'openaver';
         this.scrapeCfg.amaneBaseUrl = r.amaneBaseUrl || 'http://127.0.0.1:18000';
         this.scrapeCfg.amaneToken = r.amaneToken || '';
+        this.scrapeCfg.amaneExe = r.amaneExe || '';
       } catch (e) { this.scrapeCfg.msg = e.message; this.scrapeCfg.ok = false; }
     },
     async saveScrapeConfig() {
@@ -614,7 +689,7 @@ const app = createApp({
       this.scrapeCfg.busy = true;
       this.scrapeCfg.msg = '';
       try {
-        const r = await api('/api/scrape/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ baseUrl: this.scrapeCfg.baseUrl, backend: this.scrapeCfg.backend, amaneBaseUrl: this.scrapeCfg.amaneBaseUrl, amaneToken: this.scrapeCfg.amaneToken }) });
+        const r = await api('/api/scrape/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ baseUrl: this.scrapeCfg.baseUrl, backend: this.scrapeCfg.backend, amaneBaseUrl: this.scrapeCfg.amaneBaseUrl, amaneToken: this.scrapeCfg.amaneToken, amaneExe: this.scrapeCfg.amaneExe }) });
         this.scrapeCfg.ok = r.ok;
         this.scrapeCfg.msg = r.message;
         this.scrapeCfg.baseUrl = r.baseUrl;
@@ -628,6 +703,28 @@ const app = createApp({
       } finally {
         this.scrapeCfg.busy = false;
       }
+    },
+    async runBatch() {
+      if (this.scrape.batchBusy || !this.batchCodes.length) return;
+      this.scrape.batchBusy = true;
+      this.scrape.batchStop = false;
+      this.scrape.batchResults = [];
+      this.scrape.batchDone = 0;
+      for (const code of this.batchCodes) {
+        if (this.scrape.batchStop) break;
+        let r;
+        try {
+          r = await api('/api/scrape/auto', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
+        } catch (e) {
+          r = { ok: false, code, title: '', message: e.message, samples: 0, updated: false };
+        }
+        this.scrape.batchResults.push(r);
+        this.scrape.batchDone++;
+      }
+      this.scrape.batchBusy = false;
+      await Promise.all([this.reload(), this.loadMeta()]);
+      const s = this.batchStats;
+      this.showToast(`批量刮削完成：成功 ${s.ok} · 更新 ${s.upd} · 失败 ${s.fail}${this.scrape.batchStop ? '（已停止）' : ''}`, null, null, 6000);
     },
     async doScrape() {
       if (this.scrape.busy || !this.scrape.code) return;

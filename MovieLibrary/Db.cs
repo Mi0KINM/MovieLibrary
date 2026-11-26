@@ -68,6 +68,10 @@ public sealed class Db
             CREATE TABLE IF NOT EXISTS tags(
                 name TEXT PRIMARY KEY
             );
+            CREATE TABLE IF NOT EXISTS actor_category(
+                name TEXT PRIMARY KEY COLLATE NOCASE,
+                cat TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_movies_year ON movies(year);
             CREATE INDEX IF NOT EXISTS idx_movies_rating ON movies(rating);
             CREATE INDEX IF NOT EXISTS idx_movie_tags_tag ON movie_tags(tag);
@@ -79,6 +83,19 @@ public sealed class Db
         using var upperCode = conn.CreateCommand();
         upperCode.CommandText = "UPDATE movies SET code = UPPER(code) WHERE code <> '' AND code <> UPPER(code)";
         upperCode.ExecuteNonQuery();
+        using var upperTag = conn.CreateCommand();
+        upperTag.CommandText = """
+            UPDATE OR IGNORE movie_tags SET tag = UPPER(tag) WHERE tag <> UPPER(tag);
+            DELETE FROM movie_tags WHERE tag <> UPPER(tag);
+            UPDATE OR IGNORE tags SET name = UPPER(name) WHERE name <> UPPER(name);
+            DELETE FROM tags WHERE name <> UPPER(name);
+            UPDATE OR IGNORE tag_group SET tag = UPPER(tag) WHERE tag <> UPPER(tag);
+            DELETE FROM tag_group WHERE tag <> UPPER(tag);
+            UPDATE OR IGNORE tag_rules SET source = UPPER(source) WHERE source <> UPPER(source);
+            DELETE FROM tag_rules WHERE source <> UPPER(source);
+            UPDATE tag_rules SET target = UPPER(target) WHERE target <> '' AND target <> UPPER(target);
+            """;
+        upperTag.ExecuteNonQuery();
         using var info = conn.CreateCommand();
         info.CommandText = "PRAGMA table_info(movies)";
         var cols = new HashSet<string>();
@@ -151,5 +168,9 @@ public record TagMergeInput(string[] Sources, string Target);
 public record TagDeleteInput(string[] Tags);
 
 public record TagAddInput(string Tag);
+
+public record ActorCategoryInput(string Name, string Cat);
+
+public record TagRuleDeleteInput(string? Source);
 
 public record TagGroupInput(string?[] Tags, string? Grp);

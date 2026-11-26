@@ -164,25 +164,42 @@
       </tbody>
     </table>
 
-    <div id="sentinel" v-show="movies.length < total" class="sentinel">
-      <span v-if="loading" class="spinner"></span>
-      <span v-else class="load-hint">向下滚动加载更多</span>
+    <div class="pager" v-if="movies.length || loading">
+      <button class="btn ghost small" :disabled="page<=1 || loading" @click="goToPage(1)">首页</button>
+      <button class="btn ghost small" :disabled="page<=1 || loading" @click="goToPage(page-1)">上一页</button>
+      <span class="pager-info">第 {{ page }} / {{ totalPages }} 页 · 共 {{ total }} 部</span>
+      <button class="btn ghost small" :disabled="page>=totalPages || loading" @click="goToPage(page+1)">下一页</button>
+      <button class="btn ghost small" :disabled="page>=totalPages || loading" @click="goToPage(totalPages)">末页</button>
     </div>
-    <p v-if="movies.length && movies.length >= total" class="end-hint">— 已加载全部 {{ total }} 部 —</p>
     </div>
     <div v-if="section!=='library'" class="facet-view" :class="{wide: section==='actors' || section==='tags' || section==='companies'}">
-      <h3 v-if="section!=='tags'" class="facet-title">{{ facetTitle }}</h3>
-      <div v-if="section==='actors'" class="actor-grid">
-        <button class="actor-card" :class="{focus: facetFocus && facetFocus.includes(f.name)}" v-for="f in meta.actors" :key="f.name" @click="pickFacet(f.name)" title="点击按此演员筛选片库">
-          <div class="actor-cover">
-            <img v-if="f.cover" :src="f.cover" loading="lazy" :alt="f.name">
-            <div v-else class="poster-ph">{{ f.name.charAt(0) }}</div>
-            <span class="actor-count">{{ f.count }} 部</span>
-          </div>
-          <div class="actor-name">{{ f.name }}</div>
-        </button>
-        <p v-if="!meta.actors.length" class="facet-empty">暂无数据</p>
-      </div>
+      <h3 v-if="section!=='tags' && section!=='actors'" class="facet-title">{{ facetTitle }}</h3>
+      <template v-if="section==='actors'">
+        <div class="facet-tabs">
+          <button :class="{on: actorTab==='active'}" @click="setActorTab('active')">活跃 {{ actorCounts.active }}</button>
+          <button :class="{on: actorTab==='retired'}" @click="setActorTab('retired')">引退 {{ actorCounts.retired }}</button>
+          <button :class="{on: actorTab==='trans'}" @click="setActorTab('trans')">人妖 {{ actorCounts.trans }}</button>
+        </div>
+        <div class="actor-grid cols6">
+          <button class="actor-card" :class="{focus: facetFocus && facetFocus.includes(f.name)}" v-for="f in actorPaged" :key="f.name" @click="pickFacet(f.name)" title="点击按此演员筛选片库">
+            <div class="actor-cover">
+              <img v-if="f.cover" :src="f.cover" loading="lazy" :alt="f.name">
+              <div v-else class="poster-ph">{{ f.name.charAt(0) }}</div>
+              <span class="actor-count">{{ f.count }} 部</span>
+              <span class="actor-cat" :class="f.cat || 'active'" @click.stop="cycleActorCat(f)" title="点击切换分类：活跃 → 引退 → 人妖">{{ {active:'活跃', retired:'引退', trans:'人妖'}[f.cat || 'active'] }}</span>
+            </div>
+            <div class="actor-name">{{ f.name }}</div>
+          </button>
+          <p v-if="!actorPaged.length" class="facet-empty">暂无数据</p>
+        </div>
+        <div class="pager" v-if="actorFiltered.length">
+          <button class="btn ghost small" :disabled="actorPage<=1" @click="goActorPage(1)">首页</button>
+          <button class="btn ghost small" :disabled="actorPage<=1" @click="goActorPage(actorPage-1)">上一页</button>
+          <span class="pager-info">第 {{ actorPage }} / {{ actorTotalPages }} 页 · 共 {{ actorFiltered.length }} 人</span>
+          <button class="btn ghost small" :disabled="actorPage>=actorTotalPages" @click="goActorPage(actorPage+1)">下一页</button>
+          <button class="btn ghost small" :disabled="actorPage>=actorTotalPages" @click="goActorPage(actorTotalPages)">末页</button>
+        </div>
+      </template>
       <div v-if="section==='companies'" class="actor-grid">
         <button class="actor-card" :class="{focus: facetFocus===f.name}" v-for="f in meta.labelFacets" :key="f.name" @click="pickLabelFacet(f.name)" title="点击按此厂牌筛选片库">
           <div class="actor-cover">
@@ -328,7 +345,7 @@
       <div class="modal">
         <h3>{{ modal.mode==='scrape' ? '刮削作品' : modal.mode==='add' ? '手动输入' : '编辑作品' }}</h3>
         <div class="scrape">
-          <div class="scrape-input">
+          <div class="scrape-input" v-show="!scrape.batchMode">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/><circle cx="12" cy="12" r="3.2"/></svg>
             <input ref="scrapeInput" v-model.trim="scrape.code" placeholder="输入番号在线刮削，如 SSNI-111" @input="scrape.code = scrape.code.toUpperCase()" @keyup.enter="doScrape" :disabled="scrape.busy || saving">
             <button class="btn primary small" :disabled="scrape.busy || saving || !scrape.code" @click="doScrape">
@@ -338,7 +355,7 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-2.7 1.1V21a2 2 0 1 1-4 0v-.1A1.6 1.6 0 0 0 7 19.4a1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.6 1.6 0 0 0 3 15H3a2 2 0 1 1 0-4h.1A1.6 1.6 0 0 0 4.6 9a1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.6 1.6 0 0 0 9 4.6V4a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 2.7 1.1l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.6 1.6 0 0 0 19.4 9H21a2 2 0 1 1 0 4z"/></svg>
             </button>
           </div>
-          <div class="scrape-result" v-if="scrape.done">
+          <div class="scrape-result" v-if="scrape.done && !scrape.batchMode">
             <template v-if="scrape.found">
               <span class="ok">✓ 已匹配《{{ scrape.title }}》<i v-if="scrape.sourceUrl"> · <a :href="scrape.sourceUrl" target="_blank" rel="noopener">来源</a></i></span>
               <label class="scrape-samples" v-if="scrape.sampleCount>0 && modal.mode!=='scrape'" title="保存后自动下载这些预览图作为剧照">
@@ -347,6 +364,26 @@
               <span class="scrape-auto" v-if="modal.mode==='scrape' && scrape.found">{{ saving ? '自动保存中…' : '匹配后自动保存' }}</span>
             </template>
             <span class="err" v-else>{{ scrape.message }}</span>
+          </div>
+          <div class="batch" v-if="modal.mode==='scrape'">
+            <div class="batch-bar">
+              <button class="btn ghost small" type="button" @click="scrape.batchMode=!scrape.batchMode">{{ scrape.batchMode ? '返回单部刮削' : '批量刮削' }}</button>
+              <small v-if="scrape.batchMode">每行一个番号，也可空格 / 逗号分隔；库中同番号自动合并更新</small>
+            </div>
+            <template v-if="scrape.batchMode">
+              <textarea class="batch-input" v-model="scrape.batchText" placeholder="SSNI-111&#10;ABP-440&#10;MISM-459" :disabled="scrape.batchBusy" @input="scrape.batchText = scrape.batchText.toUpperCase()"></textarea>
+              <div class="batch-actions">
+                <button class="btn primary small" :disabled="scrape.batchBusy || saving || !batchCodes.length" @click="runBatch">{{ scrape.batchBusy ? '刮削中 ' + scrape.batchDone + '/' + batchCodes.length + '…' : '开始批量刮削（' + batchCodes.length + '）' }}</button>
+                <button class="btn ghost small" v-if="scrape.batchBusy" @click="scrape.batchStop=true">停止</button>
+              </div>
+              <div class="batch-list" v-if="scrape.batchResults.length">
+                <div v-for="(r,i) in scrape.batchResults" :key="i" class="batch-row" :class="r.ok ? (r.updated?'upd':'ok') : 'err'">
+                  <span class="b-code">{{ r.code }}</span>
+                  <span class="b-msg">{{ r.ok ? r.title + (r.samples ? ' +' + r.samples + ' 张剧照' : '') + (r.updated ? '（更新）' : '') : r.message }}</span>
+                </div>
+                <div class="batch-sum">成功 {{ batchStats.ok }} · 更新 {{ batchStats.upd }} · 失败 {{ batchStats.fail }}</div>
+              </div>
+            </template>
           </div>
         </div>
         <template v-if="modal.mode!=='scrape'">
@@ -417,7 +454,7 @@
           <label>标签</label>
           <div class="tagbox">
             <span class="tag-pill" v-for="t in modal.form.tags" :key="t">{{ t }}<b @click="dropTag(t)">×</b></span>
-            <input v-model="tagInput" @keydown.enter.prevent="addTag" @keydown="onTagKey" @keydown.backspace="tagInput==='' && modal.form.tags.pop()" placeholder="输入后回车添加">
+            <input v-model="tagInput" @input="tagInput = tagInput.toUpperCase()" @keydown.enter.prevent="addTag" @keydown="onTagKey" @keydown.backspace="tagInput==='' && modal.form.tags.pop()" placeholder="输入后回车添加">
           </div>
           <div class="tag-suggest" v-if="suggestedTags.length">
             <span v-for="t in suggestedTags" :key="t" @click="pickTag(t)">+ {{ t }}</span>
@@ -507,7 +544,7 @@
           </div>
         </template>
         <template v-else>
-          <p class="imp-hint">打开 Amane 桌面应用（默认地址 http://127.0.0.1:18000）。Token 默认自动读取 Amane 本机数据目录，通常无需填写。保存时会自动测试连接。Amane 已刮削过的番号会命中缓存，秒级返回。</p>
+          <p class="imp-hint">打开 Amane 桌面应用（默认地址 http://127.0.0.1:18000）。Token 默认自动读取 Amane 本机数据目录，通常无需填写。保存时会自动测试连接。刮削时若发现 Amane 未运行，会自动启动本机的 Amane.exe 并等待就绪。Amane 已刮削过的番号会命中缓存，秒级返回。</p>
           <div class="field">
             <label>服务地址</label>
             <input v-model.trim="scrapeCfg.amaneBaseUrl" placeholder="http://127.0.0.1:18000" @keyup.enter="saveScrapeConfig">
@@ -515,6 +552,10 @@
           <div class="field">
             <label>Token（可选）</label>
             <input v-model.trim="scrapeCfg.amaneToken" type="password" placeholder="留空 = 自动读取本机 token" @keyup.enter="saveScrapeConfig">
+          </div>
+          <div class="field">
+            <label>程序路径（可选）</label>
+            <input v-model.trim="scrapeCfg.amaneExe" placeholder="留空 = 自动在 Downloads / 常见安装目录探测 Amane.exe" @keyup.enter="saveScrapeConfig">
           </div>
         </template>
         <p class="cfg-msg" :class="scrapeCfg.ok===false ? 'err' : 'ok'" v-if="scrapeCfg.msg">{{ scrapeCfg.msg }}</p>
@@ -548,6 +589,11 @@
     <div v-if="tagMgr.open" class="overlay" @click.self="tagMgr.open=false">
       <div class="modal tag-mgr">
         <h3>标签管理<small class="picker-hint">改名/合并/删除会记入规则，今后导入自动套用，无需每次手改</small></h3>
+        <div class="cfg-backend">
+          <button :class="{on: tagMgr.tab==='tags'}" @click="tagMgr.tab='tags'">标签</button>
+          <button :class="{on: tagMgr.tab==='rules'}" @click="tagMgr.tab='rules'">规则 {{ (meta.tagRules || []).length }}</button>
+        </div>
+        <template v-if="tagMgr.tab==='tags'">
         <div class="tm-list">
           <div class="tm-row" v-for="t in meta.tags" :key="t.name">
             <input type="checkbox" :checked="tagMgr.sel.includes(t.name)" @change="toggleTagSel(t.name)">
@@ -583,10 +629,20 @@
           <input class="input" v-model.trim="tagMgr.addTag" placeholder="新标签名" @keyup.enter="addNewTag">
           <button class="btn primary small" :disabled="tagMgr.busy || !tagMgr.addTag" @click="addNewTag" title="仅登记到标签页列表，不关联任何影片">添加标签</button>
         </div>
-        <div class="tm-rules" v-if="meta.tagRules && meta.tagRules.length">
-          <b>导入规则</b>
-          <span v-for="r in meta.tagRules" :key="r.source" class="tm-rule">{{ r.source }} → {{ r.target || '（丢弃）' }}</span>
-        </div>
+        </template>
+        <template v-else>
+          <div class="tm-list">
+            <div class="tm-row" v-for="r in meta.tagRules" :key="r.source">
+              <span class="tm-name">{{ r.source }}</span>
+              <span class="tm-rule-arrow">→</span>
+              <span class="tm-name" :class="{'tm-rule-drop': !r.target}">{{ r.target || '（丢弃）' }}</span>
+              <span class="tm-spacer"></span>
+              <button class="btn ghost small danger" :disabled="tagMgr.busy" @click="delTagRule(r.source)" title="撤销后今后导入不再自动替换此标签；已替换过的存量不受影响">撤销</button>
+            </div>
+            <div v-if="!(meta.tagRules && meta.tagRules.length)" class="tm-empty">暂无规则——改名 / 合并 / 删除操作会自动记录到这里</div>
+          </div>
+          <p class="tm-rule-hint">规则对今后的导入与刮削自动生效；撤销仅停止后续替换，不会还原已经改过的标签。</p>
+        </template>
         <div class="modal-btns">
           <button class="btn ghost" @click="tagMgr.open=false">关闭</button>
         </div>
