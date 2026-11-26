@@ -72,11 +72,27 @@ public sealed class Db
                 name TEXT PRIMARY KEY COLLATE NOCASE,
                 cat TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS scrape_jobs(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'running',
+                covers INTEGER NOT NULL DEFAULT 0,
+                stills INTEGER NOT NULL DEFAULT 0,
+                title TEXT NOT NULL DEFAULT '',
+                message TEXT NOT NULL DEFAULT '',
+                updated INTEGER NOT NULL DEFAULT 0,
+                movie_id INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+                finished_at TEXT NOT NULL DEFAULT ''
+            );
             CREATE INDEX IF NOT EXISTS idx_movies_year ON movies(year);
             CREATE INDEX IF NOT EXISTS idx_movies_rating ON movies(rating);
             CREATE INDEX IF NOT EXISTS idx_movie_tags_tag ON movie_tags(tag);
             """;
         cmd.ExecuteNonQuery();
+        using var jobReset = conn.CreateCommand();
+        jobReset.CommandText = "UPDATE scrape_jobs SET status='fail', message='重启中断，可重试' WHERE status='running'";
+        jobReset.ExecuteNonQuery();
         using var backfill = conn.CreateCommand();
         backfill.CommandText = "INSERT OR IGNORE INTO tags(name) SELECT DISTINCT tag FROM movie_tags";
         backfill.ExecuteNonQuery();
@@ -174,3 +190,5 @@ public record ActorCategoryInput(string Name, string Cat);
 public record TagRuleDeleteInput(string? Source);
 
 public record TagGroupInput(string?[] Tags, string? Grp);
+
+public record TagGroupOrderInput(string[] Order);

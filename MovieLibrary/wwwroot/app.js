@@ -65,7 +65,12 @@ const app = createApp({
       actorTab: 'active', actorPage: 1, actorPageSize: 30,
       facetFocus: '',
       tagPicker: { open: false, q: '' },
-      tagMgr: { open: false, tab: 'tags', sel: [], editing: null, editValue: '', mergeTarget: '', addTag: '', groups: {}, groupBulk: '', busy: false },
+      tagMgr: { tab: 'tags', sel: [], editValue: '', mergeTarget: '', addTag: '', adding: false, groupBulk: '', qRename: null, qMerge: [], qDelete: [], qGroup: [], busy: false },
+      seriesMgr: { sel: [], qRename: null, qDelete: [], editValue: '', busy: false },
+      mgrQ: '',
+      workKind: 'tag',
+      tagsView: 'facets',
+      groupOrder: [],
       view: localStorage.getItem('mv-view') || 'grid',
       detail: null,
       modal: {
@@ -77,10 +82,11 @@ const app = createApp({
       scrape: { code: '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [] },
       scrapeCfg: { open: false, baseUrl: '', backend: 'openaver', amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', busy: false, ok: null, msg: '' },
       scrapeBackend: 'openaver',
+      scrapeJobs: [], jobAdd: '', jobsTimer: null,
       lightbox: { open: false, index: 0 },
       dragIndex: null, dropIndex: null, hlBusy: false,
       imp: { open: false, busy: false, root: '', items: [], scanned: false, msg: '' },
-      toast: null, toastTimer: null, searchTimer: null
+      toast: null, toastTimer: null, searchTimer: null, pendingLoad: false
     };
   },
   computed: {
@@ -91,26 +97,48 @@ const app = createApp({
       return { actors: '演员', tags: '分类', companies: '厂牌' }[this.section] || '';
     },
     groupNameList() {
-      return [...new Set(Object.values(this.meta.tagGroups || {}))];
+      return this.orderedGroupNames.filter(g => g !== '未分组');
     },
-    batchCodes() {
-      return [...new Set((this.scrape.batchText || '').split(/[\s,，;；]+/).map(s => s.trim().toUpperCase()).filter(s => s.length >= 2))];
+    orderedGroupNames() {
+      const gm = this.meta.tagGroups || {};
+      const present = ['未分组', ...new Set(Object.values(gm))];
+      const saved = (this.groupOrder || []).filter(g => present.includes(g));
+      const rest = present.filter(g => !saved.includes(g));
+      return [...saved, ...rest];
     },
-    batchStats() {
-      const rs = this.scrape.batchResults || [];
-      return { ok: rs.filter(r => r.ok && !r.updated).length, upd: rs.filter(r => r.ok && r.updated).length, fail: rs.filter(r => !r.ok).length };
+    mgrTags() {
+      const q = this.mgrQ.toLowerCase();
+      if (!q) return this.meta.tags;
+      return this.meta.tags.filter(t => t.name.toLowerCase().includes(q));
     },
+    deleteImpact() {
+      const m = {};
+      this.meta.tags.forEach(t => { m[t.name] = t.count; });
+      return this.tagMgr.qDelete.reduce((s, n) => s + (m[n] || 0), 0);
+    },
+    mgrSeries() {
+      const q = this.mgrQ.toLowerCase();
+      const list = this.meta.seriesFacets || [];
+      if (!q) return list;
+      return list.filter(s => s.name.toLowerCase().includes(q));
+    },
+    seriesDeleteImpact() {
+      const m = {};
+      (this.meta.seriesFacets || []).forEach(s => { m[s.name] = s.count; });
+      return this.seriesMgr.qDelete.reduce((s, n) => s + (m[n] || 0), 0);
+    },
+    jobsRunning() { return this.scrapeJobs.filter(j => j.status === 'running'); },
+    jobsDone() { return this.scrapeJobs.filter(j => j.status === 'done'); },
+    jobsFail() { return this.scrapeJobs.filter(j => j.status === 'fail'); },
     groupedTags() {
       const gm = this.meta.tagGroups || {};
-      const order = [];
       const map = {};
       for (const t of this.meta.tags) {
         const g = gm[t.name] || '未分组';
-        if (!map[g]) { map[g] = []; order.push(g); }
+        if (!map[g]) map[g] = [];
         map[g].push(t);
       }
-      order.sort((a, b) => (a === '未分组') - (b === '未分组'));
-      return order.map(name => ({ name, tags: map[name] }));
+      return this.orderedGroupNames.filter(g => map[g]).map(name => ({ name, tags: map[name] }));
     },
     pickerTags() {
       const q = this.tagPicker.q.toLowerCase();
@@ -134,7 +162,8 @@ const app = createApp({
       return c;
     },
     actorFiltered() {
-      return this.meta.actors.filter(f => this.actorTab === 'active' ? (f.cat !== 'retired' && f.cat !== 'trans') : f.cat === this.actorTab);
+      const q = this.filters.q.toLowerCase();
+      return this.meta.actors.filter(f => (this.actorTab === 'active' ? (f.cat !== 'retired' && f.cat !== 'trans') : f.cat === this.actorTab) && (!q || f.name.toLowerCase().includes(q)));
     },
     actorTotalPages() {
       return Math.max(1, Math.ceil(this.actorFiltered.length / this.actorPageSize));
@@ -142,7 +171,14 @@ const app = createApp({
     actorPaged() {
       const s = (this.actorPage - 1) * this.actorPageSize;
       return this.actorFiltered.slice(s, s + this.actorPageSize);
-    }
+    },
+    companyFiltered() {
+      const q = this.filters.q.toLowerCase();
+      const list = this.meta.labelFacets || [];
+      if (!q) return list;
+      return list.filter(f => f.name.toLowerCase().includes(q));
+    },
+    wm() { return this.workKind === 'series' ? this.seriesMgr : this.tagMgr; }
   },
   watch: {
     detail(v) { if (!v) this.lightbox.open = false; }
@@ -150,10 +186,13 @@ const app = createApp({
   mounted() {
     this.loadMeta();
     this.loadMovies(true);
+    this.loadJobs();
+    this.jobsTimer = setInterval(() => this.loadJobs(), 2000);
     window.addEventListener('keydown', this.onKey);
   },
   beforeUnmount() {
     window.removeEventListener('keydown', this.onKey);
+    clearInterval(this.jobsTimer);
   },
   methods: {
     onKey(e) {
@@ -179,7 +218,10 @@ const app = createApp({
       return `linear-gradient(150deg, hsl(${h},42%,34%), hsl(${(h + 40) % 360},48%,20%))`;
     },
     async loadMeta() {
-      try { this.meta = await api('/api/meta'); } catch (e) { this.showToast(e.message); }
+      try {
+        this.meta = await api('/api/meta');
+        this.groupOrder = (this.meta.tagGroupOrder || []).slice();
+      } catch (e) { this.showToast(e.message); }
     },
     buildQuery() {
       const p = new URLSearchParams();
@@ -196,7 +238,7 @@ const app = createApp({
       return p.toString();
     },
     async loadMovies(reset) {
-      if (this.loading) return;
+      if (this.loading) { if (reset) this.pendingLoad = true; return; }
       this.loading = true;
       if (reset) this.page = 1;
       try {
@@ -212,6 +254,7 @@ const app = createApp({
         this.showToast(e.message);
       } finally {
         this.loading = false;
+        if (this.pendingLoad) { this.pendingLoad = false; this.loadMovies(true); }
       }
     },
     goToPage(n) {
@@ -250,11 +293,18 @@ const app = createApp({
     },
     reload() { this.loadMovies(true); },
     onSearch() {
+      if (this.section === 'actors' || this.section === 'companies') { this.actorPage = 1; return; }
       if (this.section !== 'library') this.section = 'library';
       clearTimeout(this.searchTimer);
       this.searchTimer = setTimeout(() => this.reload(), 300);
     },
-    setSection(s) { this.section = s; if (s === 'tags') this.facetTab = 'tags'; if (s === 'actors') this.actorPage = 1; },
+    clearSearch() {
+      clearTimeout(this.searchTimer);
+      this.filters.q = '';
+      this.actorPage = 1;
+      if (this.section === 'library') this.reload();
+    },
+    setSection(s) { this.section = s; if (s === 'tags') this.facetTab = 'tags'; if (s === 'actors') this.actorPage = 1; if (s === 'library') this.reload(); },
     pickFacet(name) {
       this.filters.cast = name;
       this.section = 'library';
@@ -305,20 +355,33 @@ const app = createApp({
       try {
         await api('/api/tags/rule/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source }) });
         await this.loadMeta();
-        this.tagMgr.groups = Object.assign({}, this.meta.tagGroups || {});
         this.showToast('已撤销规则');
       } catch (e) {
         this.showToast(e.message);
       }
       this.tagMgr.busy = false;
     },
-    openTagMgr() { this.tagMgr = { open: true, tab: 'tags', sel: [], editing: null, editValue: '', mergeTarget: '', addTag: '', groups: Object.assign({}, this.meta.tagGroups || {}), groupBulk: '', busy: false }; },
+    openTagMgr() {
+      this.tagsView = 'manage';
+      this.tagMgr.tab = 'tags';
+      this.tagMgr.sel = [];
+      this.mgrQ = '';
+      this.tagMgr.qRename = null;
+      this.tagMgr.qMerge = [];
+      this.tagMgr.qDelete = [];
+      this.tagMgr.qGroup = [];
+      this.seriesMgr.sel = [];
+      this.seriesMgr.qRename = null;
+      this.seriesMgr.qDelete = [];
+      this.seriesMgr.editValue = '';
+      this.workKind = 'tag';
+    },
     async saveTagGroup(tags, grp) {
       grp = (grp || '').trim();
       this.tagMgr.busy = true;
       try {
         await api('/api/tags/group', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tags, grp }) });
-        tags.forEach(t => { if (grp) this.tagMgr.groups[t] = grp; else delete this.tagMgr.groups[t]; });
+        this.tagMgr.qGroup = this.tagMgr.qGroup.filter(t => !tags.includes(t));
         await this.loadMeta();
         this.showToast(grp ? `已设组「${grp}」` : '已取消分组');
       } catch (e) { this.showToast(e.message); }
@@ -328,14 +391,92 @@ const app = createApp({
       const i = this.tagMgr.sel.indexOf(t);
       if (i >= 0) this.tagMgr.sel.splice(i, 1); else this.tagMgr.sel.push(t);
     },
-    startRename(t) { this.tagMgr.editing = t.name; this.tagMgr.editValue = t.name; },
+    onTagDragStart(e, name) {
+      const names = this.tagMgr.sel.includes(name) ? this.tagMgr.sel.slice() : [name];
+      e.dataTransfer.setData('text/plain', JSON.stringify({ kind: 'tag', names }));
+      e.dataTransfer.effectAllowed = 'copyMove';
+    },
+    workDrop(e, zone) {
+      e.preventDefault();
+      let p = null;
+      try { p = JSON.parse(e.dataTransfer.getData('text/plain')); } catch { p = null; }
+      if (!p || (p.kind !== 'tag' && p.kind !== 'series') || !Array.isArray(p.names)) return;
+      this.workEnqueue(zone, p.kind, p.names.filter(n => typeof n === 'string'));
+    },
+    workClick(zone) {
+      const ts = this.tagMgr.sel.length, ss = this.seriesMgr.sel.length;
+      if (ts && ss) { this.showToast('一次只勾选一类：标签或系列'); return; }
+      if (!ts && !ss) return;
+      this.workEnqueue(zone, ts ? 'tag' : 'series', (ts ? this.tagMgr.sel : this.seriesMgr.sel).slice());
+    },
+    switchWorkKind(k) {
+      if (this.workKind === k) return;
+      const other = k === 'tag' ? this.seriesMgr : this.tagMgr;
+      const had = k === 'tag'
+        ? !!(other.qRename || other.qDelete.length)
+        : !!(other.qRename || other.qMerge.length || other.qDelete.length || other.qGroup.length);
+      if (k === 'tag') { other.qRename = null; other.qDelete = []; other.editValue = ''; }
+      else { other.qRename = null; other.qMerge = []; other.qDelete = []; other.qGroup = []; other.editValue = ''; other.mergeTarget = ''; other.groupBulk = ''; }
+      this.workKind = k;
+      if (had) this.showToast(k === 'tag' ? '已切换到标签操作，系列队列已清空' : '已切换到系列操作，标签队列已清空');
+    },
+    workEnqueue(zone, kind, names) {
+      if (!names.length) return;
+      if ((zone === 'merge' || zone === 'group') && kind === 'series') { this.showToast('系列不支持合并/分组，请用改名或删除'); return; }
+      this.switchWorkKind(kind);
+      const m = kind === 'tag' ? this.tagMgr : this.seriesMgr;
+      if (zone === 'rename') { m.qRename = names[0]; m.editValue = names[0]; }
+      else if (zone === 'merge') m.qMerge = [...new Set([...m.qMerge, ...names])];
+      else if (zone === 'delete') m.qDelete = [...new Set([...m.qDelete, ...names])];
+      else if (zone === 'group') m.qGroup = [...new Set([...m.qGroup, ...names])];
+      m.sel = m.sel.filter(t => !names.includes(t));
+    },
+    workUnqueue(zone, name) {
+      const m = this.wm;
+      if (zone === 'rename') m.qRename = null;
+      else if (zone === 'merge') m.qMerge = m.qMerge.filter(t => t !== name);
+      else if (zone === 'delete') m.qDelete = m.qDelete.filter(t => t !== name);
+      else if (zone === 'group') m.qGroup = m.qGroup.filter(t => t !== name);
+    },
+    groupCount(g) {
+      const gm = this.meta.tagGroups || {};
+      return this.meta.tags.reduce((s, t) => s + ((gm[t.name] || '未分组') === g ? t.count : 0), 0);
+    },
+    moveGroup(i, d) {
+      const j = i + d;
+      if (j < 0 || j >= this.orderedGroupNames.length) return;
+      const arr = this.orderedGroupNames.slice();
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+      this.groupOrder = arr;
+      this.persistGroupOrder();
+    },
+    onGroupDragStart(e, i) {
+      e.dataTransfer.setData('text/plain', String(i));
+      e.dataTransfer.effectAllowed = 'move';
+    },
+    onGroupDrop(e, i) {
+      e.preventDefault();
+      const from = parseInt(e.dataTransfer.getData('text/plain'), 10);
+      if (isNaN(from) || from === i) return;
+      const arr = this.orderedGroupNames.slice();
+      const [g] = arr.splice(from, 1);
+      arr.splice(i, 0, g);
+      this.groupOrder = arr;
+      this.persistGroupOrder();
+    },
+    async persistGroupOrder() {
+      try {
+        await api('/api/tags/group-order', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ order: this.groupOrder }) });
+        this.meta.tagGroupOrder = this.groupOrder.slice();
+      } catch (e) { this.showToast(e.message); }
+    },
     async commitRename(src) {
       const target = this.tagMgr.editValue;
-      if (!target || target === src) { this.tagMgr.editing = null; return; }
+      if (!src || !target || target === src) { this.tagMgr.qRename = null; return; }
       this.tagMgr.busy = true;
       try {
         await api('/api/tags/rename', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source: src, target }) });
-        this.tagMgr.editing = null;
+        this.tagMgr.qRename = null;
         this.tagMgr.sel = this.tagMgr.sel.map(x => x === src ? target : x);
         await Promise.all([this.loadMeta(), this.reload()]);
         this.showToast(`已改名：${src} → ${target}`);
@@ -343,29 +484,77 @@ const app = createApp({
       this.tagMgr.busy = false;
     },
     async mergeTags() {
-      const target = this.tagMgr.mergeTarget || this.tagMgr.sel[0];
-      if (!confirm(`将 ${this.tagMgr.sel.length} 个标签合并为「${target}」？`)) return;
+      const sources = this.tagMgr.qMerge;
+      const target = this.tagMgr.mergeTarget || sources[0];
+      if (sources.length < 2 || !target) return;
+      if (!confirm(`将 ${sources.length} 个标签合并为「${target}」？`)) return;
       this.tagMgr.busy = true;
       try {
-        await api('/api/tags/merge', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sources: this.tagMgr.sel, target }) });
-        this.tagMgr.sel = []; this.tagMgr.mergeTarget = '';
+        await api('/api/tags/merge', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sources, target }) });
+        this.tagMgr.qMerge = []; this.tagMgr.mergeTarget = '';
         await Promise.all([this.loadMeta(), this.reload()]);
         this.showToast(`已合并到「${target}」`);
       } catch (e) { this.showToast(e.message); }
       this.tagMgr.busy = false;
     },
     async deleteTags(tags) {
+      if (!tags.length) return;
       if (!confirm(`删除标签：${tags.join('、')}？（今后导入将自动丢弃同名标签）`)) return;
       this.tagMgr.busy = true;
       try {
         await api('/api/tags/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tags }) });
         this.tagMgr.sel = this.tagMgr.sel.filter(x => !tags.includes(x));
+        this.tagMgr.qDelete = this.tagMgr.qDelete.filter(x => !tags.includes(x));
         await Promise.all([this.loadMeta(), this.reload()]);
         this.showToast('已删除');
       } catch (e) { this.showToast(e.message); }
       this.tagMgr.busy = false;
     },
+    toggleSeriesSel(t) {
+      const i = this.seriesMgr.sel.indexOf(t);
+      if (i >= 0) this.seriesMgr.sel.splice(i, 1); else this.seriesMgr.sel.push(t);
+    },
+    onSeriesDragStart(e, name) {
+      const names = this.seriesMgr.sel.includes(name) ? this.seriesMgr.sel.slice() : [name];
+      e.dataTransfer.setData('text/plain', JSON.stringify({ kind: 'series', names }));
+      e.dataTransfer.effectAllowed = 'copyMove';
+    },
+    commitWorkRename() {
+      const q = this.wm.qRename;
+      if (this.workKind === 'series') this.commitSeriesRename(q); else this.commitRename(q);
+    },
+    deleteWork() {
+      const q = this.wm.qDelete;
+      if (this.workKind === 'series') this.deleteSeries(q); else this.deleteTags(q);
+    },
+    async commitSeriesRename(src) {
+      const target = this.seriesMgr.editValue;
+      if (!src || !target || target === src) { this.seriesMgr.qRename = null; return; }
+      this.seriesMgr.busy = true;
+      try {
+        await api('/api/series/rename', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source: src, target }) });
+        this.seriesMgr.qRename = null;
+        this.seriesMgr.sel = this.seriesMgr.sel.map(x => x === src ? target : x);
+        await Promise.all([this.loadMeta(), this.reload()]);
+        this.showToast(`已改名：${src} → ${target}`);
+      } catch (e) { this.showToast(e.message); }
+      this.seriesMgr.busy = false;
+    },
+    async deleteSeries(list) {
+      if (!list.length) return;
+      if (!confirm(`删除系列：${list.join('、')}？（仅清空受影响影片的系列字段，不删除影片）`)) return;
+      this.seriesMgr.busy = true;
+      try {
+        await api('/api/series/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tags: list }) });
+        this.seriesMgr.sel = this.seriesMgr.sel.filter(x => !list.includes(x));
+        this.seriesMgr.qDelete = this.seriesMgr.qDelete.filter(x => !list.includes(x));
+        await Promise.all([this.loadMeta(), this.reload()]);
+        this.showToast('已删除系列');
+      } catch (e) { this.showToast(e.message); }
+      this.seriesMgr.busy = false;
+    },
     async addNewTag() {
+      if (!this.tagMgr.addTag || this.tagMgr.busy) return;
       this.tagMgr.busy = true;
       try {
         await api('/api/tags/add', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tag: this.tagMgr.addTag }) });
@@ -374,6 +563,19 @@ const app = createApp({
         this.showToast('已添加到标签页');
       } catch (e) { this.showToast(e.message); }
       this.tagMgr.busy = false;
+    },
+    openTagAdd() {
+      this.tagMgr.adding = true;
+      this.$nextTick(() => { const i = this.$refs.tagAddInput; if (i) i.focus(); });
+    },
+    cancelTagAdd() {
+      this.tagMgr.addTag = '';
+      this.tagMgr.adding = false;
+    },
+    blurTagAdd() {
+      if (!this.tagMgr.adding) return;
+      if (this.tagMgr.addTag) this.addNewTag();
+      this.tagMgr.adding = false;
     },
     pickTagPicker(t) {
       if (t === '') { this.filters.tags = []; this.reload(); this.tagPicker.open = false; return; }
@@ -671,7 +873,7 @@ const app = createApp({
       }
     },
     resetScrape(code) {
-      this.scrape = { code: code || '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [], batchMode: false, batchText: '', batchBusy: false, batchStop: false, batchResults: [], batchDone: 0 };
+      this.scrape = { code: code || '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [] };
     },
     async openScrapeConfig() {
       this.scrapeCfg = { open: true, baseUrl: '', backend: 'openaver', amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', busy: false, ok: null, msg: '' };
@@ -704,27 +906,48 @@ const app = createApp({
         this.scrapeCfg.busy = false;
       }
     },
-    async runBatch() {
-      if (this.scrape.batchBusy || !this.batchCodes.length) return;
-      this.scrape.batchBusy = true;
-      this.scrape.batchStop = false;
-      this.scrape.batchResults = [];
-      this.scrape.batchDone = 0;
-      for (const code of this.batchCodes) {
-        if (this.scrape.batchStop) break;
-        let r;
-        try {
-          r = await api('/api/scrape/auto', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
-        } catch (e) {
-          r = { ok: false, code, title: '', message: e.message, samples: 0, updated: false };
-        }
-        this.scrape.batchResults.push(r);
-        this.scrape.batchDone++;
-      }
-      this.scrape.batchBusy = false;
-      await Promise.all([this.reload(), this.loadMeta()]);
-      const s = this.batchStats;
-      this.showToast(`批量刮削完成：成功 ${s.ok} · 更新 ${s.upd} · 失败 ${s.fail}${this.scrape.batchStop ? '（已停止）' : ''}`, null, null, 6000);
+    async loadJobs() {
+      try {
+        const list = await api('/api/scrape/jobs');
+        const prevDone = this.scrapeJobs.filter(j => j.status === 'done').length;
+        this.scrapeJobs = list;
+        if (list.filter(j => j.status === 'done').length > prevDone) { this.loadMeta(); this.reload(); }
+      } catch (e) { }
+    },
+    async submitJobs(codes) {
+      const list = [...new Set(codes.map(c => (c || '').trim().toUpperCase()).filter(c => c.length >= 2))];
+      if (!list.length) { this.showToast('无有效番号'); return; }
+      try {
+        const r = await api('/api/scrape/jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ codes: list }) });
+        this.showToast(r.added ? `已加入 ${r.added} 个刮削任务` : '番号均已在进行中');
+        this.loadJobs();
+      } catch (e) { this.showToast(e.message); }
+    },
+    async importTxt(ev) {
+      const f = ev.target.files && ev.target.files[0];
+      ev.target.value = '';
+      if (!f) return;
+      const text = await f.text();
+      this.submitJobs(text.split(/[\s,，;；]+/));
+    },
+    addJobInput() {
+      const list = this.jobAdd.split(/[\s,，;；]+/);
+      this.jobAdd = '';
+      this.submitJobs(list);
+    },
+    async retryJob(j) {
+      try { await api(`/api/scrape/jobs/${j.id}/retry`, { method: 'POST' }); this.loadJobs(); } catch (e) { this.showToast(e.message); }
+    },
+    async delJob(j) {
+      try { await api(`/api/scrape/jobs/${j.id}`, { method: 'DELETE' }); this.loadJobs(); } catch (e) { this.showToast(e.message); }
+    },
+    async clearJobs(st) {
+      if (!confirm(st === 'done' ? '清空全部已完成记录？' : '清空全部失败记录？')) return;
+      try {
+        const r = await api('/api/scrape/jobs/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: st }) });
+        this.showToast(`已清空 ${r.removed} 条记录`);
+        this.loadJobs();
+      } catch (e) { this.showToast(e.message); }
     },
     async doScrape() {
       if (this.scrape.busy || !this.scrape.code) return;

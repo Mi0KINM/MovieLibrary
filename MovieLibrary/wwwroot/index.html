@@ -26,6 +26,11 @@
       <span>分类</span>
     </button>
     <div class="side-spacer"></div>
+    <button class="side-item" :class="{on: section==='scrape'}" @click="setSection('scrape')" title="刮削">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.88 18.09A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.29"/><path d="M8 17l4 4 4-4M12 12v9"/></svg>
+      <span>刮削</span>
+      <i class="side-badge" v-if="jobsRunning.length">{{ jobsRunning.length }}</i>
+    </button>
     <button class="side-item" @click="openScrapeConfig" title="设置">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-2.7 1.1V21a2 2 0 1 1-4 0v-.1A1.6 1.6 0 0 0 7 19.4a1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.6 1.6 0 0 0 3 15H3a2 2 0 1 1 0-4h.1A1.6 1.6 0 0 0 4.6 9a1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.6 1.6 0 0 0 9 4.6V4a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 2.7 1.1l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.6 1.6 0 0 0 19.4 9H21a2 2 0 1 1 0 4z"/></svg>
       <span>设置</span>
@@ -46,14 +51,14 @@
     </div>
     <div class="search">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
-      <input v-model="filters.q" @input="onSearch" placeholder="搜索片名 / 导演 / 主演 / 公司 / 系列…">
-      <button v-if="filters.q" class="clear-q" @click="filters.q='';reload()">×</button>
+      <input v-model="filters.q" @input="onSearch" :placeholder="section==='actors' ? '搜索演员…' : section==='companies' ? '搜索厂牌…' : '搜索片名 / 导演 / 主演 / 公司 / 系列…'">
+      <button v-if="filters.q" class="clear-q" @click="clearSearch">×</button>
     </div>
     <button class="icon-btn top" @click="openImport" title="导入文件夹（封面+预览图）">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 3v10M8 9l4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
     </button>
     <button class="icon-btn top" @click="openScrape" title="刮削（输入番号自动保存）">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/><circle cx="12" cy="12" r="3.2"/></svg>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.88 18.09A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.29"/><path d="M8 17l4 4 4-4M12 12v9"/></svg>
     </button>
     <button class="icon-btn top primary" @click="openAdd" title="手动输入">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 5v14M5 12h14"/></svg>
@@ -201,22 +206,145 @@
         </div>
       </template>
       <div v-if="section==='companies'" class="actor-grid">
-        <button class="actor-card" :class="{focus: facetFocus===f.name}" v-for="f in meta.labelFacets" :key="f.name" @click="pickLabelFacet(f.name)" title="点击按此厂牌筛选片库">
+        <button class="actor-card" :class="{focus: facetFocus===f.name}" v-for="f in companyFiltered" :key="f.name" @click="pickLabelFacet(f.name)" title="点击按此厂牌筛选片库">
           <div class="actor-cover">
             <div class="poster-ph">{{ f.name.charAt(0) }}</div>
             <span class="actor-count">{{ f.count }} 部</span>
           </div>
           <div class="actor-name">{{ f.name }}</div>
         </button>
-        <p v-if="!meta.labelFacets.length" class="facet-empty">暂无数据</p>
+        <p v-if="!companyFiltered.length" class="facet-empty">暂无数据</p>
       </div>
       <template v-if="section==='tags'">
+        <div v-if="tagsView==='manage'" class="tm-page">
+          <div class="tm-top">
+            <button class="btn ghost small tm-back" @click="tagsView='facets'" title="返回分类"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 12H5M12 19l-7-7 7-7"/></svg></button>
+            <div class="cfg-backend tm-tabs">
+              <button :class="{on: tagMgr.tab==='tags'}" @click="tagMgr.tab='tags'">标签</button>
+              <button :class="{on: tagMgr.tab==='rules'}" @click="tagMgr.tab='rules'">规则 <i class="tm-tabn">{{ (meta.tagRules || []).length }}</i></button>
+              <button :class="{on: tagMgr.tab==='groups'}" @click="tagMgr.tab='groups'">分组排序</button>
+            </div>
+            <input class="tm-search" v-model.trim="mgrQ" placeholder="搜索标签 / 系列…">
+            <span class="tm-stats">{{ meta.tags.length }} 个标签 · 已选 {{ tagMgr.sel.length }}</span>
+          </div>
+          <div class="tm-grid">
+            <div class="tm-leftcol">
+              <div class="tm-subrow"><span class="tm-subtitle">标签管理</span></div>
+              <div v-if="tagMgr.tab==='tags'" class="tm-left">
+              <div class="tm-row2" v-for="t in mgrTags" :key="t.name" draggable="true"
+                :class="{sel: tagMgr.sel.includes(t.name)}"
+                @dragstart="onTagDragStart($event, t.name)" @click="toggleTagSel(t.name)"
+                title="点击勾选；拖拽到右侧落区处理（拖已勾选标签携带整组）">
+                <span class="grip">⠿</span>
+                <span class="cbx" :class="{on: tagMgr.sel.includes(t.name)}"></span>
+                <span class="tm-name">{{ t.name }}</span>
+                <i class="tm-count">{{ t.count }}</i>
+              </div>
+              <span v-if="!tagMgr.adding" class="tm-plus" title="添加标签（仅登记到标签页列表，不关联任何影片）" @click="openTagAdd">+</span>
+              <span v-else class="tm-editchip"><input ref="tagAddInput" class="tm-addinput" v-model.trim="tagMgr.addTag" placeholder="新标签名" @keyup.enter="addNewTag" @keyup.esc="cancelTagAdd" @blur="blurTagAdd"></span>
+              <div v-if="!mgrTags.length" class="tm-empty">无匹配标签</div>
+            </div>
+              <div v-else-if="tagMgr.tab==='rules'" class="tm-rules">
+            <div class="tm-row" v-for="r in meta.tagRules" :key="r.source">
+              <span class="tm-name">{{ r.source }}</span>
+              <span class="tm-rule-arrow">→</span>
+              <span class="tm-name" :class="{'tm-rule-drop': !r.target}">{{ r.target || '（丢弃）' }}</span>
+              <span class="tm-spacer"></span>
+              <button class="btn ghost small danger" :disabled="tagMgr.busy" @click="delTagRule(r.source)" title="撤销后今后导入不再自动替换此标签；已替换过的存量不受影响">撤销</button>
+            </div>
+            <div v-if="!(meta.tagRules && meta.tagRules.length)" class="tm-empty">暂无规则——改名 / 合并 / 删除操作会自动记录到这里</div>
+            <p class="tm-rule-hint">规则对今后的导入与刮削自动生效；撤销仅停止后续替换，不会还原已经改过的标签。</p>
+          </div>
+          <div v-else class="tm-groups">
+            <div class="tm-grow" v-for="(g,i) in orderedGroupNames" :key="g" draggable="true"
+              @dragstart="onGroupDragStart($event,i)" @dragover.prevent @drop="onGroupDrop($event,i)">
+              <span class="grip">⠿</span>
+              <span class="tm-name">{{ g }}</span>
+              <i class="tm-count">{{ groupCount(g) }}</i>
+              <span class="tm-spacer"></span>
+              <button class="btn ghost small" :disabled="i===0" @click="moveGroup(i,-1)" title="上移">↑</button>
+              <button class="btn ghost small" :disabled="i===orderedGroupNames.length-1" @click="moveGroup(i,1)" title="下移">↓</button>
+            </div>
+            <p class="tm-hint">拖拽或 ↑↓ 调整组别顺序，分类页立即按此顺序展示；自动保存。</p>
+              </div>
+              <div class="tm-series">
+                <div class="tm-subrow">
+                  <span class="tm-subtitle">系列管理</span>
+                  <span class="tm-stats">{{ (meta.seriesFacets || []).length }} 个系列 · 已选 {{ seriesMgr.sel.length }}</span>
+                </div>
+                <div class="tm-left tm-left-series">
+                <div class="tm-row2" v-for="s in mgrSeries" :key="s.name" draggable="true"
+                  :class="{sel: seriesMgr.sel.includes(s.name)}"
+                  @dragstart="onSeriesDragStart($event, s.name)" @click="toggleSeriesSel(s.name)"
+                  title="点击勾选；拖拽到右侧落区处理（拖已勾选系列携带整组）">
+                  <span class="grip">⠿</span>
+                  <span class="cbx" :class="{on: seriesMgr.sel.includes(s.name)}"></span>
+                  <span class="tm-name">{{ s.name }}</span>
+                  <i class="tm-count">{{ s.count }}</i>
+                </div>
+                <div v-if="!mgrSeries.length" class="tm-empty">无匹配系列</div>
+                </div>
+              </div>
+            </div>
+            <div class="tm-work">
+              <div class="tm-workhead">工作台 <i>{{ workKind==='tag' ? '标签' : '系列' }}</i></div>
+              <div class="zone" @dragover.prevent @drop="workDrop($event,'rename')" @click="workClick('rename')">
+                <div class="zt"><span>改名（拖入 1 个）</span><small>勾选后点此也可入队</small></div>
+                <div class="zq">
+                  <span class="qchip" v-if="wm.qRename">{{ wm.qRename }} <i @click.stop="workUnqueue('rename', wm.qRename)">×</i></span>
+                  <span v-else class="zempty">拖入标签 / 系列</span>
+                </div>
+                <div class="zrow" v-if="wm.qRename">
+                  <input class="input" v-model.trim="wm.editValue" @keyup.enter="commitWorkRename" @click.stop :placeholder="workKind==='tag' ? '新标签名' : '新系列名'">
+                  <button class="btn primary small" :disabled="wm.busy || !wm.editValue" @click.stop="commitWorkRename">确认改名</button>
+                </div>
+              </div>
+              <div class="zone" @dragover.prevent @drop="workDrop($event,'merge')" @click="workClick('merge')">
+                <div class="zt"><span>合并（拖入多个）</span><small>仅标签 · 目标＝首个或手填</small></div>
+                <div class="zq">
+                  <span class="qchip" v-for="n in tagMgr.qMerge" :key="n">{{ n }} <i @click.stop="workUnqueue('merge', n)">×</i></span>
+                  <span v-if="!tagMgr.qMerge.length" class="zempty">拖入标签</span>
+                </div>
+                <div class="zrow" v-if="tagMgr.qMerge.length">
+                  <input class="input" v-model.trim="tagMgr.mergeTarget" @click.stop placeholder="合并到（留空＝首个）">
+                  <button class="btn primary small" :disabled="tagMgr.busy || tagMgr.qMerge.length<2" @click.stop="mergeTags">确认合并({{ tagMgr.qMerge.length }})</button>
+                </div>
+              </div>
+              <div class="zone del" @dragover.prevent @drop="workDrop($event,'delete')" @click="workClick('delete')">
+                <div class="zt"><span>删除</span><small>确认时显示影响</small></div>
+                <div class="zq">
+                  <span class="qchip" v-for="n in wm.qDelete" :key="n">{{ n }} <i @click.stop="workUnqueue('delete', n)">×</i></span>
+                  <span v-if="!wm.qDelete.length" class="zempty">拖入标签 / 系列</span>
+                </div>
+                <div class="zrow" v-if="wm.qDelete.length">
+                  <button class="btn ghost small danger" :disabled="wm.busy" @click.stop="deleteWork">确认删除({{ wm.qDelete.length }}) · 涉及 {{ workKind==='tag' ? deleteImpact + ' 条标签关联' : seriesDeleteImpact + ' 部影片' }}</button>
+                </div>
+              </div>
+              <div class="zone" @dragover.prevent @drop="workDrop($event,'group')" @click="workClick('group')">
+                <div class="zt"><span>分组</span><small>仅标签 · 留空＝取消分组</small></div>
+                <div class="zq">
+                  <span class="qchip" v-for="n in tagMgr.qGroup" :key="n">{{ n }} <i @click.stop="workUnqueue('group', n)">×</i></span>
+                  <span v-if="!tagMgr.qGroup.length" class="zempty">拖入标签</span>
+                </div>
+                <div class="zrow" v-if="tagMgr.qGroup.length">
+                  <input class="input" list="tm-grp-list" v-model.trim="tagMgr.groupBulk" @click.stop placeholder="分组名">
+                  <button class="btn primary small" :disabled="tagMgr.busy" @click.stop="saveTagGroup(tagMgr.qGroup, tagMgr.groupBulk)">确认设组</button>
+                </div>
+              </div>
+              <p class="tm-hint">标签改名/合并/删除会记入规则，今后导入自动套用；系列改名/删除仅作用于存量影片，不记规则。合并/分组仅支持标签。</p>
+            </div>
+          </div>
+          <datalist id="tm-grp-list">
+            <option v-for="g in groupNameList" :key="g" :value="g"></option>
+          </datalist>
+        </div>
+        <template v-else>
         <div class="facet-tabs">
           <button :class="{on: facetTab==='tags'}" @click="facetTab='tags'">标签</button>
           <button :class="{on: facetTab==='series'}" @click="facetTab='series'">系列</button>
         </div>
         <div v-show="facetTab==='tags'">
-          <div class="facet-tools"><small>可多选</small><button class="btn ghost small" @click="openTagMgr" title="合并/改名/删除标签，规则对今后导入自动生效">标签管理</button></div>
+          <div class="facet-tools"><button class="btn ghost small" @click="openTagMgr" title="合并/改名/删除标签，规则对今后导入自动生效">管理</button></div>
           <div class="tag-group" v-for="g in groupedTags" :key="g.name">
             <div class="tag-group-name">{{ g.name }}</div>
             <div class="tag-chips">
@@ -228,6 +356,7 @@
           <p v-if="!meta.tags.length" class="facet-empty">暂无数据</p>
         </div>
         <div v-show="facetTab==='series'">
+          <div class="facet-tools"><button class="btn ghost small" @click="openTagMgr" title="改名/删除系列，仅作用于存量影片">管理</button></div>
           <div class="tag-chips">
             <button class="tag-chip" :class="{on: filters.series===f.name}" v-for="f in meta.seriesFacets" :key="f.name" @click="pickSeriesView(f.name)" title="点击按此系列筛选片库">
               {{ f.name }}<i>{{ f.count }}</i>
@@ -235,7 +364,62 @@
             <p v-if="!meta.seriesFacets.length" class="facet-empty">暂无数据</p>
           </div>
         </div>
+        </template>
       </template>
+    </div>
+    <div v-show="section==='scrape'" class="sj-page">
+      <div class="sj-top">
+        <span class="sj-title">批量刮削</span>
+        <button class="btn ghost small" @click="$refs.txtFile.click()" title="每行一个番号，也可空格 / 逗号分隔">导入 txt 名单</button>
+        <input type="file" ref="txtFile" accept=".txt,text/plain" style="display:none" @change="importTxt">
+        <span class="tm-stats">{{ scrapeJobs.length }} 条记录 · 进行中 {{ jobsRunning.length }}</span>
+      </div>
+      <div class="sj-paste">
+        <textarea class="sj-ta" rows="3" v-model="jobAdd" placeholder="输入番号，每行一个或空格 / 逗号分隔，如 SSNI-111 ABP-440" @keydown.ctrl.enter="addJobInput"></textarea>
+        <button class="btn primary small" :disabled="!jobAdd.trim()" @click="addJobInput">添加</button>
+      </div>
+        <div class="sj-grid">
+          <div class="sj-col">
+            <div class="sj-head run"><span>进行中</span><i>{{ jobsRunning.length }}</i></div>
+            <div class="sj-list">
+              <div class="sj-row" v-for="j in jobsRunning" :key="j.id">
+                <span class="sj-dot"></span>
+                <span class="sj-code">{{ j.code }}</span>
+                <span class="sj-msg">刮削中…</span>
+              </div>
+              <p v-if="!jobsRunning.length" class="sj-empty">暂无进行中任务</p>
+            </div>
+          </div>
+          <div class="sj-col">
+            <div class="sj-head done"><span>已完成</span><i>{{ jobsDone.length }}</i>
+              <button class="btn ghost small" v-if="jobsDone.length" @click="clearJobs('done')">清空</button>
+            </div>
+            <div class="sj-list">
+              <div class="sj-row" v-for="j in jobsDone" :key="j.id">
+                <span class="sj-code">{{ j.code }}</span>
+                <span class="sj-msg" :title="j.title">{{ j.title }}<em v-if="j.updated">（更新）</em></span>
+                <span class="sj-nums"><i>封面 {{ j.covers }}</i><i>剧照 {{ j.stills }}</i></span>
+                <button class="btn ghost small" @click="delJob(j)" title="删除记录">×</button>
+              </div>
+              <p v-if="!jobsDone.length" class="sj-empty">暂无已完成任务</p>
+            </div>
+          </div>
+          <div class="sj-col">
+            <div class="sj-head fail"><span>失败</span><i>{{ jobsFail.length }}</i>
+              <button class="btn ghost small" v-if="jobsFail.length" @click="clearJobs('fail')">清空</button>
+            </div>
+            <div class="sj-list">
+              <div class="sj-row" v-for="j in jobsFail" :key="j.id">
+                <span class="sj-code">{{ j.code }}</span>
+                <span class="sj-msg err" :title="j.message">{{ j.message }}</span>
+                <button class="btn ghost small" @click="retryJob(j)">重试</button>
+                <button class="btn ghost small" @click="delJob(j)" title="删除记录">×</button>
+              </div>
+              <p v-if="!jobsFail.length" class="sj-empty">暂无失败任务</p>
+            </div>
+          </div>
+        </div>
+      <p class="tm-hint sj-hint">粘贴区可一次输入多个番号（换行 / 空格 / 逗号分隔）；txt 每行一个番号；库中同番号自动合并更新；记录存入数据库，失败可重试，重启不丢失。</p>
     </div>
   </main>
   </div>
@@ -345,8 +529,8 @@
       <div class="modal">
         <h3>{{ modal.mode==='scrape' ? '刮削作品' : modal.mode==='add' ? '手动输入' : '编辑作品' }}</h3>
         <div class="scrape">
-          <div class="scrape-input" v-show="!scrape.batchMode">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/><circle cx="12" cy="12" r="3.2"/></svg>
+          <div class="scrape-input">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.88 18.09A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.29"/><path d="M8 17l4 4 4-4M12 12v9"/></svg>
             <input ref="scrapeInput" v-model.trim="scrape.code" placeholder="输入番号在线刮削，如 SSNI-111" @input="scrape.code = scrape.code.toUpperCase()" @keyup.enter="doScrape" :disabled="scrape.busy || saving">
             <button class="btn primary small" :disabled="scrape.busy || saving || !scrape.code" @click="doScrape">
               {{ scrape.busy ? '刮削中…' : saving ? '保存中…' : '从 ' + (scrapeBackend==='amane' ? 'Amane' : 'OpenAver') + ' 获取' }}
@@ -355,7 +539,7 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-2.7 1.1V21a2 2 0 1 1-4 0v-.1A1.6 1.6 0 0 0 7 19.4a1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.6 1.6 0 0 0 3 15H3a2 2 0 1 1 0-4h.1A1.6 1.6 0 0 0 4.6 9a1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.6 1.6 0 0 0 9 4.6V4a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 2.7 1.1l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.6 1.6 0 0 0 19.4 9H21a2 2 0 1 1 0 4z"/></svg>
             </button>
           </div>
-          <div class="scrape-result" v-if="scrape.done && !scrape.batchMode">
+          <div class="scrape-result" v-if="scrape.done">
             <template v-if="scrape.found">
               <span class="ok">✓ 已匹配《{{ scrape.title }}》<i v-if="scrape.sourceUrl"> · <a :href="scrape.sourceUrl" target="_blank" rel="noopener">来源</a></i></span>
               <label class="scrape-samples" v-if="scrape.sampleCount>0 && modal.mode!=='scrape'" title="保存后自动下载这些预览图作为剧照">
@@ -364,26 +548,6 @@
               <span class="scrape-auto" v-if="modal.mode==='scrape' && scrape.found">{{ saving ? '自动保存中…' : '匹配后自动保存' }}</span>
             </template>
             <span class="err" v-else>{{ scrape.message }}</span>
-          </div>
-          <div class="batch" v-if="modal.mode==='scrape'">
-            <div class="batch-bar">
-              <button class="btn ghost small" type="button" @click="scrape.batchMode=!scrape.batchMode">{{ scrape.batchMode ? '返回单部刮削' : '批量刮削' }}</button>
-              <small v-if="scrape.batchMode">每行一个番号，也可空格 / 逗号分隔；库中同番号自动合并更新</small>
-            </div>
-            <template v-if="scrape.batchMode">
-              <textarea class="batch-input" v-model="scrape.batchText" placeholder="SSNI-111&#10;ABP-440&#10;MISM-459" :disabled="scrape.batchBusy" @input="scrape.batchText = scrape.batchText.toUpperCase()"></textarea>
-              <div class="batch-actions">
-                <button class="btn primary small" :disabled="scrape.batchBusy || saving || !batchCodes.length" @click="runBatch">{{ scrape.batchBusy ? '刮削中 ' + scrape.batchDone + '/' + batchCodes.length + '…' : '开始批量刮削（' + batchCodes.length + '）' }}</button>
-                <button class="btn ghost small" v-if="scrape.batchBusy" @click="scrape.batchStop=true">停止</button>
-              </div>
-              <div class="batch-list" v-if="scrape.batchResults.length">
-                <div v-for="(r,i) in scrape.batchResults" :key="i" class="batch-row" :class="r.ok ? (r.updated?'upd':'ok') : 'err'">
-                  <span class="b-code">{{ r.code }}</span>
-                  <span class="b-msg">{{ r.ok ? r.title + (r.samples ? ' +' + r.samples + ' 张剧照' : '') + (r.updated ? '（更新）' : '') : r.message }}</span>
-                </div>
-                <div class="batch-sum">成功 {{ batchStats.ok }} · 更新 {{ batchStats.upd }} · 失败 {{ batchStats.fail }}</div>
-              </div>
-            </template>
           </div>
         </div>
         <template v-if="modal.mode!=='scrape'">
@@ -580,71 +744,6 @@
         </div>
         <div class="modal-btns">
           <button class="btn ghost" @click="tagPicker.open=false">关闭</button>
-        </div>
-      </div>
-    </div>
-  </transition>
-
-  <transition name="fade">
-    <div v-if="tagMgr.open" class="overlay" @click.self="tagMgr.open=false">
-      <div class="modal tag-mgr">
-        <h3>标签管理<small class="picker-hint">改名/合并/删除会记入规则，今后导入自动套用，无需每次手改</small></h3>
-        <div class="cfg-backend">
-          <button :class="{on: tagMgr.tab==='tags'}" @click="tagMgr.tab='tags'">标签</button>
-          <button :class="{on: tagMgr.tab==='rules'}" @click="tagMgr.tab='rules'">规则 {{ (meta.tagRules || []).length }}</button>
-        </div>
-        <template v-if="tagMgr.tab==='tags'">
-        <div class="tm-list">
-          <div class="tm-row" v-for="t in meta.tags" :key="t.name">
-            <input type="checkbox" :checked="tagMgr.sel.includes(t.name)" @change="toggleTagSel(t.name)">
-            <template v-if="tagMgr.editing===t.name">
-              <input class="input tm-edit" v-model.trim="tagMgr.editValue" @keyup.enter="commitRename(t.name)" placeholder="新标签名">
-              <button class="btn primary small" :disabled="tagMgr.busy || !tagMgr.editValue" @click="commitRename(t.name)">保存</button>
-              <button class="btn ghost small" @click="tagMgr.editing=null">取消</button>
-            </template>
-            <template v-else>
-              <span class="tm-name">{{ t.name }}</span>
-              <i class="tm-count">{{ t.count }}</i>
-              <span class="tm-spacer"></span>
-              <input class="input tm-grp" list="tm-grp-list" :value="tagMgr.groups[t.name] || ''" @change="saveTagGroup([t.name], $event.target.value)" placeholder="分组" title="选择或输入分组名（如：场景、姿势），留空＝未分组">
-              <button class="btn ghost small" @click="startRename(t)">改名</button>
-              <button class="btn ghost small danger" :disabled="tagMgr.busy" @click="deleteTags([t.name])">删除</button>
-            </template>
-          </div>
-          <div v-if="!meta.tags.length" class="tm-empty">暂无标签</div>
-        </div>
-        <datalist id="tm-grp-list">
-          <option v-for="g in groupNameList" :key="g" :value="g"></option>
-        </datalist>
-        <div class="tm-bar">
-          <input class="input" list="tm-grp-list" v-model.trim="tagMgr.groupBulk" placeholder="分组名（留空＝取消分组）">
-          <button class="btn primary small" :disabled="tagMgr.busy || !tagMgr.sel.length" @click="saveTagGroup(tagMgr.sel, tagMgr.groupBulk)">设组勾选（{{ tagMgr.sel.length }}）</button>
-        </div>
-        <div class="tm-bar">
-          <input class="input" v-model.trim="tagMgr.mergeTarget" placeholder="合并到（留空＝首个勾选项）">
-          <button class="btn primary small" :disabled="tagMgr.busy || tagMgr.sel.length<2" @click="mergeTags">合并勾选（{{ tagMgr.sel.length }}）</button>
-          <button class="btn ghost small danger" :disabled="tagMgr.busy || !tagMgr.sel.length" @click="deleteTags(tagMgr.sel)">删除勾选</button>
-        </div>
-        <div class="tm-bar">
-          <input class="input" v-model.trim="tagMgr.addTag" placeholder="新标签名" @keyup.enter="addNewTag">
-          <button class="btn primary small" :disabled="tagMgr.busy || !tagMgr.addTag" @click="addNewTag" title="仅登记到标签页列表，不关联任何影片">添加标签</button>
-        </div>
-        </template>
-        <template v-else>
-          <div class="tm-list">
-            <div class="tm-row" v-for="r in meta.tagRules" :key="r.source">
-              <span class="tm-name">{{ r.source }}</span>
-              <span class="tm-rule-arrow">→</span>
-              <span class="tm-name" :class="{'tm-rule-drop': !r.target}">{{ r.target || '（丢弃）' }}</span>
-              <span class="tm-spacer"></span>
-              <button class="btn ghost small danger" :disabled="tagMgr.busy" @click="delTagRule(r.source)" title="撤销后今后导入不再自动替换此标签；已替换过的存量不受影响">撤销</button>
-            </div>
-            <div v-if="!(meta.tagRules && meta.tagRules.length)" class="tm-empty">暂无规则——改名 / 合并 / 删除操作会自动记录到这里</div>
-          </div>
-          <p class="tm-rule-hint">规则对今后的导入与刮削自动生效；撤销仅停止后续替换，不会还原已经改过的标签。</p>
-        </template>
-        <div class="modal-btns">
-          <button class="btn ghost" @click="tagMgr.open=false">关闭</button>
         </div>
       </div>
     </div>

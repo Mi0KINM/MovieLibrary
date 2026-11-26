@@ -231,7 +231,8 @@ public static class Api
             var tagGroups = new Dictionary<string, string>();
             using (var r = cmd.ExecuteReader())
                 while (r.Read()) tagGroups[r.GetString(0)] = r.GetString(1);
-            return Results.Ok(new { tags, years, series, seriesFacets, labelFacets, actors, tagRules, tagGroups, stats = new { total, avg = Math.Round(avg, 2), thisYear } });
+            var tagGroupOrder = JsonSerializer.Deserialize<string[]>(db.GetSetting("tag_group_order", "[]")) ?? [];
+            return Results.Ok(new { tags, years, series, seriesFacets, labelFacets, actors, tagRules, tagGroups, tagGroupOrder, stats = new { total, avg = Math.Round(avg, 2), thisYear } });
         });
 
         app.MapPost("/api/tags/rename", (TagRenameInput input) =>
@@ -283,6 +284,36 @@ public static class Api
             return Results.Ok(new { ok = true });
         });
 
+        app.MapPost("/api/series/rename", (TagRenameInput input) =>
+        {
+            var src = input.Source?.Trim() ?? "";
+            var target = input.Target?.Trim() ?? "";
+            if (src.Length == 0 || target.Length == 0) return Results.BadRequest("系列名不能为空");
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE movies SET series=$t WHERE series=$s";
+            cmd.Parameters.AddWithValue("$t", target);
+            cmd.Parameters.AddWithValue("$s", src);
+            var n = cmd.ExecuteNonQuery();
+            return Results.Ok(new { ok = true, affected = n });
+        });
+
+        app.MapPost("/api/series/delete", (TagDeleteInput input) =>
+        {
+            using var conn = db.Open();
+            var total = 0;
+            foreach (var raw in input.Tags ?? [])
+            {
+                var s = raw.Trim();
+                if (s.Length == 0) continue;
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "UPDATE movies SET series='' WHERE series=$s";
+                cmd.Parameters.AddWithValue("$s", s);
+                total += cmd.ExecuteNonQuery();
+            }
+            return Results.Ok(new { ok = true, affected = total });
+        });
+
         app.MapPost("/api/tags/add", (TagAddInput input) =>
         {
             var tag = input.Tag?.Trim() ?? "";
@@ -328,6 +359,12 @@ public static class Api
                 cmd.Parameters.AddWithValue("$t", t);
                 cmd.ExecuteNonQuery();
             }
+            return Results.Ok(new { ok = true });
+        });
+
+        app.MapPost("/api/tags/group-order", (TagGroupOrderInput input) =>
+        {
+            db.SetSetting("tag_group_order", JsonSerializer.Serialize(input.Order ?? []));
             return Results.Ok(new { ok = true });
         });
 
@@ -662,64 +699,95 @@ public static class Api
         // 批量刮削单元：刮削 + 入库（同番号合并保留评分/简介/评论/旧封面）+ 封面 + 剧照，一次调用完成
         app.MapPost("/api/scrape/auto", async (ScrapeAutoInput input) =>
         {
-            var q = NormCode(input.Code);
-            if (q.Length < 2) return Results.Ok(new { ok = false, code = q, title = "", message = "番号无效", samples = 0, updated = false });
-            var lk = await LookupAsync(db, q);
-            if (!lk.Found) return Results.Ok(new { ok = false, code = q, title = "", message = lk.Message, samples = 0, updated = false });
-            try
+            var r = await ScrapeAutoAsync(db, NormCode(input.Code));
+            return Results.Ok(new { ok = r.Ok, code = r.Code, title = r.Title, message = r.Message, samples = r.Samples, covers = r.Covers, updated = r.Updated });
+        });
+
+        app.MapGet("/api/scrape/jobs", () =>
+        {
+            KickJobsRunner(db);
+            var list = new List<object>();
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT id, code, status, covers, stills, title, message, updated, movie_id, created_at, finished_at FROM scrape_jobs ORDER BY id DESC";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+                list.Add(new
+                {
+                    id = r.GetInt32(0),
+                    code = r.GetString(1),
+                    status = r.GetString(2),
+                    covers = r.GetInt32(3),
+                    stills = r.GetInt32(4),
+                    title = r.GetString(5),
+                    message = r.GetString(6),
+                    updated = r.GetInt32(7) == 1,
+                    movieId = r.IsDBNull(8) ? (int?)null : r.GetInt32(8),
+                    createdAt = r.GetString(9),
+                    finishedAt = r.GetString(10)
+                });
+            return Results.Ok(list);
+        });
+
+        app.MapPost("/api/scrape/jobs", (ScrapeJobsInput input) =>
+        {
+            var codes = (input.Codes ?? []).Select(NormCode).Where(c => c.Length >= 2).Distinct().ToList();
+            using var conn = db.Open();
+            using (var run = conn.CreateCommand())
             {
-                using var conn = db.Open();
-                long dupId = -1;
-                using (var dup = conn.CreateCommand())
-                {
-                    dup.CommandText = "SELECT id FROM movies WHERE code=$code COLLATE NOCASE LIMIT 1";
-                    dup.Parameters.AddWithValue("$code", q);
-                    var v = dup.ExecuteScalar();
-                    if (v is not null && v is not DBNull) dupId = Convert.ToInt64(v);
-                }
-                var tags = lk.Tags ?? [];
-                int id;
-                bool updated;
-                string oldPoster = "";
-                if (dupId < 0)
-                {
-                    using var tx = conn.BeginTransaction();
-                    id = (int)InsertMovie(conn, new MovieInput(lk.Title, lk.Year, lk.Director, lk.Cast, lk.Company, lk.Series, lk.Code, lk.ReleaseDate, lk.Duration, 0, lk.Review, tags, "", lk.OriginalTitle, lk.Label, lk.Source, ""), null);
-                    tx.Commit();
-                    updated = false;
-                }
-                else
-                {
-                    id = (int)dupId;
-                    var old = GetMovie(conn, id);
-                    oldPoster = old.Poster;
-                    var mergedTags = old.Tags.Concat(tags).Where(t => t.Length > 0).Distinct().ToArray();
-                    using var tx = conn.BeginTransaction();
-                    using var cmd = conn.CreateCommand();
-                    cmd.CommandText = """
-                        UPDATE movies SET title=$title, year=$year, director=$director,
-                            cast=$cast, company=$company, series=$series,
-                            original_title=$original_title, label=$label, source=$source,
-                            code=$code, release_date=$release_date, duration=$duration,
-                            rating=$rating, review=$review, comment=$comment, poster=$poster, thumb=$thumb WHERE id=$id
-                        """;
-                    BindInput(cmd, new MovieInput(lk.Title, lk.Year, lk.Director, lk.Cast, lk.Company, lk.Series, lk.Code, lk.ReleaseDate, lk.Duration, old.Rating, old.Review, mergedTags, old.Poster, lk.OriginalTitle, lk.Label, lk.Source, old.Comment));
-                    cmd.Parameters["$thumb"].Value = old.Thumb;
-                    cmd.Parameters.AddWithValue("$id", id);
-                    cmd.ExecuteNonQuery();
-                    ReplaceTags(conn, id, mergedTags);
-                    tx.Commit();
-                    updated = true;
-                }
-                if (lk.CoverDataUrl.Length > 0 && oldPoster.Length == 0)
-                    SaveCoverFromDataUrl(db, id, lk.CoverDataUrl);
-                var samples = await AddSamplesAsync(conn, id, lk.SampleUrls ?? [], db.GetSetting(OpenAverKey, ""), AmaneBase(db), AmaneToken(db));
-                return Results.Ok(new { ok = true, code = q, title = lk.Title, message = updated ? "已更新同番号条目" : "已入库", samples, updated });
+                run.CommandText = "SELECT code FROM scrape_jobs WHERE status='running'";
+                using var rr = run.ExecuteReader();
+                var running = new HashSet<string>();
+                while (rr.Read()) running.Add(rr.GetString(0));
+                codes = codes.Where(c => !running.Contains(c)).ToList();
             }
-            catch (Exception ex)
+            foreach (var c in codes)
             {
-                return Results.Ok(new { ok = false, code = q, title = "", message = RootMsg(ex), samples = 0, updated = false });
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "INSERT INTO scrape_jobs(code) VALUES($c)";
+                cmd.Parameters.AddWithValue("$c", c);
+                cmd.ExecuteNonQuery();
             }
+            KickJobsRunner(db);
+            return Results.Ok(new { added = codes.Count });
+        });
+
+        app.MapPost("/api/scrape/jobs/{id:int}/retry", (int id) =>
+        {
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE scrape_jobs SET status='running', covers=0, stills=0, message='', finished_at='' WHERE id=$id AND status<>'running'";
+            cmd.Parameters.AddWithValue("$id", id);
+            var n = cmd.ExecuteNonQuery();
+            KickJobsRunner(db);
+            return Results.Ok(new { ok = n > 0 });
+        });
+
+        app.MapDelete("/api/scrape/jobs/{id:int}", (int id) =>
+        {
+            using var conn = db.Open();
+            using var chk = conn.CreateCommand();
+            chk.CommandText = "SELECT status FROM scrape_jobs WHERE id=$id";
+            chk.Parameters.AddWithValue("$id", id);
+            var st = chk.ExecuteScalar() as string;
+            if (st is null) return Results.NotFound();
+            if (st == "running") return Results.Conflict(new { message = "进行中任务不可删除" });
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM scrape_jobs WHERE id=$id";
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.ExecuteNonQuery();
+            return Results.Ok(new { ok = true });
+        });
+
+        app.MapPost("/api/scrape/jobs/clear", (ScrapeJobsClearInput input) =>
+        {
+            var st = input.Status == "done" ? "done" : input.Status == "fail" ? "fail" : "";
+            if (st.Length == 0) return Results.BadRequest();
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM scrape_jobs WHERE status=$s";
+            cmd.Parameters.AddWithValue("$s", st);
+            return Results.Ok(new { removed = cmd.ExecuteNonQuery() });
         });
 
         app.MapPost("/api/movies/{id:int}/scrape-samples", async (int id, ScrapeSamplesInput input) =>
@@ -894,6 +962,137 @@ public static class Api
         string[]? SampleUrls = null, string SourceUrl = "");
 
     private record ScrapeAutoInput(string? Code);
+
+    private record ScrapeJobsInput(string[]? Codes);
+
+    private record ScrapeJobsClearInput(string? Status);
+
+    private sealed record ScrapeAutoResult(bool Ok, string Code, string Title, string Message, int Samples, int Covers, bool Updated, int MovieId);
+
+    private static async Task<ScrapeAutoResult> ScrapeAutoAsync(Db db, string q)
+    {
+        if (q.Length < 2) return new ScrapeAutoResult(false, q, "", "番号无效", 0, 0, false, -1);
+        var lk = await LookupAsync(db, q);
+        if (!lk.Found) return new ScrapeAutoResult(false, q, "", lk.Message, 0, 0, false, -1);
+        try
+        {
+            using var conn = db.Open();
+            long dupId = -1;
+            using (var dup = conn.CreateCommand())
+            {
+                dup.CommandText = "SELECT id FROM movies WHERE code=$code COLLATE NOCASE LIMIT 1";
+                dup.Parameters.AddWithValue("$code", q);
+                var v = dup.ExecuteScalar();
+                if (v is not null && v is not DBNull) dupId = Convert.ToInt64(v);
+            }
+            var tags = lk.Tags ?? [];
+            int id;
+            bool updated;
+            string oldPoster = "";
+            if (dupId < 0)
+            {
+                using var tx = conn.BeginTransaction();
+                id = (int)InsertMovie(conn, new MovieInput(lk.Title, lk.Year, lk.Director, lk.Cast, lk.Company, lk.Series, lk.Code, lk.ReleaseDate, lk.Duration, 0, lk.Review, tags, "", lk.OriginalTitle, lk.Label, lk.Source, ""), null);
+                tx.Commit();
+                updated = false;
+            }
+            else
+            {
+                id = (int)dupId;
+                var old = GetMovie(conn, id);
+                oldPoster = old.Poster;
+                var mergedTags = old.Tags.Concat(tags).Where(t => t.Length > 0).Distinct().ToArray();
+                using var tx = conn.BeginTransaction();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    UPDATE movies SET title=$title, year=$year, director=$director,
+                        cast=$cast, company=$company, series=$series,
+                        original_title=$original_title, label=$label, source=$source,
+                        code=$code, release_date=$release_date, duration=$duration,
+                        rating=$rating, review=$review, comment=$comment, poster=$poster, thumb=$thumb WHERE id=$id
+                    """;
+                BindInput(cmd, new MovieInput(lk.Title, lk.Year, lk.Director, lk.Cast, lk.Company, lk.Series, lk.Code, lk.ReleaseDate, lk.Duration, old.Rating, old.Review, mergedTags, old.Poster, lk.OriginalTitle, lk.Label, lk.Source, old.Comment));
+                cmd.Parameters["$thumb"].Value = old.Thumb;
+                cmd.Parameters.AddWithValue("$id", id);
+                cmd.ExecuteNonQuery();
+                ReplaceTags(conn, id, mergedTags);
+                tx.Commit();
+                updated = true;
+            }
+            var covers = 0;
+            if (lk.CoverDataUrl.Length > 0 && oldPoster.Length == 0)
+            {
+                SaveCoverFromDataUrl(db, id, lk.CoverDataUrl);
+                covers = 1;
+            }
+            var samples = await AddSamplesAsync(conn, id, lk.SampleUrls ?? [], db.GetSetting(OpenAverKey, ""), AmaneBase(db), AmaneToken(db));
+            return new ScrapeAutoResult(true, q, lk.Title, updated ? "已更新同番号条目" : "已入库", samples, covers, updated, id);
+        }
+        catch (Exception ex)
+        {
+            return new ScrapeAutoResult(false, q, "", RootMsg(ex), 0, 0, false, -1);
+        }
+    }
+
+    private static int _jobsRunner;
+
+    private static void KickJobsRunner(Db db)
+    {
+        if (Interlocked.CompareExchange(ref _jobsRunner, 1, 0) != 0) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (true)
+                {
+                    int id; string code;
+                    using (var conn = db.Open())
+                    using (var cmd = conn.CreateCommand())
+                    {
+                        cmd.CommandText = "SELECT id, code FROM scrape_jobs WHERE status='running' ORDER BY id LIMIT 1";
+                        using var r = cmd.ExecuteReader();
+                        if (!r.Read()) return;
+                        id = r.GetInt32(0);
+                        code = r.GetString(1);
+                    }
+                    var res = await ScrapeAutoAsync(db, code);
+                    using (var conn = db.Open())
+                    using (var cmd = conn.CreateCommand())
+                    {
+                        cmd.CommandText = """
+                            UPDATE scrape_jobs SET status=$s, covers=$c, stills=$st, title=$t, message=$m,
+                                updated=$u, movie_id=$mid, finished_at=datetime('now','localtime') WHERE id=$id
+                            """;
+                        cmd.Parameters.AddWithValue("$s", res.Ok ? "done" : "fail");
+                        cmd.Parameters.AddWithValue("$c", res.Covers);
+                        cmd.Parameters.AddWithValue("$st", res.Samples);
+                        cmd.Parameters.AddWithValue("$t", res.Title);
+                        cmd.Parameters.AddWithValue("$m", res.Message);
+                        cmd.Parameters.AddWithValue("$u", res.Updated ? 1 : 0);
+                        cmd.Parameters.AddWithValue("$mid", res.MovieId < 0 ? DBNull.Value : res.MovieId);
+                        cmd.Parameters.AddWithValue("$id", id);
+                        cmd.ExecuteNonQuery();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                using var conn = db.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "UPDATE scrape_jobs SET status='fail', message=$m, finished_at=datetime('now','localtime') WHERE status='running'";
+                cmd.Parameters.AddWithValue("$m", RootMsg(ex));
+                cmd.ExecuteNonQuery();
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _jobsRunner, 0);
+            }
+            using var chk = db.Open();
+            using var c2 = chk.CreateCommand();
+            c2.CommandText = "SELECT 1 FROM scrape_jobs WHERE status='running' LIMIT 1";
+            if (c2.ExecuteScalar() is not null) KickJobsRunner(db);
+        });
+    }
 
     private static string PostersDirStatic = "";
 
