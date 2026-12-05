@@ -133,7 +133,7 @@
     <div v-if="view==='grid' && movies.length" class="grid">
       <article class="card" v-for="(m,i) in movies" :key="m.id" :style="{'--delay': (i%pageSize)*30+'ms'}" @click="openDetail(m)">
         <div class="poster">
-          <img v-if="m.thumb || m.poster" :src="m.thumb || m.poster" loading="lazy" :alt="m.title">
+          <img v-if="m.thumb || m.poster" :src="tsrc(m.thumb || m.poster)" loading="lazy" :alt="m.title">
           <div v-else class="poster-ph" :style="{background: phColor(m)}">{{ m.title.charAt(0) }}</div>
           <button class="card-del" title="删除" @click.stop="removeMovie(m)">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>
@@ -221,10 +221,11 @@
             <button class="btn ghost small tm-back" @click="tagsView='facets'" title="返回分类"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 12H5M12 19l-7-7 7-7"/></svg></button>
             <div class="cfg-backend tm-tabs">
               <button :class="{on: tagMgr.tab==='tags'}" @click="tagMgr.tab='tags'">标签</button>
+              <button :class="{on: tagMgr.tab==='comps'}" @click="tagMgr.tab='comps'">复合 <i class="tm-tabn">{{ (meta.composites || []).length }}</i></button>
               <button :class="{on: tagMgr.tab==='rules'}" @click="tagMgr.tab='rules'">规则 <i class="tm-tabn">{{ (meta.tagRules || []).length }}</i></button>
               <button :class="{on: tagMgr.tab==='groups'}" @click="tagMgr.tab='groups'">分组排序</button>
             </div>
-            <input class="tm-search" v-model.trim="mgrQ" placeholder="搜索标签 / 系列…">
+            <input class="tm-search" v-model.trim="mgrQ" placeholder="搜索标签 / 系列 / 复合…">
             <span class="tm-stats">{{ meta.tags.length }} 个标签 · 已选 {{ tagMgr.sel.length }}</span>
           </div>
           <div class="tm-grid">
@@ -244,6 +245,19 @@
               <span v-else class="tm-editchip"><input ref="tagAddInput" class="tm-addinput" v-model.trim="tagMgr.addTag" placeholder="新标签名" @keyup.enter="addNewTag" @keyup.esc="cancelTagAdd" @blur="blurTagAdd"></span>
               <div v-if="!mgrTags.length" class="tm-empty">无匹配标签</div>
             </div>
+              <div v-else-if="tagMgr.tab==='comps'" class="tm-left">
+                <div class="tm-row2" v-for="c in mgrComps" :key="c.name" draggable="true"
+                  :class="{sel: compMgr.sel.includes(c.name)}"
+                  @dragstart="onCompDragStart($event, c.name)" @click="toggleCompSel(c.name)"
+                  :title="'成员：' + c.members.join('、') + '；展开＝' + compLeaves(c.name).join(' + ')">
+                  <span class="grip">⠿</span>
+                  <span class="cbx" :class="{on: compMgr.sel.includes(c.name)}"></span>
+                  <span class="tm-name">{{ c.name }}</span>
+                  <i class="tm-lvl">{{ c.level }} 级</i>
+                  <i class="tm-count">{{ c.count }}</i>
+                </div>
+                <div v-if="!mgrComps.length" class="tm-empty">暂无复合标签——在工作台「复合」落区拖入 ≥2 个标签 / 复合创建</div>
+              </div>
               <div v-else-if="tagMgr.tab==='rules'" class="tm-rules">
             <div class="tm-row" v-for="r in meta.tagRules" :key="r.source">
               <span class="tm-name">{{ r.source }}</span>
@@ -287,15 +301,15 @@
               </div>
             </div>
             <div class="tm-work">
-              <div class="tm-workhead">工作台 <i>{{ workKind==='tag' ? '标签' : '系列' }}</i></div>
+              <div class="tm-workhead">工作台 <i>{{ {tag:'标签',series:'系列',comp:'复合'}[workKind] }}</i></div>
               <div class="zone" @dragover.prevent @drop="workDrop($event,'rename')" @click="workClick('rename')">
                 <div class="zt"><span>改名（拖入 1 个）</span><small>勾选后点此也可入队</small></div>
                 <div class="zq">
                   <span class="qchip" v-if="wm.qRename">{{ wm.qRename }} <i @click.stop="workUnqueue('rename', wm.qRename)">×</i></span>
-                  <span v-else class="zempty">拖入标签 / 系列</span>
+                  <span v-else class="zempty">拖入标签 / 系列 / 复合</span>
                 </div>
                 <div class="zrow" v-if="wm.qRename">
-                  <input class="input" v-model.trim="wm.editValue" @keyup.enter="commitWorkRename" @click.stop :placeholder="workKind==='tag' ? '新标签名' : '新系列名'">
+                  <input class="input" v-model.trim="wm.editValue" @keyup.enter="commitWorkRename" @click.stop :placeholder="workKind==='tag' ? '新标签名' : workKind==='series' ? '新系列名' : '新复合名'">
                   <button class="btn primary small" :disabled="wm.busy || !wm.editValue" @click.stop="commitWorkRename">确认改名</button>
                 </div>
               </div>
@@ -314,10 +328,10 @@
                 <div class="zt"><span>删除</span><small>确认时显示影响</small></div>
                 <div class="zq">
                   <span class="qchip" v-for="n in wm.qDelete" :key="n">{{ n }} <i @click.stop="workUnqueue('delete', n)">×</i></span>
-                  <span v-if="!wm.qDelete.length" class="zempty">拖入标签 / 系列</span>
+                  <span v-if="!wm.qDelete.length" class="zempty">拖入标签 / 系列 / 复合</span>
                 </div>
                 <div class="zrow" v-if="wm.qDelete.length">
-                  <button class="btn ghost small danger" :disabled="wm.busy" @click.stop="deleteWork">确认删除({{ wm.qDelete.length }}) · 涉及 {{ workKind==='tag' ? deleteImpact + ' 条标签关联' : seriesDeleteImpact + ' 部影片' }}</button>
+                  <button class="btn ghost small danger" :disabled="wm.busy" @click.stop="deleteWork">确认删除({{ wm.qDelete.length }}) · {{ workKind==='tag' ? '涉及 ' + deleteImpact + ' 条标签关联' : workKind==='series' ? '涉及 ' + seriesDeleteImpact + ' 部影片' : '仅移除定义，不影响影片' }}</button>
                 </div>
               </div>
               <div class="zone" @dragover.prevent @drop="workDrop($event,'group')" @click="workClick('group')">
@@ -331,7 +345,18 @@
                   <button class="btn primary small" :disabled="tagMgr.busy" @click.stop="saveTagGroup(tagMgr.qGroup, tagMgr.groupBulk)">确认设组</button>
                 </div>
               </div>
-              <p class="tm-hint">标签改名/合并/删除会记入规则，今后导入自动套用；系列改名/删除仅作用于存量影片，不记规则。合并/分组仅支持标签。</p>
+              <div class="zone" @dragover.prevent @drop="workDrop($event,'comp')" @click="workClick('comp')">
+                <div class="zt"><span>复合（拖入 ≥2）</span><small>标签 / 复合 · 系列不参与</small></div>
+                <div class="zq">
+                  <span class="qchip" v-for="n in compCreate.members" :key="n">{{ n }} <i @click.stop="workUnqueue('comp', n)">×</i></span>
+                  <span v-if="!compCreate.members.length" class="zempty">拖入标签 / 复合</span>
+                </div>
+                <div class="zrow" v-if="compCreate.members.length">
+                  <input class="input" v-model.trim="compCreate.name" @keyup.enter="createComp" @click.stop placeholder="新复合标签名">
+                  <button class="btn primary small" :disabled="compMgr.busy || compCreate.members.length<2 || !compCreate.name" @click.stop="createComp">确认创建({{ compCreate.members.length }})</button>
+                </div>
+              </div>
+              <p class="tm-hint">标签改名/合并/删除会记入规则，今后导入自动套用；系列改名/删除仅作用于存量影片，不记规则。复合标签＝成员标签的交集筛选，删除仅移除定义。合并/分组仅支持标签。</p>
             </div>
           </div>
           <datalist id="tm-grp-list">
@@ -348,12 +373,12 @@
           <div class="tag-group" v-for="g in groupedTags" :key="g.name">
             <div class="tag-group-name">{{ g.name }}</div>
             <div class="tag-chips">
-              <button class="tag-chip" :class="{on: filters.tags.includes(f.name)}" v-for="f in g.tags" :key="f.name" @click="pickTagView(f.name)" title="点击筛选该标签，可多选">
+              <button class="tag-chip" :class="{on: filters.tags.includes(f.name), comp: f.comp}" v-for="f in g.tags" :key="f.name" @click="pickTagView(f.name)" :title="f.comp ? '复合标签（' + f.level + ' 级）＝ ' + compLeaves(f.name).join(' + ') : '点击筛选该标签，可多选'">
                 {{ f.name }}<i>{{ f.count }}</i>
               </button>
             </div>
           </div>
-          <p v-if="!meta.tags.length" class="facet-empty">暂无数据</p>
+          <p v-if="!meta.tags.length && !(meta.composites || []).length" class="facet-empty">暂无数据</p>
         </div>
         <div v-show="facetTab==='series'">
           <div class="facet-tools"><button class="btn ghost small" @click="openTagMgr" title="改名/删除系列，仅作用于存量影片">管理</button></div>
@@ -430,9 +455,11 @@
         <button class="drawer-close" @click="detail=null">×</button>
         <div class="drawer-top">
           <div class="drawer-poster">
-            <img v-if="detail.poster || detail.thumb" :src="detail.poster || detail.thumb" :alt="detail.title">
+            <img v-if="detail.poster || detail.thumb" :src="tsrc(detail.poster || detail.thumb)" :alt="detail.title">
             <div v-else class="poster-ph big" :style="{background: phColor(detail)}">{{ detail.title.charAt(0) }}</div>
             <div class="card-rate" v-if="detail.rating>0">{{ detail.rating.toFixed(1) }}</div>
+            <span class="crop-badge" v-if="detail.cropW != null">自定义裁切</span>
+            <button class="btn ghost crop-edit-btn" v-if="detail.poster" @click="openCropEditor({ movie: detail })">调整小 cover</button>
           </div>
           <div class="drawer-rows">
             <h2>{{ detail.code || detail.title }}</h2>
@@ -695,7 +722,7 @@
   <transition name="fade">
     <div v-if="scrapeCfg.open" class="overlay" @click.self="scrapeCfg.open=false">
       <div class="modal cfg-modal">
-        <h3>刮削后端配置</h3>
+        <h3>设置</h3>
         <div class="cfg-backend">
           <button type="button" :class="{ on: scrapeCfg.backend==='openaver' }" @click="scrapeCfg.backend='openaver'">OpenAver</button>
           <button type="button" :class="{ on: scrapeCfg.backend==='amane' }" @click="scrapeCfg.backend='amane'">Amane</button>
@@ -726,6 +753,70 @@
         <div class="modal-btns">
           <button class="btn ghost" @click="scrapeCfg.open=false">取消</button>
           <button class="btn primary" :disabled="scrapeCfg.busy" @click="saveScrapeConfig">{{ scrapeCfg.busy ? '测试中…' : '保存并测试' }}</button>
+        </div>
+        <div class="cfg-crop">
+          <h4>封面裁切规则</h4>
+          <p class="imp-hint">小 cover 只做横向裁切：完整封面（宽高比≥1.2）默认取右侧 0.46 宽（ABP-340 标准），竖版不裁。可为番号前缀自定义宽度比例（0~1，1 = 不裁），最长前缀优先；单片的自定义优先于前缀规则。保存后自动重新生成全部小 cover。</p>
+          <div class="crop-row" v-for="(r, i) in cropCfg.rules" :key="i">
+            <input v-model.trim="r.prefix" placeholder="番号前缀，如 FC2-PPV" @keyup.enter="saveCoverCrop">
+            <input class="ratio" v-model="r.w" type="number" min="0.05" max="1" step="0.01" placeholder="宽度" title="裁切宽度比例" @keyup.enter="saveCoverCrop">
+            <button class="btn ghost" title="可视化调整" @click="openCropEditor({ prefix: (r.prefix || '').trim().toUpperCase() })">可视化</button>
+            <button class="btn ghost" @click="cropCfg.rules.splice(i, 1)">删除</button>
+          </div>
+          <button class="btn ghost crop-add" @click="cropCfg.rules.push({ prefix: '', w: 1, x: 0 })">+ 添加前缀规则</button>
+          <p class="cfg-msg" :class="cropCfg.ok===false ? 'err' : 'ok'" v-if="cropCfg.msg">{{ cropCfg.msg }}</p>
+          <div class="modal-btns">
+            <button class="btn primary" :disabled="cropCfg.busy" @click="saveCoverCrop">{{ cropCfg.busy ? '生成中…' : '保存并重新生成小 cover' }}</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </transition>
+
+  <transition name="fade">
+    <div v-if="cropEd.open" class="overlay" @click.self="cropEd.open=false">
+      <div class="modal crop-modal">
+        <h3>封面裁切 — 可视化调整</h3>
+        <p class="imp-hint">拖动金色窗口的左右边缘或整体平移，选择横向裁切范围。优先级：单片自定义 &gt; 番号前缀规则 &gt; 默认（横版取右侧 46% / 竖版不裁）。</p>
+        <div class="crop-ed-top">
+          <label>样本封面</label>
+          <select :value="cropEd.sampleIdx" @change="switchCropSample(+$event.target.value)">
+            <option v-for="(s, i) in cropEd.samples" :value="i" :key="s.id">{{ s.code || s.title }}</option>
+          </select>
+        </div>
+        <div class="crop-ed-body">
+          <div class="crop-ed-stage">
+            <div class="crop-wrap" ref="cropWrap">
+              <img v-if="cropSample" :src="tsrc(cropSample.poster)" class="crop-img" draggable="false" alt="">
+              <div class="crop-mask" :style="cropMaskLStyle"></div>
+              <div class="crop-mask" :style="cropMaskRStyle"></div>
+              <div class="crop-win" :style="cropWinStyle" @pointerdown="cropDragStart('move', $event)">
+                <div class="crop-handle l" @pointerdown.stop="cropDragStart('l', $event)"></div>
+                <div class="crop-handle r" @pointerdown.stop="cropDragStart('r', $event)"></div>
+              </div>
+            </div>
+            <p class="crop-note" aria-live="polite">窗口宽度 {{ Math.round((cropEd.x1 - cropEd.x0) * 100) }}% · 起点 {{ Math.round(cropEd.x0 * 100) }}% · 输出 {{ cropOutText }}</p>
+          </div>
+          <div class="crop-ed-side">
+            <h4>小 cover 产出（368 宽）</h4>
+            <canvas ref="cropThumbCv" class="crop-thumb-cv"></canvas>
+            <h4>卡片呈现</h4>
+            <div class="crop-card"><canvas ref="cropCardCv"></canvas></div>
+          </div>
+        </div>
+        <div class="crop-scope">
+          <span class="k">保存范围</span>
+          <label v-if="cropSample"><input type="radio" value="movie" v-model="cropEd.scope"> 仅本片（{{ cropSample.code || cropSample.title }}）</label>
+          <label><input type="radio" value="prefix" v-model="cropEd.scope"> 前缀
+            <input class="crop-pfx" v-model.trim="cropEd.prefix" :disabled="cropEd.scope!=='prefix'" placeholder="如 FC2-PPV">
+            全部影片
+          </label>
+        </div>
+        <p class="cfg-msg" :class="cropEd.ok===false ? 'err' : 'ok'" v-if="cropEd.msg">{{ cropEd.msg }}</p>
+        <div class="modal-btns">
+          <button class="btn ghost" @click="cropEd.open=false">取消</button>
+          <button class="btn ghost" v-if="cropEd.scope==='movie' && cropSample && cropSample.cropW != null" :disabled="cropEd.busy" @click="clearMovieCrop">清除本片自定义</button>
+          <button class="btn primary" :disabled="cropEd.busy || !cropEd.imgW" @click="saveCropEditor">{{ cropEd.busy ? '保存中…' : (cropEd.scope==='movie' ? '保存并重生成本片' : '保存并重生成全部小 cover') }}</button>
         </div>
       </div>
     </div>

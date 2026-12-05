@@ -58,7 +58,7 @@ const app = createApp({
   data() {
     return {
       movies: [], total: 0, page: 1, pageSize: 25, loading: false,
-      meta: { tags: [], years: [], series: [], seriesFacets: [], labelFacets: [], actors: [], tagRules: [], tagGroups: {}, stats: { total: 0, avg: 0, thisYear: 0 } },
+      meta: { tags: [], years: [], series: [], seriesFacets: [], labelFacets: [], actors: [], tagRules: [], tagGroups: {}, composites: [], stats: { total: 0, avg: 0, thisYear: 0 } },
       filters: { q: '', tags: [], series: '', cast: '', label: '', minRate: 0, year: '', sort: 'added' },
       section: 'library',
       facetTab: 'tags',
@@ -67,6 +67,8 @@ const app = createApp({
       tagPicker: { open: false, q: '' },
       tagMgr: { tab: 'tags', sel: [], editValue: '', mergeTarget: '', addTag: '', adding: false, groupBulk: '', qRename: null, qMerge: [], qDelete: [], qGroup: [], busy: false },
       seriesMgr: { sel: [], qRename: null, qDelete: [], editValue: '', busy: false },
+      compMgr: { sel: [], qRename: null, qDelete: [], editValue: '', busy: false },
+      compCreate: { members: [], name: '' },
       mgrQ: '',
       workKind: 'tag',
       tagsView: 'facets',
@@ -81,6 +83,9 @@ const app = createApp({
       tagInput: '', saving: false,
       scrape: { code: '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [] },
       scrapeCfg: { open: false, baseUrl: '', backend: 'openaver', amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', busy: false, ok: null, msg: '' },
+      cropCfg: { rules: [], busy: false, ok: null, msg: '' },
+      cropEd: { open: false, scope: 'movie', movieId: 0, code: '', prefix: '', samples: [], sampleIdx: 0, x0: 0.54, x1: 1, imgW: 0, imgH: 0, busy: false, ok: null, msg: '' },
+      thumbVer: Date.now(),
       scrapeBackend: 'openaver',
       scrapeJobs: [], jobAdd: '', jobsTimer: null,
       lightbox: { open: false, index: 0 },
@@ -90,6 +95,24 @@ const app = createApp({
     };
   },
   computed: {
+    cropWinStyle() { const ed = this.cropEd; return { left: (ed.x0 * 100) + '%', width: ((ed.x1 - ed.x0) * 100) + '%' }; },
+    cropMaskLStyle() { return { left: '0', width: (this.cropEd.x0 * 100) + '%' }; },
+    cropMaskRStyle() { return { left: (this.cropEd.x1 * 100) + '%', right: '0' }; },
+    cropSample() { return this.cropEd.samples[this.cropEd.sampleIdx] || null; },
+    cropRatioText() { return (this.cropEd.x1 - this.cropEd.x0).toFixed(2); },
+    cropOutText() {
+      const ed = this.cropEd;
+      if (!ed.imgW) return '—';
+      const fw = Math.max(1, Math.round(ed.imgW * (ed.x1 - ed.x0)));
+      const h = Math.max(1, Math.round(ed.imgH * 368 / fw));
+      return h < 536 ? '368x536（内容 ' + h + ' 高，上下留白）' : '368x' + h;
+    },
+    cropScopeTarget() {
+      const ed = this.cropEd;
+      return ed.scope === 'movie'
+        ? (ed.code || ('影片 #' + ed.movieId))
+        : ('前缀 ' + ed.prefix + ' 全部影片');
+    },
     hasFilter() {
       return this.filters.q || this.filters.tags.length || this.filters.series || this.filters.cast || this.filters.label || this.filters.minRate > 0 || this.filters.year;
     },
@@ -122,6 +145,12 @@ const app = createApp({
       if (!q) return list;
       return list.filter(s => s.name.toLowerCase().includes(q));
     },
+    mgrComps() {
+      const q = this.mgrQ.toLowerCase();
+      const list = this.meta.composites || [];
+      if (!q) return list;
+      return list.filter(c => c.name.toLowerCase().includes(q));
+    },
     seriesDeleteImpact() {
       const m = {};
       (this.meta.seriesFacets || []).forEach(s => { m[s.name] = s.count; });
@@ -133,11 +162,13 @@ const app = createApp({
     groupedTags() {
       const gm = this.meta.tagGroups || {};
       const map = {};
-      for (const t of this.meta.tags) {
+      const comps = (this.meta.composites || []).map(c => ({ name: c.name, count: c.count, comp: true, level: c.level }));
+      for (const t of [...this.meta.tags, ...comps]) {
         const g = gm[t.name] || '未分组';
         if (!map[g]) map[g] = [];
         map[g].push(t);
       }
+      for (const g in map) map[g].sort((a, b) => b.count - a.count);
       return this.orderedGroupNames.filter(g => map[g]).map(name => ({ name, tags: map[name] }));
     },
     pickerTags() {
@@ -178,7 +209,7 @@ const app = createApp({
       if (!q) return list;
       return list.filter(f => f.name.toLowerCase().includes(q));
     },
-    wm() { return this.workKind === 'series' ? this.seriesMgr : this.tagMgr; }
+    wm() { return this.workKind === 'series' ? this.seriesMgr : this.workKind === 'comp' ? this.compMgr : this.tagMgr; }
   },
   watch: {
     detail(v) { if (!v) this.lightbox.open = false; }
@@ -374,6 +405,11 @@ const app = createApp({
       this.seriesMgr.qRename = null;
       this.seriesMgr.qDelete = [];
       this.seriesMgr.editValue = '';
+      this.compMgr.sel = [];
+      this.compMgr.qRename = null;
+      this.compMgr.qDelete = [];
+      this.compMgr.editValue = '';
+      this.compCreate = { members: [], name: '' };
       this.workKind = 'tag';
     },
     async saveTagGroup(tags, grp) {
@@ -400,31 +436,53 @@ const app = createApp({
       e.preventDefault();
       let p = null;
       try { p = JSON.parse(e.dataTransfer.getData('text/plain')); } catch { p = null; }
-      if (!p || (p.kind !== 'tag' && p.kind !== 'series') || !Array.isArray(p.names)) return;
+      if (!p || (p.kind !== 'tag' && p.kind !== 'series' && p.kind !== 'comp') || !Array.isArray(p.names)) return;
       this.workEnqueue(zone, p.kind, p.names.filter(n => typeof n === 'string'));
     },
     workClick(zone) {
-      const ts = this.tagMgr.sel.length, ss = this.seriesMgr.sel.length;
-      if (ts && ss) { this.showToast('一次只勾选一类：标签或系列'); return; }
-      if (!ts && !ss) return;
-      this.workEnqueue(zone, ts ? 'tag' : 'series', (ts ? this.tagMgr.sel : this.seriesMgr.sel).slice());
+      const ts = this.tagMgr.sel.length, ss = this.seriesMgr.sel.length, cs = this.compMgr.sel.length;
+      if (zone === 'comp') {
+        if (ss) { this.showToast('系列不参与复合标签'); return; }
+        if (!ts && !cs) return;
+        this.workEnqueue('comp', 'tag', [...this.tagMgr.sel, ...this.compMgr.sel]);
+        return;
+      }
+      if ((ts && ss) || (ts && cs) || (ss && cs)) { this.showToast('一次只勾选一类：标签、系列或复合'); return; }
+      const kind = ts ? 'tag' : cs ? 'comp' : 'series';
+      const sel = ts ? this.tagMgr.sel : cs ? this.compMgr.sel : this.seriesMgr.sel;
+      if (!sel.length) return;
+      this.workEnqueue(zone, kind, sel.slice());
     },
     switchWorkKind(k) {
       if (this.workKind === k) return;
-      const other = k === 'tag' ? this.seriesMgr : this.tagMgr;
-      const had = k === 'tag'
-        ? !!(other.qRename || other.qDelete.length)
-        : !!(other.qRename || other.qMerge.length || other.qDelete.length || other.qGroup.length);
-      if (k === 'tag') { other.qRename = null; other.qDelete = []; other.editValue = ''; }
-      else { other.qRename = null; other.qMerge = []; other.qDelete = []; other.qGroup = []; other.editValue = ''; other.mergeTarget = ''; other.groupBulk = ''; }
+      const mgrs = { tag: this.tagMgr, series: this.seriesMgr, comp: this.compMgr };
+      const had = Object.entries(mgrs).some(([key, m]) => key !== k && !!(m.qRename || (m.qDelete || []).length || (m.qMerge || []).length || (m.qGroup || []).length));
+      for (const [key, m] of Object.entries(mgrs)) {
+        if (key === k) continue;
+        m.qRename = null; m.qDelete = []; m.editValue = '';
+        if (m.qMerge) m.qMerge = [];
+        if (m.qGroup) m.qGroup = [];
+        if ('mergeTarget' in m) m.mergeTarget = '';
+        if ('groupBulk' in m) m.groupBulk = '';
+      }
       this.workKind = k;
-      if (had) this.showToast(k === 'tag' ? '已切换到标签操作，系列队列已清空' : '已切换到系列操作，标签队列已清空');
+      if (had) this.showToast(`已切换到${{ tag: '标签', series: '系列', comp: '复合' }[k]}操作，其他队列已清空`);
     },
     workEnqueue(zone, kind, names) {
       if (!names.length) return;
-      if ((zone === 'merge' || zone === 'group') && kind === 'series') { this.showToast('系列不支持合并/分组，请用改名或删除'); return; }
+      if (zone === 'comp') {
+        if (kind === 'series') { this.showToast('系列不参与复合标签'); return; }
+        this.compCreate.members = [...new Set([...this.compCreate.members, ...names])];
+        this.tagMgr.sel = this.tagMgr.sel.filter(t => !names.includes(t));
+        this.compMgr.sel = this.compMgr.sel.filter(t => !names.includes(t));
+        return;
+      }
+      if ((zone === 'merge' || zone === 'group') && kind !== 'tag') {
+        this.showToast(kind === 'series' ? '系列不支持合并/分组，请用改名或删除' : '复合标签不支持合并/分组');
+        return;
+      }
       this.switchWorkKind(kind);
-      const m = kind === 'tag' ? this.tagMgr : this.seriesMgr;
+      const m = kind === 'tag' ? this.tagMgr : kind === 'comp' ? this.compMgr : this.seriesMgr;
       if (zone === 'rename') { m.qRename = names[0]; m.editValue = names[0]; }
       else if (zone === 'merge') m.qMerge = [...new Set([...m.qMerge, ...names])];
       else if (zone === 'delete') m.qDelete = [...new Set([...m.qDelete, ...names])];
@@ -432,6 +490,7 @@ const app = createApp({
       m.sel = m.sel.filter(t => !names.includes(t));
     },
     workUnqueue(zone, name) {
+      if (zone === 'comp') { this.compCreate.members = this.compCreate.members.filter(t => t !== name); return; }
       const m = this.wm;
       if (zone === 'rename') m.qRename = null;
       else if (zone === 'merge') m.qMerge = m.qMerge.filter(t => t !== name);
@@ -521,11 +580,15 @@ const app = createApp({
     },
     commitWorkRename() {
       const q = this.wm.qRename;
-      if (this.workKind === 'series') this.commitSeriesRename(q); else this.commitRename(q);
+      if (this.workKind === 'series') this.commitSeriesRename(q);
+      else if (this.workKind === 'comp') this.commitCompRename(q);
+      else this.commitRename(q);
     },
     deleteWork() {
       const q = this.wm.qDelete;
-      if (this.workKind === 'series') this.deleteSeries(q); else this.deleteTags(q);
+      if (this.workKind === 'series') this.deleteSeries(q);
+      else if (this.workKind === 'comp') this.deleteComps(q);
+      else this.deleteTags(q);
     },
     async commitSeriesRename(src) {
       const target = this.seriesMgr.editValue;
@@ -552,6 +615,70 @@ const app = createApp({
         this.showToast('已删除系列');
       } catch (e) { this.showToast(e.message); }
       this.seriesMgr.busy = false;
+    },
+    toggleCompSel(t) {
+      const i = this.compMgr.sel.indexOf(t);
+      if (i >= 0) this.compMgr.sel.splice(i, 1); else this.compMgr.sel.push(t);
+    },
+    onCompDragStart(e, name) {
+      const names = this.compMgr.sel.includes(name) ? this.compMgr.sel.slice() : [name];
+      e.dataTransfer.setData('text/plain', JSON.stringify({ kind: 'comp', names }));
+      e.dataTransfer.effectAllowed = 'copyMove';
+    },
+    compLeaves(name) {
+      const comps = this.meta.composites || [];
+      const seen = new Set(), out = [];
+      const walk = (n, path) => {
+        if (path.has(n)) return;
+        const c = comps.find(x => x.name === n);
+        if (c) { path.add(n); c.members.forEach(m => walk(m, path)); path.delete(n); }
+        else if (!seen.has(n)) { seen.add(n); out.push(n); }
+      };
+      walk(name, new Set());
+      return out;
+    },
+    async commitCompRename(src) {
+      const target = this.compMgr.editValue;
+      if (!src || !target || target === src) { this.compMgr.qRename = null; return; }
+      this.compMgr.busy = true;
+      try {
+        await api('/api/composites/rename', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source: src, target }) });
+        this.compMgr.qRename = null;
+        this.compMgr.sel = this.compMgr.sel.map(x => x === src ? target : x);
+        await Promise.all([this.loadMeta(), this.reload()]);
+        this.showToast(`已改名：${src} → ${target}`);
+      } catch (e) { this.showToast(e.message); }
+      this.compMgr.busy = false;
+    },
+    async deleteComps(list) {
+      if (!list.length) return;
+      if (!confirm(`删除复合标签：${list.join('、')}？（仅移除定义，不影响影片；成员被删空的高阶复合会连带删除）`)) return;
+      this.compMgr.busy = true;
+      try {
+        await api('/api/composites/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ names: list }) });
+        this.compMgr.sel = this.compMgr.sel.filter(x => !list.includes(x));
+        this.compMgr.qDelete = this.compMgr.qDelete.filter(x => !list.includes(x));
+        this.compCreate.members = this.compCreate.members.filter(x => !list.includes(x));
+        await Promise.all([this.loadMeta(), this.reload()]);
+        this.showToast('已删除复合标签');
+      } catch (e) { this.showToast(e.message); }
+      this.compMgr.busy = false;
+    },
+    async createComp() {
+      const members = this.compCreate.members;
+      const name = this.compCreate.name;
+      if (members.length < 2 || !name || this.compMgr.busy) return;
+      const comps = this.meta.composites || [];
+      const lvl = n => { const c = comps.find(x => x.name === n); return c ? c.level : 1; };
+      if (Math.max(...members.map(lvl)) > 2) { this.showToast('暂支持到 3 级：成员最高只能 2 级'); return; }
+      this.compMgr.busy = true;
+      try {
+        const r = await api('/api/composites/add', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, members }) });
+        this.compCreate = { members: [], name: '' };
+        await this.loadMeta();
+        this.showToast(`已创建 ${r.level} 级复合「${name}」`);
+      } catch (e) { this.showToast(e.message); }
+      this.compMgr.busy = false;
     },
     async addNewTag() {
       if (!this.tagMgr.addTag || this.tagMgr.busy) return;
@@ -885,6 +1012,242 @@ const app = createApp({
         this.scrapeCfg.amaneToken = r.amaneToken || '';
         this.scrapeCfg.amaneExe = r.amaneExe || '';
       } catch (e) { this.scrapeCfg.msg = e.message; this.scrapeCfg.ok = false; }
+      this.cropCfg = { rules: [], busy: false, ok: null, msg: '' };
+      try {
+        const c = await api('/api/cover-crop');
+        this.cropCfg.rules = Object.entries(c.rules || {})
+          .map(([prefix, s]) => ({ prefix, w: s.w, x: s.x }))
+          .sort((a, b) => a.prefix.localeCompare(b.prefix));
+      } catch (e) { this.cropCfg.msg = e.message; this.cropCfg.ok = false; }
+    },
+    tsrc(u) {
+      if (!u) return u;
+      return this.thumbVer ? u + (u.includes('?') ? '&' : '?') + 'v=' + this.thumbVer : u;
+    },
+    async saveCoverCrop() {
+      if (this.cropCfg.busy) return;
+      const rules = {};
+      for (const r of this.cropCfg.rules) {
+        const p = (r.prefix || '').trim().toUpperCase();
+        if (!p) continue;
+        const w = parseFloat(r.w);
+        if (!(w > 0 && w <= 1)) {
+          this.cropCfg.ok = false;
+          this.cropCfg.msg = `前缀 ${p} 的宽度比例无效（应在 0 到 1 之间）`;
+          return;
+        }
+        const x = r.x == null || r.x === '' ? 1 - w : parseFloat(r.x);
+        if (!(x >= 0 && x <= 1 - w)) {
+          this.cropCfg.ok = false;
+          this.cropCfg.msg = `前缀 ${p} 的起点越界（应在 0 到 ${(1 - w).toFixed(2)} 之间）`;
+          return;
+        }
+        rules[p] = { w, x };
+      }
+      this.cropCfg.busy = true;
+      this.cropCfg.msg = '';
+      try {
+        await api('/api/cover-crop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rules }) });
+        const rg = await api('/api/cover-crop/regen', { method: 'POST' });
+        this.cropCfg.rules = Object.entries(rules).map(([prefix, s]) => ({ prefix, w: s.w, x: s.x })).sort((a, b) => a.prefix.localeCompare(b.prefix));
+        this.thumbVer = Date.now();
+        this.cropCfg.ok = true;
+        this.cropCfg.msg = `已保存，重新生成 ${rg.count} 张小 cover`;
+      } catch (e) {
+        this.cropCfg.ok = false;
+        this.cropCfg.msg = e.message;
+      } finally {
+        this.cropCfg.busy = false;
+      }
+    },
+    guessPrefix(code) {
+      const c = (code || '').trim().toUpperCase();
+      if (!c) return '';
+      const parts = c.split('-');
+      if (parts[0].startsWith('FC2') && parts.length > 2) return parts.slice(0, 2).join('-');
+      return parts[0];
+    },
+    async openCropEditor(opts) {
+      const movie = opts.movie || null;
+      const prefix = (opts.prefix || (movie ? this.guessPrefix(movie.code) : '')).trim().toUpperCase();
+      let samples;
+      if (movie) {
+        if (!movie.poster) { this.showToast('该影片没有封面，无法调整'); return; }
+        samples = [movie];
+      } else {
+        const pool = this.movies.filter(m => m.poster);
+        const match = prefix ? pool.filter(m => (m.code || '').toUpperCase().startsWith(prefix)) : [];
+        samples = match.length ? match : pool;
+      }
+      if (!samples.length) { this.showToast('没有可用的样本封面'); return; }
+      this.cropEd = {
+        open: true, scope: movie ? 'movie' : 'prefix',
+        movieId: movie ? movie.id : 0, code: movie ? movie.code : '',
+        prefix, samples, sampleIdx: 0,
+        x0: 0.54, x1: 1, imgW: 0, imgH: 0, busy: false, ok: null, msg: ''
+      };
+      let rules = {};
+      try { rules = (await api('/api/cover-crop')).rules || {}; } catch (e) { /* 用默认启发式 */ }
+      this.cropEdRules = rules;
+      this.loadCropSample();
+    },
+    loadCropSample() {
+      const ed = this.cropEd;
+      const s = ed.samples[ed.sampleIdx];
+      if (!s) return;
+      ed.imgW = 0; ed.imgH = 0; ed.msg = ''; ed.ok = null;
+      const img = new Image();
+      img.onload = () => {
+        ed.imgW = img.naturalWidth;
+        ed.imgH = img.naturalHeight;
+        this.cropEdImg = img;
+        let w = null, x = null;
+        if (s.cropW != null) {
+          w = s.cropW; x = s.cropX;
+        } else {
+          const code = (s.code || '').toUpperCase();
+          let best = null, bestLen = -1;
+          for (const [p, spec] of Object.entries(this.cropEdRules || {})) {
+            if (p.length > bestLen && code.startsWith(p)) { best = spec; bestLen = p.length; }
+          }
+          if (best) { w = best.w; x = best.x; }
+        }
+        if (w == null) {
+          const landscape = img.naturalWidth * 5 >= img.naturalHeight * 6;
+          w = landscape ? 0.46 : 1;
+        }
+        x = Math.min(Math.max(x == null ? 1 - w : x, 0), 1 - w);
+        ed.x0 = x; ed.x1 = x + w;
+        this.renderCropPreview();
+      };
+      img.onerror = () => { ed.ok = false; ed.msg = '封面图加载失败'; };
+      img.src = this.tsrc(s.poster);
+    },
+    switchCropSample(i) {
+      this.cropEd.sampleIdx = i;
+      this.loadCropSample();
+    },
+    renderCropPreview() {
+      const ed = this.cropEd;
+      const img = this.cropEdImg;
+      if (!img || !ed.imgW) return;
+      const fw = Math.max(1, Math.round(ed.imgW * (ed.x1 - ed.x0)));
+      const fx = Math.round(ed.imgW * ed.x0);
+      const outW = 368;
+      const outH = Math.max(1, Math.round(ed.imgH * outW / fw));
+      // 与后端一致：高度不足 536 时补白到 368x536、垂直居中，避免卡片 cover 放大
+      const canvasH = Math.max(outH, 536);
+      const tc = this.$refs.cropThumbCv;
+      if (tc) {
+        tc.width = outW; tc.height = canvasH;
+        const t = tc.getContext('2d');
+        if (canvasH > outH) {
+          t.fillStyle = '#ffffff';
+          t.fillRect(0, 0, outW, canvasH);
+        }
+        t.imageSmoothingQuality = 'high';
+        t.drawImage(img, fx, 0, fw, ed.imgH, 0, (canvasH - outH) / 2, outW, outH);
+      }
+      const cc = this.$refs.cropCardCv;
+      if (cc && tc) {
+        const cw = 368, ch = 536;
+        cc.width = cw; cc.height = ch;
+        const c = cc.getContext('2d');
+        const scale = Math.max(cw / outW, ch / outH);
+        const dw = outW * scale, dh = outH * scale;
+        c.fillStyle = '#23262c';
+        c.fillRect(0, 0, cw, ch);
+        c.imageSmoothingQuality = 'high';
+        c.drawImage(tc, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
+      }
+    },
+    cropDragStart(mode, e) {
+      e.preventDefault();
+      e.stopPropagation();
+      const wrap = this.$refs.cropWrap;
+      if (!wrap) return;
+      const rect = wrap.getBoundingClientRect();
+      const drag = { mode, sx: e.clientX, x0: this.cropEd.x0, x1: this.cropEd.x1 };
+      const move = (ev) => {
+        const d = (ev.clientX - drag.sx) / rect.width;
+        const ed = this.cropEd, minW = 0.05;
+        let x0 = drag.x0, x1 = drag.x1;
+        if (drag.mode === 'move') {
+          const w = x1 - x0;
+          x0 = Math.min(1 - w, Math.max(0, x0 + d));
+          x1 = x0 + w;
+        } else if (drag.mode === 'l') {
+          x0 = Math.min(x1 - minW, Math.max(0, x0 + d));
+        } else {
+          x1 = Math.max(x0 + minW, Math.min(1, x1 + d));
+        }
+        ed.x0 = x0; ed.x1 = x1;
+        this.renderCropPreview();
+      };
+      const up = () => {
+        document.removeEventListener('pointermove', move);
+        document.removeEventListener('pointerup', up);
+      };
+      document.addEventListener('pointermove', move);
+      document.addEventListener('pointerup', up);
+    },
+    async saveCropEditor() {
+      const ed = this.cropEd;
+      if (ed.busy) return;
+      const x = +ed.x0.toFixed(4);
+      const w = +(ed.x1 - ed.x0).toFixed(4);
+      ed.busy = true; ed.msg = '';
+      try {
+        if (ed.scope === 'movie') {
+          const s = this.cropSample;
+          if (!s) { ed.ok = false; ed.msg = '没有目标影片'; ed.busy = false; return; }
+          const r = await api(`/api/movies/${s.id}/crop`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ x, w }) });
+          const m = this.movies.find(mm => mm.id === s.id);
+          if (m) { m.cropX = r.cropX; m.cropW = r.cropW; }
+          if (this.detail && this.detail.id === s.id) { this.detail.cropX = r.cropX; this.detail.cropW = r.cropW; }
+          this.thumbVer = Date.now();
+          ed.ok = true;
+          ed.msg = '已保存本片裁切并重生成';
+        } else {
+          if (!ed.prefix) { ed.ok = false; ed.msg = '请填写番号前缀'; ed.busy = false; return; }
+          const cur = (await api('/api/cover-crop')).rules || {};
+          cur[ed.prefix] = { w, x };
+          await api('/api/cover-crop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rules: cur }) });
+          const rg = await api('/api/cover-crop/regen', { method: 'POST' });
+          this.thumbVer = Date.now();
+          this.cropCfg.rules = Object.entries(cur).map(([prefix, s]) => ({ prefix, w: s.w, x: s.x })).sort((a, b) => a.prefix.localeCompare(b.prefix));
+          ed.ok = true;
+          ed.msg = `已保存前缀规则，重新生成 ${rg.count} 张小 cover`;
+        }
+        setTimeout(() => { this.cropEd.open = false; }, 700);
+      } catch (e) {
+        ed.ok = false;
+        ed.msg = e.message;
+      } finally {
+        ed.busy = false;
+      }
+    },
+    async clearMovieCrop() {
+      const ed = this.cropEd;
+      if (ed.busy) return;
+      const s = this.cropSample;
+      if (!s) return;
+      ed.busy = true; ed.msg = '';
+      try {
+        await api(`/api/movies/${s.id}/crop`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ x: null, w: null }) });
+        const m = this.movies.find(mm => mm.id === s.id);
+        if (m) { m.cropX = null; m.cropW = null; }
+        if (this.detail && this.detail.id === s.id) { this.detail.cropX = null; this.detail.cropW = null; }
+        this.thumbVer = Date.now();
+        ed.ok = true;
+        ed.msg = '已清除单片自定义，回落到前缀/默认裁切';
+        setTimeout(() => { this.cropEd.open = false; }, 700);
+      } catch (e) {
+        ed.ok = false;
+        ed.msg = e.message;
+      } finally {
+        ed.busy = false;
+      }
     },
     async saveScrapeConfig() {
       if (this.scrapeCfg.busy) return;

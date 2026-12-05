@@ -44,7 +44,8 @@ public static class Api
         {
             page = Math.Max(1, page);
             pageSize = Math.Clamp(pageSize, 1, 100);
-            var (whereSql, pars) = BuildMovieFilter(q, tag, series, cast, label, minRate, year);
+            using var conn = db.Open();
+            var (whereSql, pars) = BuildMovieFilter(conn, q, tag, series, cast, label, minRate, year);
             var order = sort switch
             {
                 "rating" => "m.rating DESC, m.id DESC",
@@ -52,7 +53,6 @@ public static class Api
                 "code" => "m.code COLLATE NOCASE ASC, m.id DESC",
                 _ => "m.id DESC"
             };
-            using var conn = db.Open();
             using var countCmd = conn.CreateCommand();
             countCmd.CommandText = $"SELECT COUNT(*) FROM movies m {whereSql}";
             countCmd.Parameters.AddRange(pars.ToArray());
@@ -232,7 +232,17 @@ public static class Api
             using (var r = cmd.ExecuteReader())
                 while (r.Read()) tagGroups[r.GetString(0)] = r.GetString(1);
             var tagGroupOrder = JsonSerializer.Deserialize<string[]>(db.GetSetting("tag_group_order", "[]")) ?? [];
-            return Results.Ok(new { tags, years, series, seriesFacets, labelFacets, actors, tagRules, tagGroups, tagGroupOrder, stats = new { total, avg = Math.Round(avg, 2), thisYear } });
+            var composites = new List<object>();
+            foreach (var (cname, c) in LoadComposites(conn))
+            {
+                var leaves = ExpandTagNames(conn, [cname]).ToArray();
+                var (cw, cp) = BuildMovieFilter(conn, null, leaves, null, null, null, null, null);
+                using var cc = conn.CreateCommand();
+                cc.CommandText = $"SELECT COUNT(*) FROM movies m {cw}";
+                cc.Parameters.AddRange(cp.ToArray());
+                composites.Add(new { name = cname, level = c.Level, members = c.Members, count = Convert.ToInt32(cc.ExecuteScalar()) });
+            }
+            return Results.Ok(new { tags, years, series, seriesFacets, labelFacets, actors, tagRules, tagGroups, tagGroupOrder, composites, stats = new { total, avg = Math.Round(avg, 2), thisYear } });
         });
 
         app.MapPost("/api/tags/rename", (TagRenameInput input) =>
@@ -240,7 +250,9 @@ public static class Api
             var target = input.Target?.Trim() ?? "";
             if (target.Length == 0) return Results.BadRequest("目标标签名不能为空");
             using var conn = db.Open();
+            if (LoadComposites(conn).ContainsKey(target)) return Results.BadRequest("目标名与复合标签重名");
             ApplyTagRules(conn, [input.Source ?? ""], target);
+            RemapCompositeMembers(conn, new Dictionary<string, string> { [(input.Source ?? "").Trim()] = target });
             return Results.Ok(new { ok = true });
         });
 
@@ -249,17 +261,24 @@ public static class Api
             var target = input.Target?.Trim() ?? "";
             if (target.Length == 0) return Results.BadRequest("目标标签名不能为空");
             using var conn = db.Open();
+            if (LoadComposites(conn).ContainsKey(target)) return Results.BadRequest("目标名与复合标签重名");
             ApplyTagRules(conn, input.Sources ?? [], target);
+            var map = (input.Sources ?? []).Select(s => (s ?? "").Trim()).Where(s => s.Length > 0 && s != target).Distinct().ToDictionary(s => s, _ => target);
+            if (map.Count > 0) RemapCompositeMembers(conn, map);
             return Results.Ok(new { ok = true });
         });
 
         app.MapPost("/api/tags/delete", (TagDeleteInput input) =>
         {
             using var conn = db.Open();
+            var comps = LoadComposites(conn);
+            var removed = new List<string>();
             foreach (var raw in input.Tags ?? [])
             {
                 var t = raw.Trim();
                 if (t.Length == 0) continue;
+                removed.Add(t);
+                if (comps.ContainsKey(t)) continue;
                 using var del = conn.CreateCommand();
                 del.CommandText = "DELETE FROM movie_tags WHERE tag=$t";
                 del.Parameters.AddWithValue("$t", t);
@@ -281,6 +300,7 @@ public static class Api
                 rechain.Parameters.AddWithValue("$t", t);
                 rechain.ExecuteNonQuery();
             }
+            if (removed.Count > 0) PruneComposites(conn, removed);
             return Results.Ok(new { ok = true });
         });
 
@@ -319,10 +339,71 @@ public static class Api
             var tag = input.Tag?.Trim() ?? "";
             if (tag.Length == 0) return Results.BadRequest("标签名不能为空");
             using var conn = db.Open();
+            if (LoadComposites(conn).ContainsKey(tag)) return Results.BadRequest("该名已是复合标签");
             using var cmd = conn.CreateCommand();
             cmd.CommandText = "INSERT OR IGNORE INTO tags(name) VALUES($t)";
             cmd.Parameters.AddWithValue("$t", tag);
             cmd.ExecuteNonQuery();
+            return Results.Ok(new { ok = true });
+        });
+
+        app.MapPost("/api/composites/add", (CompositeAddInput input) =>
+        {
+            var name = input.Name?.Trim() ?? "";
+            if (name.Length == 0) return Results.BadRequest("复合标签名不能为空");
+            var members = (input.Members ?? []).Select(m => (m ?? "").Trim()).Where(m => m.Length > 0).Distinct().ToArray();
+            if (members.Length < 2) return Results.BadRequest("复合至少需要 2 个成员");
+            using var conn = db.Open();
+            var comps = LoadComposites(conn);
+            if (comps.ContainsKey(name)) return Results.BadRequest("同名复合标签已存在");
+            if (BaseTagExists(conn, name)) return Results.BadRequest("名称与基础标签重名");
+            var maxLevel = 1;
+            foreach (var m in members)
+            {
+                if (m == name) return Results.BadRequest("不能复合自身");
+                if (comps.TryGetValue(m, out var c)) maxLevel = Math.Max(maxLevel, c.Level);
+                else if (!BaseTagExists(conn, m)) return Results.BadRequest($"成员不存在：{m}");
+            }
+            var level = maxLevel + 1;
+            if (level > 3) return Results.BadRequest("暂支持到 3 级：成员最高只能 2 级");
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "INSERT INTO tag_composites(name,members,level) VALUES($n,$m,$l)";
+            cmd.Parameters.AddWithValue("$n", name);
+            cmd.Parameters.AddWithValue("$m", JsonSerializer.Serialize(members));
+            cmd.Parameters.AddWithValue("$l", level);
+            cmd.ExecuteNonQuery();
+            return Results.Ok(new { ok = true, level });
+        });
+
+        app.MapPost("/api/composites/rename", (TagRenameInput input) =>
+        {
+            var src = input.Source?.Trim() ?? "";
+            var target = input.Target?.Trim() ?? "";
+            if (src.Length == 0 || target.Length == 0) return Results.BadRequest("名称不能为空");
+            if (src == target) return Results.Ok(new { ok = true });
+            using var conn = db.Open();
+            var comps = LoadComposites(conn);
+            if (!comps.ContainsKey(src)) return Results.BadRequest("复合标签不存在");
+            if (comps.ContainsKey(target) || BaseTagExists(conn, target)) return Results.BadRequest("目标名与现有标签重名");
+            using var tx = conn.BeginTransaction();
+            RemapCompositeMembers(conn, new Dictionary<string, string> { [src] = target });
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE tag_composites SET name=$t WHERE name=$s";
+            cmd.Parameters.AddWithValue("$t", target);
+            cmd.Parameters.AddWithValue("$s", src);
+            cmd.ExecuteNonQuery();
+            tx.Commit();
+            return Results.Ok(new { ok = true });
+        });
+
+        app.MapPost("/api/composites/delete", (CompositeDeleteInput input) =>
+        {
+            var names = (input.Names ?? []).Select(t => (t ?? "").Trim()).Where(t => t.Length > 0).Distinct().ToList();
+            if (names.Count == 0) return Results.Ok(new { ok = true });
+            using var conn = db.Open();
+            using var tx = conn.BeginTransaction();
+            PruneComposites(conn, names);
+            tx.Commit();
             return Results.Ok(new { ok = true });
         });
 
@@ -413,7 +494,8 @@ public static class Api
             try
             {
                 var thumbName = $"thumb_{name}";
-                MakeThumbnail(fullPath, Path.Combine(dir, thumbName));
+                var ec = EffectiveCrop(movie.CropX, movie.CropW, db, movie.Code);
+                MakeThumbnail(fullPath, Path.Combine(dir, thumbName), ec?.X, ec?.W);
                 thumbUrl = $"/posters/{id}/" + thumbName;
             }
             catch
@@ -605,7 +687,8 @@ public static class Api
                     try
                     {
                         var thumbName = $"thumb_{coverName}";
-                        MakeThumbnail(Path.Combine(movieDir, coverName), Path.Combine(movieDir, thumbName));
+                        var pc = PrefixCropFor(db, input2.Code);
+                        MakeThumbnail(Path.Combine(movieDir, coverName), Path.Combine(movieDir, thumbName), pc?.X, pc?.W);
                         thumbUrl = $"/posters/{id}/" + thumbName;
                     }
                     catch
@@ -687,6 +770,88 @@ public static class Api
             {
                 return Results.Ok(new { baseUrl, backend, amaneBaseUrl = amaneBase, ok = false, message = "无法连接：" + RootMsg(ex) });
             }
+        });
+
+        app.MapGet("/api/cover-crop", () =>
+        {
+            var rules = new Dictionary<string, object>();
+            foreach (var (p, (x, w)) in LoadCropRules(db))
+                rules[p] = new { w, x };
+            return Results.Ok(new { rules });
+        });
+
+        app.MapPost("/api/cover-crop", (CoverCropInput input) =>
+        {
+            var rules = new Dictionary<string, CropSpec>();
+            foreach (var (k, spec) in input.Rules ?? [])
+            {
+                var p = (k ?? "").Trim().ToUpperInvariant();
+                if (p.Length == 0 || spec is null) continue;
+                if (spec.W <= 0 || spec.W > 1) return Results.BadRequest($"前缀 {p} 的裁切宽度无效（应在 0 到 1 之间）");
+                var x = spec.X ?? 1 - spec.W;
+                if (x < 0 || x > 1 - spec.W) return Results.BadRequest($"前缀 {p} 的裁切起点越界");
+                rules[p] = new CropSpec(spec.W, x);
+            }
+            db.SetSetting(CoverCropKey, JsonSerializer.Serialize(rules, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
+            return Results.Ok(new { rules });
+        });
+
+        app.MapPost("/api/cover-crop/regen", () =>
+        {
+            var rows = new List<(string code, string poster, string thumb, double? cx, double? cw)>();
+            using (var conn = db.Open())
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "SELECT code,poster,thumb,crop_x,crop_w FROM movies WHERE poster<>'' AND thumb<>''";
+                using var r = cmd.ExecuteReader();
+                while (r.Read()) rows.Add((r.GetString(0), r.GetString(1), r.GetString(2),
+                    r.IsDBNull(3) ? null : r.GetDouble(3), r.IsDBNull(4) ? null : r.GetDouble(4)));
+            }
+            var count = 0;
+            foreach (var (code, poster, thumb, cx, cw) in rows)
+            {
+                var src = PosterPathFromUrl(poster);
+                var dest = PosterPathFromUrl(thumb);
+                if (src is null || dest is null || !File.Exists(src)) continue;
+                if (string.Equals(Path.GetFullPath(src), Path.GetFullPath(dest), StringComparison.OrdinalIgnoreCase)) continue;
+                var ec = EffectiveCrop(cx, cw, db, code);
+                try { MakeThumbnail(src, dest, ec?.X, ec?.W); count++; } catch { }
+            }
+            return Results.Ok(new { ok = true, count });
+        });
+
+        app.MapPost("/api/movies/{id:int}/crop", (int id, MovieCropInput input) =>
+        {
+            using var conn = db.Open();
+            var movie = GetMovie(conn, id);
+            if (movie is null) return Results.NotFound();
+            double? x = null, w = null;
+            if (input.W is not null)
+            {
+                if (input.W is <= 0 or > 1) return Results.BadRequest("裁切宽度无效（应在 0 到 1 之间）");
+                w = input.W;
+                x = Math.Clamp(input.X ?? 1 - w.Value, 0, 1 - w.Value);
+            }
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "UPDATE movies SET crop_x=$x, crop_w=$w WHERE id=$id";
+                cmd.Parameters.AddWithValue("$x", x is null ? DBNull.Value : x);
+                cmd.Parameters.AddWithValue("$w", w is null ? DBNull.Value : w);
+                cmd.Parameters.AddWithValue("$id", id);
+                cmd.ExecuteNonQuery();
+            }
+            if (movie.Poster.Length > 0 && movie.Thumb.Length > 0)
+            {
+                var src = PosterPathFromUrl(movie.Poster);
+                var dest = PosterPathFromUrl(movie.Thumb);
+                if (src is not null && dest is not null && File.Exists(src)
+                    && !string.Equals(Path.GetFullPath(src), Path.GetFullPath(dest), StringComparison.OrdinalIgnoreCase))
+                {
+                    var ec = EffectiveCrop(x, w, db, movie.Code);
+                    try { MakeThumbnail(src, dest, ec?.X, ec?.W); } catch { }
+                }
+            }
+            return Results.Ok(new { ok = true, cropX = x, cropW = w, thumb = movie.Thumb });
         });
 
         app.MapGet("/api/scrape/openaver/lookup", async (string? code) =>
@@ -923,6 +1088,7 @@ public static class Api
     private const string AmaneBaseKey = "amane_base";
     private const string AmaneTokenKey = "amane_token";
     private const string AmaneExeKey = "amane_exe";
+    private const string CoverCropKey = "cover_crop";
     private const string AmaneDefaultBase = "http://127.0.0.1:18000";
     private record ScrapeConfigInput(string? BaseUrl, string? Backend, string? AmaneBaseUrl, string? AmaneToken, string? AmaneExe);
     private record ScrapeSamplesInput(string[]? Urls);
@@ -1239,8 +1405,25 @@ public static class Api
             string thumbUrl;
             try
             {
+                string? code;
+                double? mx = null, mw = null;
+                using (var cq = db.Open())
+                using (var cmd0 = cq.CreateCommand())
+                {
+                    cmd0.CommandText = "SELECT code,crop_x,crop_w FROM movies WHERE id=$id";
+                    cmd0.Parameters.AddWithValue("$id", id);
+                    using var cr = cmd0.ExecuteReader();
+                    if (cr.Read())
+                    {
+                        code = cr.IsDBNull(0) ? null : cr.GetString(0);
+                        mx = cr.IsDBNull(1) ? null : cr.GetDouble(1);
+                        mw = cr.IsDBNull(2) ? null : cr.GetDouble(2);
+                    }
+                    else code = null;
+                }
+                var ec = EffectiveCrop(mx, mw, db, code);
                 var thumbName = $"thumb_{name}";
-                MakeThumbnail(Path.Combine(dir, name), Path.Combine(dir, thumbName));
+                MakeThumbnail(Path.Combine(dir, name), Path.Combine(dir, thumbName), ec?.X, ec?.W);
                 thumbUrl = $"/posters/{id}/" + thumbName;
             }
             catch
@@ -1907,7 +2090,92 @@ public static class Api
         }
     }
 
-    private static (string WhereSql, List<SqliteParameter> Pars) BuildMovieFilter(string? q, string?[] tag, string? series, string? cast, string? label, double? minRate, int? year)
+    private static Dictionary<string, (string[] Members, int Level)> LoadComposites(SqliteConnection conn)
+    {
+        var d = new Dictionary<string, (string[], int)>();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT name, members, level FROM tag_composites ORDER BY name";
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+            d[r.GetString(0)] = (JsonSerializer.Deserialize<string[]>(r.GetString(1)) ?? [], r.GetInt32(2));
+        return d;
+    }
+
+    private static List<string> ExpandTagNames(SqliteConnection conn, IEnumerable<string?> names)
+    {
+        var comps = LoadComposites(conn);
+        var leaves = new List<string>();
+        var seen = new HashSet<string>();
+        void Walk(string name, HashSet<string> path)
+        {
+            if (name.Length == 0 || !path.Add(name)) return;
+            if (comps.TryGetValue(name, out var c))
+                foreach (var m in c.Members) Walk(m, path);
+            else if (seen.Add(name)) leaves.Add(name);
+            path.Remove(name);
+        }
+        foreach (var n in names) Walk((n ?? "").Trim(), new HashSet<string>());
+        return leaves;
+    }
+
+    private static bool BaseTagExists(SqliteConnection conn, string name)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT 1 FROM tags WHERE name=$n UNION SELECT 1 FROM movie_tags WHERE tag=$n LIMIT 1";
+        cmd.Parameters.AddWithValue("$n", name);
+        return cmd.ExecuteScalar() is not null;
+    }
+
+    private static void RemapCompositeMembers(SqliteConnection conn, Dictionary<string, string> map)
+    {
+        var comps = LoadComposites(conn);
+        var empty = new List<string>();
+        foreach (var (name, c) in comps)
+        {
+            var nm = c.Members.Select(m => map.TryGetValue(m, out var t) ? t : m).Distinct().ToArray();
+            if (nm.SequenceEqual(c.Members)) continue;
+            if (nm.Length == 0) { empty.Add(name); continue; }
+            using var up = conn.CreateCommand();
+            up.CommandText = "UPDATE tag_composites SET members=$m WHERE name=$n";
+            up.Parameters.AddWithValue("$m", JsonSerializer.Serialize(nm));
+            up.Parameters.AddWithValue("$n", name);
+            up.ExecuteNonQuery();
+        }
+        if (empty.Count > 0) PruneComposites(conn, empty);
+    }
+
+    private static void PruneComposites(SqliteConnection conn, List<string> removed)
+    {
+        var gone = new HashSet<string>(removed);
+        while (true)
+        {
+            var comps = LoadComposites(conn);
+            var newly = new List<string>();
+            foreach (var (name, c) in comps)
+            {
+                if (gone.Contains(name)) continue;
+                var nm = c.Members.Where(m => !gone.Contains(m)).ToArray();
+                if (nm.Length == c.Members.Length) continue;
+                if (nm.Length == 0) { newly.Add(name); continue; }
+                using var up = conn.CreateCommand();
+                up.CommandText = "UPDATE tag_composites SET members=$m WHERE name=$n";
+                up.Parameters.AddWithValue("$m", JsonSerializer.Serialize(nm));
+                up.Parameters.AddWithValue("$n", name);
+                up.ExecuteNonQuery();
+            }
+            if (newly.Count == 0) break;
+            foreach (var n in newly) gone.Add(n);
+        }
+        foreach (var n in gone)
+        {
+            using var del = conn.CreateCommand();
+            del.CommandText = "DELETE FROM tag_composites WHERE name=$n";
+            del.Parameters.AddWithValue("$n", n);
+            del.ExecuteNonQuery();
+        }
+    }
+
+    private static (string WhereSql, List<SqliteParameter> Pars) BuildMovieFilter(SqliteConnection conn, string? q, string?[] tag, string? series, string? cast, string? label, double? minRate, int? year)
     {
         var where = new List<string>();
         var pars = new List<SqliteParameter>();
@@ -1921,9 +2189,8 @@ public static class Api
         if (tag is not null)
         {
             var ti = 0;
-            foreach (var t in tag)
+            foreach (var t in ExpandTagNames(conn, tag))
             {
-                if (string.IsNullOrWhiteSpace(t)) continue;
                 Add($"EXISTS(SELECT 1 FROM movie_tags t WHERE t.movie_id=m.id AND t.tag=$tg{ti})", $"$tg{ti}", t);
                 ti++;
             }
@@ -2021,7 +2288,9 @@ public static class Api
                 r.GetString(r.GetOrdinal("original_title")),
                 r.GetString(r.GetOrdinal("label")),
                 r.GetString(r.GetOrdinal("source")),
-                r.GetString(r.GetOrdinal("comment"))));
+                r.GetString(r.GetOrdinal("comment")),
+                r.IsDBNull(r.GetOrdinal("crop_x")) ? null : r.GetDouble(r.GetOrdinal("crop_x")),
+                r.IsDBNull(r.GetOrdinal("crop_w")) ? null : r.GetDouble(r.GetOrdinal("crop_w"))));
         }
         r.Close();
         for (var i = 0; i < list.Count; i++)
@@ -2068,23 +2337,102 @@ public static class Api
         }
     }
 
-    private static void MakeThumbnail(string source, string dest)
+    private static void MakeThumbnail(string source, string dest, double? cropX = null, double? cropW = null)
     {
         using var img = Image.FromFile(source);
-        // 完整封面（背+脊+front，宽高比≥1.2）只取右侧 front 做小 cover，排除中间书脊
-        var fw = img.Width * 5 >= img.Height * 6 ? (int)Math.Round(img.Width * 0.46) : img.Width;
-        var width = Math.Min(400, fw);
+        // 裁切只做横向：有自定义窗口（单片覆盖或前缀规则）按窗口取；否则完整封面（宽高比≥1.2）默认取右侧 0.46 宽（ABP-340 标准），竖版不裁
+        double ratio, xStart;
+        if (cropW is > 0 and <= 1)
+        {
+            ratio = cropW.Value;
+            xStart = Math.Clamp(cropX ?? 1 - ratio, 0, 1 - ratio);
+        }
+        else
+        {
+            ratio = img.Width * 5 >= img.Height * 6 ? 0.46 : 1.0;
+            xStart = 1 - ratio;
+        }
+        var fw = Math.Clamp((int)Math.Round(img.Width * ratio), 1, img.Width);
+        var left = Math.Clamp((int)Math.Round(img.Width * xStart), 0, img.Width - fw);
+        // 小 cover 宽度统一为 ABP-340 标准（800×0.46=368），高度按裁切窗口等比；
+        // 高度不足 536（卡片标准高）时补白到 368x536、垂直居中，避免前端 cover 放大
+        var width = 368;
         var height = (int)Math.Round(img.Height * (double)width / fw);
-        using var bmp = new Bitmap(width, height);
+        var canvasH = Math.Max(height, 536);
+        using var bmp = new Bitmap(width, canvasH);
         using (var g = Graphics.FromImage(bmp))
         {
             g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            g.DrawImage(img, new System.Drawing.Rectangle(0, 0, width, height),
-                new System.Drawing.Rectangle(img.Width - fw, 0, fw, img.Height), GraphicsUnit.Pixel);
+            if (canvasH > height) g.Clear(Color.White);
+            var oy = (canvasH - height) / 2;
+            g.DrawImage(img, new System.Drawing.Rectangle(0, oy, width, height),
+                new System.Drawing.Rectangle(left, 0, fw, img.Height), GraphicsUnit.Pixel);
         }
         var jpegCodec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
         using var ep = new EncoderParameters(1);
         ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 82L);
         bmp.Save(dest, jpegCodec, ep);
+    }
+
+    // 读取前缀裁切规则（settings cover_crop）：兼容旧数字格式（视为右对齐）与 {w,x} 对象格式
+    private static Dictionary<string, (double X, double W)> LoadCropRules(Db db)
+    {
+        var result = new Dictionary<string, (double, double)>();
+        Dictionary<string, JsonElement> raw;
+        try { raw = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(db.GetSetting(CoverCropKey, "{}")) ?? []; }
+        catch { return result; }
+        foreach (var (prefix, el) in raw)
+        {
+            var p = (prefix ?? "").Trim().ToUpperInvariant();
+            if (p.Length == 0) continue;
+            try
+            {
+                if (el.ValueKind == JsonValueKind.Number)
+                {
+                    var v = el.GetDouble();
+                    if (v > 0 && v <= 1) result[p] = (1 - v, v);
+                }
+                else if (el.ValueKind == JsonValueKind.Object)
+                {
+                    var w = el.TryGetProperty("w", out var wEl) ? wEl.GetDouble() : 0;
+                    if (w <= 0 || w > 1) continue;
+                    var x = el.TryGetProperty("x", out var xEl) && xEl.ValueKind == JsonValueKind.Number ? xEl.GetDouble() : 1 - w;
+                    x = Math.Clamp(x, 0, 1 - w);
+                    result[p] = (x, w);
+                }
+            }
+            catch { }
+        }
+        return result;
+    }
+
+    // 番号前缀规则：最长前缀优先，大小写不敏感；无匹配返回 null（走默认启发式）
+    private static (double X, double W)? PrefixCropFor(Db db, string? code)
+    {
+        var c = (code ?? "").Trim().ToUpperInvariant();
+        if (c.Length == 0) return null;
+        (double X, double W)? best = null;
+        var bestLen = 0;
+        foreach (var (prefix, crop) in LoadCropRules(db))
+        {
+            if (prefix.Length <= bestLen || !c.StartsWith(prefix, StringComparison.Ordinal)) continue;
+            best = crop;
+            bestLen = prefix.Length;
+        }
+        return best;
+    }
+
+    // 生效裁切：单片覆盖 > 前缀规则 > null（默认启发式）
+    private static (double X, double W)? EffectiveCrop(double? movieX, double? movieW, Db db, string? code)
+    {
+        if (movieW is > 0 and <= 1)
+            return (Math.Clamp(movieX ?? 1 - movieW.Value, 0, 1 - movieW.Value), movieW.Value);
+        return PrefixCropFor(db, code);
+    }
+
+    private static string? PosterPathFromUrl(string url)
+    {
+        if (!url.StartsWith("/posters/")) return null;
+        return Path.Combine(PostersDirStatic, url["/posters/".Length..].Replace('/', Path.DirectorySeparatorChar));
     }
 }

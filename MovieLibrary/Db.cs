@@ -68,6 +68,11 @@ public sealed class Db
             CREATE TABLE IF NOT EXISTS tags(
                 name TEXT PRIMARY KEY
             );
+            CREATE TABLE IF NOT EXISTS tag_composites(
+                name TEXT PRIMARY KEY,
+                members TEXT NOT NULL,
+                level INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS actor_category(
                 name TEXT PRIMARY KEY COLLATE NOCASE,
                 cat TEXT NOT NULL
@@ -130,6 +135,13 @@ public sealed class Db
             alter.CommandText = "ALTER TABLE movies ADD COLUMN duration INTEGER NOT NULL DEFAULT 0";
             alter.ExecuteNonQuery();
         }
+        foreach (var name in new[] { "crop_x", "crop_w" })
+            if (!cols.Contains(name))
+            {
+                using var alter = conn.CreateCommand();
+                alter.CommandText = $"ALTER TABLE movies ADD COLUMN {name} REAL";
+                alter.ExecuteNonQuery();
+            }
         using var attInfo = conn.CreateCommand();
         attInfo.CommandText = "PRAGMA table_info(attachments)";
         var attCols = new HashSet<string>();
@@ -175,13 +187,19 @@ public record MovieInput(string Title, int? Year, string? Director, string? Cast
 
 public record AttachmentDto(int Id, int MovieId, string Kind, string Path, int Sort, string SourceUrl = "");
 
-public record MovieDto(int Id, string Title, int? Year, string Director, string Cast, string Company, string Series, string Code, string ReleaseDate, int Duration, double Rating, string Review, string Poster, string Thumb, string[] Tags, string CreatedAt, AttachmentDto[] Attachments, string OriginalTitle = "", string Label = "", string Source = "", string Comment = "");
+public record MovieDto(int Id, string Title, int? Year, string Director, string Cast, string Company, string Series, string Code, string ReleaseDate, int Duration, double Rating, string Review, string Poster, string Thumb, string[] Tags, string CreatedAt, AttachmentDto[] Attachments, string OriginalTitle = "", string Label = "", string Source = "", string Comment = "", double? CropX = null, double? CropW = null);
 
 public record TagRenameInput(string Source, string Target);
 
 public record TagMergeInput(string[] Sources, string Target);
 
 public record TagDeleteInput(string[] Tags);
+
+public record CompositeAddInput(string Name, string[] Members);
+public record CompositeDeleteInput(string[]? Names);
+public record CropSpec(double W, double? X);
+public record CoverCropInput(Dictionary<string, CropSpec>? Rules);
+public record MovieCropInput(double? X, double? W);
 
 public record TagAddInput(string Tag);
 
