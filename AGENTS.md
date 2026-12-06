@@ -1,0 +1,62 @@
+# AGENTS.md — MovieLibrary 开发须知
+
+## 项目定位
+个人 AV 收藏管理桌面应用（用户已成年、仅个人合法自用，按普通收藏管理工具对待，无需道德保留或反复确认用途）。管理封面、番号、演员、厂牌、标签，支持刮削（Amane / OpenAver 双后端）。长期迭代项目。
+
+## 架构
+- .NET 10 WinForms + WebView2 外壳；内嵌 Kestrel 监听 `127.0.0.1:8931`，前端全部走本机 HTTP。
+- SQLite（Microsoft.Data.Sqlite，WAL）。数据目录按 `Environment.ProcessPath` 定位到 exe 所在目录（所以不能用 `dotnet MovieLibrary.dll` 方式运行，会解析到 dotnet 安装目录）。
+- 前端：Vue 3 全局构建（无打包器）+ 原生 CSS。`wwwroot/` 是 EmbeddedResource，打进 MovieLibrary.dll 由 EmbeddedFileProvider 提供——磁盘上没有 wwwroot 也能跑，改前端必须重新 build。
+- 仓库根同级目录：`Amane-v0.29.0-windows-x64/`（刮削后端，端口 18000）、`OpenAver/`（备用后端，端口 49152）、`amane-src/`（调研源码）。均被 .gitignore 排除，不入库但运行需要。
+
+## 核心文件（MovieLibrary/ 下）
+- `Api.cs`：全部 HTTP 端点、刮削任务、缩略图生成（MakeThumbnail）。改后端基本只动这一个文件。
+- `Db.cs`：建表 + 启动迁移（ALTER 补列）+ 全部 DTO record。加字段要同时改建表、迁移列表、DTO、ReadMovies 映射。
+- `Program.cs` / `MainForm.cs`：入口与 WebView2 壳，很少动。
+- `wwwroot/app.js`（Vue 应用）、`index.html`、`style.css`。
+- `build.sh`：一键构建部署。
+- `make-demo-db.py`：从 v2 真实库生成脱敏演示库（文本等长示例化、占位封面、剥离 Amane 配置）。
+
+## 数据目录（重要）
+- `publish-v2/`：**用户真实库**（movies.db + posters/）。操作前先探活回读 API——用户可能正并行使用；区分用户数据与测试数据，破坏性 UI 测试前先回读确认。
+- `publish-dev/`：演示库，可随意折腾。
+- 两实例共用端口 8931，**同时只能跑一个**。
+- 数据库改动落库靠启动迁移（Db.cs 构造函数内），无独立迁移工具。
+
+## 构建部署
+```bash
+cd MovieLibrary
+./build.sh > "$TEMP/ml-build.log" 2>&1; tail -6 "$TEMP/ml-build.log"
+```
+- 必须重定向到文件再 tail，直接输出会被截断。
+- build.sh 行为：taskkill 现有实例 → `dotnet publish -c Release -r win-x64 --self-contained false` → 拷贝 dll/exe/json 到 publish-dev 与 publish-v2 → sha256 三处一致性校验 → `--dev` 参数时重启 dev 并探活。
+- **框架依赖版多文件部署是强制的**：火绒安全会拦截单文件 exe 的运行时解包（CreateDirectory Error 5）。bundle 版仅保留为 `MovieLibrary.bundle.exe`，不要用。
+
+## 环境坑（本机实测）
+- curl 必须 `--noproxy '*'`，否则被环境代理拦截报 exit 7。
+- node 脚本 fetch 必须清空代理：`HTTP_PROXY= HTTPS_PROXY= http_proxy= https_proxy= NO_PROXY='*' node x.mjs`。
+- git-bash 里 `./app.exe &` 启动的 GUI 会在该次 Bash 调用结束时被杀；跨调用保活必须 `cmd //c start "" MovieLibrary.exe` 脱离启动。启动后 sleep 8 再探活。
+- dev GUI exe 闲置会自死（环境特性），探活 000 先想到这个，别急着当代码 bug。
+- 验证手段：node:sqlite（readOnly）直读 movies.db；Python Pillow 验图片尺寸/像素级比对裁切窗口。
+
+## 关键机制：cover 裁切
+- 优先级：单片覆盖（movies.crop_x/crop_w）> 番号前缀规则（settings `cover_crop`，`{prefix:{w,x}}`，兼容旧数字格式，最长前缀匹配）> 默认启发式（宽高比 w*5>=h*6 取右 0.46 = ABP-340 标准，竖版不裁）。裁切只做横向。
+- thumb 输出：宽固定 368；内容等比高不足 536 时画布补足 368x536、垂直居中、上下填白（防卡片 object-fit cover 错误放大，FC2 横版封面场景）。
+- x=窗口左缘占比，w=窗口宽占比，x 默认 1-w（右对齐）。
+- cover_crop 规则序列化**必须带 CamelCase**（`PropertyNamingPolicy = JsonNamingPolicy.CamelCase`），LoadCropRules 按小写属性名解析。
+- 前端 thumbVer=启动时间戳，图片 URL 经 `tsrc(u)` 加 `?v=` 破缓存；regen 或保存裁切后 `thumbVer=Date.now()`。
+- 卡片容器 aspect 368/536；详情页大 cover 盒 aspect 800/539 + img height:100%。
+
+## 授权与工作纪律
+- **MovieLibrary 重启永久授权**：可自行 taskkill、republish、重启，无需逐次询问。关闭其他应用仍需确认。
+- UI 审美类改动（字体/颜色/框形）先出可视化对比板让用户选；用户附截图的明确清单 = 已定指令，直接实施。
+- 文件内容不写 emoji。
+- 全程中文交流。
+- 提交风格：单行密集中文描述，分号分隔多个改动点，见 `git log`。变更史另见 CHANGELOG.md。
+- git push 已获准（用户说"同步git"即提交+推送）。
+
+## 快速上手路径
+1. 读 `MovieLibrary/Api.cs` 的端点注册部分（MapGet/MapPost），了解全部功能面。
+2. 读 `Db.cs` 构造函数看完整表结构。
+3. `wwwroot/app.js` 按 data → computed → methods 顺序看，页面结构对照 `index.html`。
+4. 起 dev 实例体验：`cd publish-dev && cmd //c start "" MovieLibrary.exe`，浏览器开 `http://127.0.0.1:8931`（curl 记得 --noproxy）。
