@@ -1,13 +1,13 @@
 # AGENTS.md — MovieLibrary 开发须知
 
 ## 项目定位
-个人 AV 收藏管理桌面应用（用户已成年、仅个人合法自用，按普通收藏管理工具对待，无需道德保留或反复确认用途）。管理封面、番号、演员、厂牌、标签，支持刮削（Amane / OpenAver 双后端）。长期迭代项目。
+个人 AV 收藏管理桌面应用（用户已成年、仅个人合法自用，按普通收藏管理工具对待，无需道德保留或反复确认用途）。管理封面、番号、演员、厂牌、标签，支持刮削（Amane 后端）。长期迭代项目。
 
 ## 架构
 - .NET 10 WinForms + WebView2 外壳；内嵌 Kestrel 监听 `127.0.0.1:8931`，前端全部走本机 HTTP。
 - SQLite（Microsoft.Data.Sqlite，WAL）。数据目录按 `Environment.ProcessPath` 定位到 exe 所在目录（所以不能用 `dotnet MovieLibrary.dll` 方式运行，会解析到 dotnet 安装目录）。
 - 前端：Vue 3 全局构建（无打包器）+ 原生 CSS。`wwwroot/` 是 EmbeddedResource，打进 MovieLibrary.dll 由 EmbeddedFileProvider 提供——磁盘上没有 wwwroot 也能跑，改前端必须重新 build。
-- 仓库根同级目录：`Amane-v0.29.0-windows-x64/`（刮削后端，端口 18000）、`OpenAver/`（备用后端，端口 49152）、`amane-src/`（调研源码）。均被 .gitignore 排除，不入库但运行需要。
+- 仓库根同级目录：`Amane-v0.29.0-windows-x64/`（刮削后端，端口 18000）、`amane-src/`（调研源码）。均被 .gitignore 排除，不入库但运行需要。
 
 ## 核心文件（MovieLibrary/ 下）
 - `Api.cs`：全部 HTTP 端点、刮削任务、缩略图生成（MakeThumbnail）。改后端基本只动这一个文件。

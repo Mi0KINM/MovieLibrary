@@ -560,7 +560,7 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.88 18.09A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.29"/><path d="M8 17l4 4 4-4M12 12v9"/></svg>
             <input ref="scrapeInput" v-model.trim="scrape.code" placeholder="输入番号在线刮削，如 SSNI-111" @input="scrape.code = scrape.code.toUpperCase()" @keyup.enter="doScrape" :disabled="scrape.busy || saving">
             <button class="btn primary small" :disabled="scrape.busy || saving || !scrape.code" @click="doScrape">
-              {{ scrape.busy ? '刮削中…' : saving ? '保存中…' : '从 ' + (scrapeBackend==='amane' ? 'Amane' : 'OpenAver') + ' 获取' }}
+              {{ scrape.busy ? '刮削中…' : saving ? '保存中…' : '从 Amane 获取' }}
             </button>
             <button class="scrape-cfg" title="配置刮削后端连接" @click="openScrapeConfig">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-2.7 1.1V21a2 2 0 1 1-4 0v-.1A1.6 1.6 0 0 0 7 19.4a1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.6 1.6 0 0 0 3 15H3a2 2 0 1 1 0-4h.1A1.6 1.6 0 0 0 4.6 9a1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.6 1.6 0 0 0 9 4.6V4a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 2.7 1.1l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.6 1.6 0 0 0 19.4 9H21a2 2 0 1 1 0 4z"/></svg>
@@ -723,32 +723,19 @@
     <div v-if="scrapeCfg.open" class="overlay" @click.self="scrapeCfg.open=false">
       <div class="modal cfg-modal">
         <h3>设置</h3>
-        <div class="cfg-backend">
-          <button type="button" :class="{ on: scrapeCfg.backend==='openaver' }" @click="scrapeCfg.backend='openaver'">OpenAver</button>
-          <button type="button" :class="{ on: scrapeCfg.backend==='amane' }" @click="scrapeCfg.backend='amane'">Amane</button>
+        <p class="imp-hint">打开 Amane 桌面应用（默认地址 http://127.0.0.1:18000）。Token 默认自动读取 Amane 本机数据目录，通常无需填写。保存时会自动测试连接。刮削时若发现 Amane 未运行，会自动启动本机的 Amane.exe 并等待就绪。Amane 已刮削过的番号会命中缓存，秒级返回。</p>
+        <div class="field">
+          <label>服务地址</label>
+          <input v-model.trim="scrapeCfg.amaneBaseUrl" placeholder="http://127.0.0.1:18000" @keyup.enter="saveScrapeConfig">
         </div>
-        <template v-if="scrapeCfg.backend==='openaver'">
-          <p class="imp-hint">打开 OpenAver 桌面应用 → 进入「设置 / Settings → AI API」页，复制其中显示的服务地址（含端口）填入下方。保存时会自动测试连接。留空则关闭在线刮削。</p>
-          <div class="field">
-            <label>服务地址</label>
-            <input v-model.trim="scrapeCfg.baseUrl" placeholder="http://127.0.0.1:8000" @keyup.enter="saveScrapeConfig">
-          </div>
-        </template>
-        <template v-else>
-          <p class="imp-hint">打开 Amane 桌面应用（默认地址 http://127.0.0.1:18000）。Token 默认自动读取 Amane 本机数据目录，通常无需填写。保存时会自动测试连接。刮削时若发现 Amane 未运行，会自动启动本机的 Amane.exe 并等待就绪。Amane 已刮削过的番号会命中缓存，秒级返回。</p>
-          <div class="field">
-            <label>服务地址</label>
-            <input v-model.trim="scrapeCfg.amaneBaseUrl" placeholder="http://127.0.0.1:18000" @keyup.enter="saveScrapeConfig">
-          </div>
-          <div class="field">
-            <label>Token（可选）</label>
-            <input v-model.trim="scrapeCfg.amaneToken" type="password" placeholder="留空 = 自动读取本机 token" @keyup.enter="saveScrapeConfig">
-          </div>
-          <div class="field">
-            <label>程序路径（可选）</label>
-            <input v-model.trim="scrapeCfg.amaneExe" placeholder="留空 = 自动在 Downloads / 常见安装目录探测 Amane.exe" @keyup.enter="saveScrapeConfig">
-          </div>
-        </template>
+        <div class="field">
+          <label>Token（可选）</label>
+          <input v-model.trim="scrapeCfg.amaneToken" type="password" placeholder="留空 = 自动读取本机 token" @keyup.enter="saveScrapeConfig">
+        </div>
+        <div class="field">
+          <label>程序路径（可选）</label>
+          <input v-model.trim="scrapeCfg.amaneExe" placeholder="留空 = 自动在 Downloads / 常见安装目录探测 Amane.exe" @keyup.enter="saveScrapeConfig">
+        </div>
         <p class="cfg-msg" :class="scrapeCfg.ok===false ? 'err' : 'ok'" v-if="scrapeCfg.msg">{{ scrapeCfg.msg }}</p>
         <div class="modal-btns">
           <button class="btn ghost" @click="scrapeCfg.open=false">取消</button>

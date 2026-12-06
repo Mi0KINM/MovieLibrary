@@ -356,7 +356,7 @@ input, select, textarea { font-family: inherit; }
 .poster-link { width: 100%; }
 .modal-btns { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
 
-/* ── OpenAver 在线刮削 ─────────────── */
+/* ── 在线刮削 ─────────────────────── */
 .scrape {
   margin: -4px 0 18px; padding: 12px 14px;
   background: color-mix(in srgb, var(--accent) 6%, var(--surface));
@@ -610,10 +610,7 @@ input, select, textarea { font-family: inherit; }
 .tag-group-name { flex: 0 0 64px; font-size: 14px; font-weight: 700; color: var(--muted); padding-top: 5px; }
 .tag-group .tag-chips { flex: 1; min-width: 0; }
 .tm-grp { width: 110px; font-size: 12px; padding: 3px 8px; }
-.cfg-backend { display: flex; gap: 10px; margin-bottom: 14px; }
-.cfg-backend button { flex: 1; font-size: 14px; font-weight: 700; padding: 8px 0; border-radius: 999px; border: 1px solid transparent; background: none; color: var(--muted); cursor: pointer; transition: color .15s, background .15s, box-shadow .15s; }
-.cfg-backend button:hover { color: var(--accent-deep); }
-.cfg-backend button.on { background: linear-gradient(135deg, var(--amber-hi), var(--accent)); color: var(--accent-ink); box-shadow: 0 3px 14px color-mix(in srgb, var(--accent) 30%, transparent); }
+
 .picker-hint { font-size: 12px; font-weight: 400; color: var(--faint); margin-left: 8px; }
 .facet-title { font-size: 16px; font-weight: 700; margin-bottom: 14px; }
 .facet-empty { text-align: center; color: var(--faint); font-size: 13px; padding: 30px 0; }

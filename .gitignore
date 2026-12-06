@@ -9,7 +9,7 @@ publish-dev/
 
 # 第三方工具与调研源码（不入库）
 Amane-v0.29.0-windows-x64/
-OpenAver/
+Amane/
 amane-src/
 
 # 系统与编辑器杂项

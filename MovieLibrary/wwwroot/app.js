@@ -34,8 +34,14 @@ const StarInput = {
     </span>`
 };
 
-async function api(url, options) {
-  const res = await fetch(url, options);
+async function api(url, options, timeoutMs = 60000) {
+  let res;
+  try {
+    res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), ...options });
+  } catch (e) {
+    if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) throw new Error('请求超时，请重试');
+    throw e;
+  }
   if (!res.ok) {
     let msg = `请求失败 (${res.status})`;
     let data = null;
@@ -82,11 +88,10 @@ const app = createApp({
       },
       tagInput: '', saving: false,
       scrape: { code: '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [] },
-      scrapeCfg: { open: false, baseUrl: '', backend: 'openaver', amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', busy: false, ok: null, msg: '' },
+      scrapeCfg: { open: false, amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', busy: false, ok: null, msg: '' },
       cropCfg: { rules: [], busy: false, ok: null, msg: '' },
       cropEd: { open: false, scope: 'movie', movieId: 0, code: '', prefix: '', samples: [], sampleIdx: 0, x0: 0.54, x1: 1, imgW: 0, imgH: 0, busy: false, ok: null, msg: '' },
       thumbVer: Date.now(),
-      scrapeBackend: 'openaver',
       scrapeJobs: [], jobAdd: '', jobsTimer: null,
       lightbox: { open: false, index: 0 },
       dragIndex: null, dropIndex: null, hlBusy: false,
@@ -726,11 +731,7 @@ const app = createApp({
       this.modal = { open: true, mode: 'scrape', editId: null, form: this.blankForm(), poster: '', posterFile: null, posterPreview: '' };
       this.tagInput = '';
       this.resetScrape('');
-      this.refreshScrapeBackend();
       nextTick(() => this.$refs.scrapeInput?.focus());
-    },
-    async refreshScrapeBackend() {
-      try { const r = await api('/api/scrape/config'); this.scrapeBackend = r.backend || 'openaver'; } catch (e) { }
     },
     openEdit(m) {
       this.modal = {
@@ -843,7 +844,7 @@ const app = createApp({
         let sampleNote = '';
         if (this.scrape.wantSamples && this.scrape.sampleUrls.length) {
           try {
-            const sr = await api(`/api/movies/${saved.id}/scrape-samples`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ urls: this.scrape.sampleUrls }) });
+            const sr = await api(`/api/movies/${saved.id}/scrape-samples`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ urls: this.scrape.sampleUrls }) }, 180000);
             if (sr.added > 0) sampleNote = `，${sr.added} 张剧照`;
           } catch (e) { sampleNote = '，剧照下载失败'; }
         }
@@ -972,7 +973,7 @@ const app = createApp({
       this.imp.scanned = false;
       this.imp.items = [];
       try {
-        const r = await api('/api/import/scan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ root: this.imp.root }) });
+        const r = await api('/api/import/scan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ root: this.imp.root }) }, 180000);
         this.imp.items = r.items.map(i => ({ ...i, pick: true }));
         this.imp.scanned = true;
         this.imp.msg = this.imp.items.length ? '' : '该目录下没有含图片的子文件夹';
@@ -988,7 +989,7 @@ const app = createApp({
       if (this.imp.busy || !folders.length) return;
       this.imp.busy = true;
       try {
-        const r = await api('/api/import/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ root: this.imp.root, folders }) });
+        const r = await api('/api/import/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ root: this.imp.root, folders }) }, 600000);
         this.imp.open = false;
         await Promise.all([this.reload(), this.loadMeta()]);
         const extra = r.errors && r.errors.length ? `，${r.errors.length} 个失败` : '';
@@ -1003,11 +1004,9 @@ const app = createApp({
       this.scrape = { code: code || '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [] };
     },
     async openScrapeConfig() {
-      this.scrapeCfg = { open: true, baseUrl: '', backend: 'openaver', amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', busy: false, ok: null, msg: '' };
+      this.scrapeCfg = { open: true, amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', busy: false, ok: null, msg: '' };
       try {
         const r = await api('/api/scrape/config');
-        this.scrapeCfg.baseUrl = r.baseUrl || '';
-        this.scrapeCfg.backend = r.backend || 'openaver';
         this.scrapeCfg.amaneBaseUrl = r.amaneBaseUrl || 'http://127.0.0.1:18000';
         this.scrapeCfg.amaneToken = r.amaneToken || '';
         this.scrapeCfg.amaneExe = r.amaneExe || '';
@@ -1048,7 +1047,7 @@ const app = createApp({
       this.cropCfg.msg = '';
       try {
         await api('/api/cover-crop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rules }) });
-        const rg = await api('/api/cover-crop/regen', { method: 'POST' });
+        const rg = await api('/api/cover-crop/regen', { method: 'POST' }, 600000);
         this.cropCfg.rules = Object.entries(rules).map(([prefix, s]) => ({ prefix, w: s.w, x: s.x })).sort((a, b) => a.prefix.localeCompare(b.prefix));
         this.thumbVer = Date.now();
         this.cropCfg.ok = true;
@@ -1213,7 +1212,7 @@ const app = createApp({
           const cur = (await api('/api/cover-crop')).rules || {};
           cur[ed.prefix] = { w, x };
           await api('/api/cover-crop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rules: cur }) });
-          const rg = await api('/api/cover-crop/regen', { method: 'POST' });
+          const rg = await api('/api/cover-crop/regen', { method: 'POST' }, 600000);
           this.thumbVer = Date.now();
           this.cropCfg.rules = Object.entries(cur).map(([prefix, s]) => ({ prefix, w: s.w, x: s.x })).sort((a, b) => a.prefix.localeCompare(b.prefix));
           ed.ok = true;
@@ -1254,13 +1253,10 @@ const app = createApp({
       this.scrapeCfg.busy = true;
       this.scrapeCfg.msg = '';
       try {
-        const r = await api('/api/scrape/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ baseUrl: this.scrapeCfg.baseUrl, backend: this.scrapeCfg.backend, amaneBaseUrl: this.scrapeCfg.amaneBaseUrl, amaneToken: this.scrapeCfg.amaneToken, amaneExe: this.scrapeCfg.amaneExe }) });
+        const r = await api('/api/scrape/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ amaneBaseUrl: this.scrapeCfg.amaneBaseUrl, amaneToken: this.scrapeCfg.amaneToken, amaneExe: this.scrapeCfg.amaneExe }) });
         this.scrapeCfg.ok = r.ok;
         this.scrapeCfg.msg = r.message;
-        this.scrapeCfg.baseUrl = r.baseUrl;
-        this.scrapeCfg.backend = r.backend;
         this.scrapeCfg.amaneBaseUrl = r.amaneBaseUrl;
-        this.scrapeBackend = r.backend || 'openaver';
         if (r.ok) setTimeout(() => { this.scrapeCfg.open = false; }, 700);
       } catch (e) {
         this.scrapeCfg.ok = false;
@@ -1318,7 +1314,7 @@ const app = createApp({
       this.scrape.done = false;
       this.scrape.found = false;
       try {
-        const r = await api('/api/scrape/openaver/lookup?code=' + encodeURIComponent(this.scrape.code));
+        const r = await api('/api/scrape/lookup?code=' + encodeURIComponent(this.scrape.code), undefined, 180000);
         this.scrape.done = true;
         this.scrape.found = !!r.found;
         if (!r.found) { this.scrape.message = r.message || '未找到'; return; }
