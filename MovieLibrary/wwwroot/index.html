@@ -189,7 +189,7 @@
           <button class="actor-card" :class="{focus: facetFocus && facetFocus.includes(f.name)}" v-for="f in actorPaged" :key="f.name" @click="pickFacet(f.name)" title="点击按此演员筛选片库">
             <div class="actor-cover">
               <img v-if="f.cover" :src="f.cover" loading="lazy" :alt="f.name">
-              <div v-else class="poster-ph">{{ f.name.charAt(0) }}</div>
+              <div v-else class="poster-ph actor-ph">{{ f.name }}</div>
               <span class="actor-count">{{ f.count }} 部</span>
               <span class="actor-cat" :class="f.cat || 'active'" @click.stop="cycleActorCat(f)" title="点击切换分类：活跃 → 引退 → 人妖">{{ {active:'活跃', retired:'引退', trans:'人妖'}[f.cat || 'active'] }}</span>
             </div>

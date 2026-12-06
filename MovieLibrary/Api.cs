@@ -228,26 +228,24 @@ public static class Api
             var labelFacets = new List<object>();
             using (var r = cmd.ExecuteReader())
                 while (r.Read()) labelFacets.Add(new { name = r.GetString(0), count = r.GetInt32(1) });
-            cmd.CommandText = "SELECT m.cast, m.thumb, m.poster FROM movies m WHERE m.cast <> '' ORDER BY m.id DESC";
-            var actorAgg = new Dictionary<string, (int Count, string? Cover)>(StringComparer.OrdinalIgnoreCase);
+            cmd.CommandText = "SELECT m.cast FROM movies m WHERE m.cast <> ''";
+            var actorAgg = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             using (var r = cmd.ExecuteReader())
                 while (r.Read())
                 {
-                    var cover = r.IsDBNull(1) ? (r.IsDBNull(2) ? null : r.GetString(2)) : r.GetString(1);
                     foreach (var part in r.GetString(0).Split('/', '、', ',', '，', ' '))
                     {
                         var name = part.Trim();
                         if (name.Length == 0) continue;
-                        var cur = actorAgg.GetValueOrDefault(name);
-                        actorAgg[name] = (cur.Count + 1, cur.Count == 0 ? cover : cur.Cover);
+                        actorAgg[name] = actorAgg.GetValueOrDefault(name) + 1;
                     }
                 }
             var actorCats = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             cmd.CommandText = "SELECT name, cat FROM actor_category";
             using (var r = cmd.ExecuteReader())
                 while (r.Read()) actorCats[r.GetString(0)] = r.GetString(1);
-            var actors = actorAgg.OrderByDescending(kv => kv.Value.Count).ThenBy(kv => kv.Key, StringComparer.Ordinal)
-                .Select(kv => (object)new { name = kv.Key, count = kv.Value.Count, cover = kv.Value.Cover, cat = actorCats.GetValueOrDefault(kv.Key, "") }).ToList();
+            var actors = actorAgg.OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key, StringComparer.Ordinal)
+                .Select(kv => (object)new { name = kv.Key, count = kv.Value, cover = (string?)null, cat = actorCats.GetValueOrDefault(kv.Key, "") }).ToList();
             cmd.CommandText = "SELECT COUNT(*), COALESCE(AVG(NULLIF(rating,0)),0) FROM movies";
             long total = 0; double avg = 0;
             using (var r = cmd.ExecuteReader())
