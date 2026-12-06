@@ -581,7 +581,7 @@ input, select, textarea { font-family: inherit; }
 .actor-cover { position: relative; aspect-ratio: 3 / 4; overflow: hidden; background: var(--surface); }
 .actor-cover img { width: 100%; height: 100%; object-fit: cover; object-position: right center; display: block; }
 .actor-cover .poster-ph { font-size: 40px; }
-.actor-cover .actor-ph { font-size: 15px; letter-spacing: 0; padding: 10px; text-align: center; word-break: break-all; line-height: 1.4; color: var(--faint); text-shadow: none; font-weight: 600; }
+.actor-cover .actor-ph { font-size: 15px; letter-spacing: 0; padding: 10px; text-align: center; word-break: break-all; line-height: 1.4; background: linear-gradient(135deg, #667eea, #764ba2); }
 .actor-count {
   position: absolute; right: 8px; bottom: 8px;
   background: rgba(10, 12, 18, 0.78); backdrop-filter: blur(4px);
