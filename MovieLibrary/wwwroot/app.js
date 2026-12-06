@@ -68,7 +68,7 @@ const app = createApp({
       filters: { q: '', tags: [], series: '', cast: '', label: '', minRate: 0, year: '', sort: 'added' },
       section: 'library',
       facetTab: 'tags',
-      actorTab: 'active', actorPage: 1, actorPageSize: 30,
+      actorTab: 'active', actorPage: 1, actorPageSize: 30, avatarLoading: false,
       facetFocus: '',
       tagPicker: { open: false, q: '' },
       tagMgr: { tab: 'tags', sel: [], editValue: '', mergeTarget: '', addTag: '', adding: false, groupBulk: '', qRename: null, qMerge: [], qDelete: [], qGroup: [], busy: false },
@@ -331,6 +331,15 @@ const app = createApp({
       } catch (e) {
         this.showToast(e.message);
       }
+    },
+    async refreshAvatars() {
+      this.avatarLoading = true;
+      try {
+        const r = await api('/api/actors/refresh-avatars', { method: 'POST' });
+        if (r.ok) { this.showToast('头像索引已更新：' + r.count + ' 条'); await this.loadMeta(); }
+        else this.showToast('刷新失败：' + (r.error || '未知错误'));
+      } catch (e) { this.showToast(e.message); }
+      this.avatarLoading = false;
     },
     reload() { this.loadMovies(true); },
     onSearch() {

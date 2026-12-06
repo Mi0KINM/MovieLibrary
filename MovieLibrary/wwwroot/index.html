@@ -184,6 +184,7 @@
           <button :class="{on: actorTab==='active'}" @click="setActorTab('active')">活跃 {{ actorCounts.active }}</button>
           <button :class="{on: actorTab==='retired'}" @click="setActorTab('retired')">引退 {{ actorCounts.retired }}</button>
           <button :class="{on: actorTab==='trans'}" @click="setActorTab('trans')">人妖 {{ actorCounts.trans }}</button>
+          <button class="btn ghost small" style="margin-left:auto" @click="refreshAvatars" :disabled="avatarLoading">{{ avatarLoading ? '加载中…' : '刷新头像' }}</button>
         </div>
         <div class="actor-grid cols6">
           <button class="actor-card" :class="{focus: facetFocus && facetFocus.includes(f.name)}" v-for="f in actorPaged" :key="f.name" @click="pickFacet(f.name)" title="点击按此演员筛选片库">

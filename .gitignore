@@ -17,3 +17,6 @@ Thumbs.db
 Desktop.ini
 .vs/
 *.user
+
+# 运行时缓存
+gfriends-filetree.json

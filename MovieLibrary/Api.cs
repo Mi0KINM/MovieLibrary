@@ -245,7 +245,7 @@ public static class Api
             using (var r = cmd.ExecuteReader())
                 while (r.Read()) actorCats[r.GetString(0)] = r.GetString(1);
             var actors = actorAgg.OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key, StringComparer.Ordinal)
-                .Select(kv => (object)new { name = kv.Key, count = kv.Value, cover = (string?)null, cat = actorCats.GetValueOrDefault(kv.Key, "") }).ToList();
+                .Select(kv => (object)new { name = kv.Key, count = kv.Value, cover = GfriendsIndex.Lookup(kv.Key), cat = actorCats.GetValueOrDefault(kv.Key, "") }).ToList();
             cmd.CommandText = "SELECT COUNT(*), COALESCE(AVG(NULLIF(rating,0)),0) FROM movies";
             long total = 0; double avg = 0;
             using (var r = cmd.ExecuteReader())
@@ -508,6 +508,13 @@ public static class Api
             cmd.Parameters.AddWithValue("$n", name);
             cmd.ExecuteNonQuery();
             return Results.Ok(new { ok = true, name, cat });
+        });
+
+        app.MapPost("/api/actors/refresh-avatars", async () =>
+        {
+            var (count, error) = await GfriendsIndex.RefreshAsync();
+            if (error != null) return Results.Ok(new { ok = false, error });
+            return Results.Ok(new { ok = true, count });
         });
 
         app.MapPost("/api/movies/{id:int}/poster", async (int id, HttpRequest request) =>
@@ -2450,5 +2457,83 @@ public static class Api
     {
         if (!url.StartsWith("/posters/")) return null;
         return Path.Combine(PostersDirStatic, url["/posters/".Length..].Replace('/', Path.DirectorySeparatorChar));
+    }
+}
+
+internal static class GfriendsIndex
+{
+    private static Dictionary<string, string>? _index;
+    private static readonly object _lock = new();
+    private const string CdnBase = "https://raw.githubusercontent.com/gfriends/gfriends/master/Content/";
+    private const string FiletreeUrl = "https://raw.githubusercontent.com/gfriends/gfriends/master/Filetree.json";
+
+    private static string CachePath =>
+        Path.Combine(Path.GetDirectoryName(Environment.ProcessPath)!, "gfriends-filetree.json");
+
+    public static string? Lookup(string actorName)
+    {
+        var idx = _index;
+        if (idx is null)
+        {
+            lock (_lock)
+            {
+                _index ??= LoadFromCache();
+                idx = _index;
+            }
+        }
+        if (idx is null || idx.Count == 0) return null;
+        return idx.TryGetValue(actorName, out var url) ? url : null;
+    }
+
+    public static async Task<(int count, string? error)> RefreshAsync()
+    {
+        try
+        {
+            using var handler = new HttpClientHandler { AutomaticDecompression = System.Net.DecompressionMethods.All };
+            using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(60) };
+            http.DefaultRequestHeaders.Add("User-Agent", "MovieLibrary/1.0");
+            var json = await http.GetStringAsync(FiletreeUrl);
+            await File.WriteAllTextAsync(CachePath, json, Encoding.UTF8);
+            var idx = Parse(json);
+            lock (_lock) { _index = idx; }
+            return (idx.Count, null);
+        }
+        catch (Exception ex)
+        {
+            return (0, ex.Message);
+        }
+    }
+
+    private static Dictionary<string, string>? LoadFromCache()
+    {
+        if (!File.Exists(CachePath)) return null;
+        try
+        {
+            var json = File.ReadAllText(CachePath, Encoding.UTF8);
+            return Parse(json);
+        }
+        catch { return null; }
+    }
+
+    private static Dictionary<string, string> Parse(string json)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        using var doc = JsonDocument.Parse(json);
+        if (!doc.RootElement.TryGetProperty("Content", out var content)) return result;
+        foreach (var company in content.EnumerateObject())
+        {
+            foreach (var file in company.Value.EnumerateObject())
+            {
+                var key = file.Name.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase)
+                    ? file.Name[..^4] : file.Name;
+                var value = file.Value.GetString() ?? file.Name;
+                var qIdx = value.IndexOf('?');
+                var path = qIdx >= 0 ? value[..qIdx] : value;
+                var query = qIdx >= 0 ? value[qIdx..] : "";
+                var url = CdnBase + Uri.EscapeDataString(company.Name) + "/" + Uri.EscapeDataString(path) + query;
+                result[key] = url;
+            }
+        }
+        return result;
     }
 }
