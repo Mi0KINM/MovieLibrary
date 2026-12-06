@@ -90,6 +90,20 @@ public sealed class Db
                 created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
                 finished_at TEXT NOT NULL DEFAULT ''
             );
+            CREATE TABLE IF NOT EXISTS import_jobs(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                root TEXT NOT NULL,
+                folders TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'running',
+                total INTEGER NOT NULL DEFAULT 0,
+                done_count INTEGER NOT NULL DEFAULT 0,
+                current TEXT NOT NULL DEFAULT '',
+                message TEXT NOT NULL DEFAULT '',
+                errors TEXT NOT NULL DEFAULT '[]',
+                cancel INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+                finished_at TEXT NOT NULL DEFAULT ''
+            );
             CREATE INDEX IF NOT EXISTS idx_movies_year ON movies(year);
             CREATE INDEX IF NOT EXISTS idx_movies_rating ON movies(rating);
             CREATE INDEX IF NOT EXISTS idx_movie_tags_tag ON movie_tags(tag);
@@ -98,6 +112,9 @@ public sealed class Db
         using var jobReset = conn.CreateCommand();
         jobReset.CommandText = "UPDATE scrape_jobs SET status='fail', message='重启中断，可重试' WHERE status='running'";
         jobReset.ExecuteNonQuery();
+        using var importReset = conn.CreateCommand();
+        importReset.CommandText = "UPDATE import_jobs SET status='fail', message='重启中断，可重试', finished_at=datetime('now','localtime') WHERE status='running'";
+        importReset.ExecuteNonQuery();
         using var backfill = conn.CreateCommand();
         backfill.CommandText = "INSERT OR IGNORE INTO tags(name) SELECT DISTINCT tag FROM movie_tags";
         backfill.ExecuteNonQuery();

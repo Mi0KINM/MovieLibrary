@@ -694,27 +694,50 @@
     <div v-if="imp.open" class="overlay" @click.self="imp.open=false">
       <div class="modal imp-modal">
         <h3>文件夹批量导入</h3>
-        <p class="imp-hint">每个子文件夹 = 一部作品：优先读取 NFO 元数据（番号 / 标题 / 发行日 / 时长 / 演员 / 片商 / 系列 / 标签 / 简介），无 NFO 时用文件夹名识别番号；cover / -poster 作封面，extrafanart/（或其余图片）作预览图。仅导入图片与元数据，不涉及视频。</p>
-        <div class="imp-row">
-          <input v-model.trim="imp.root" placeholder="例如 D:\收藏\作品合集" @keyup.enter="scanImport">
-          <button class="btn ghost" :disabled="imp.busy || !imp.root" @click="scanImport">扫描</button>
+        <div v-if="imp.job" class="imp-progress">
+          <div class="imp-bar">
+            <div class="imp-bar-in" :style="{ width: (imp.job.total ? Math.round((imp.job.doneCount + imp.job.errors.length) / imp.job.total * 100) : 0) + '%' }"></div>
+          </div>
+          <p class="imp-stat">
+            <template v-if="imp.job.status === 'running'">
+              正在导入 {{ imp.job.doneCount + imp.job.errors.length }} / {{ imp.job.total }}<span v-if="imp.job.current">：{{ imp.job.current }}</span>
+            </template>
+            <template v-else-if="imp.job.status === 'canceled'">已取消：完成 {{ imp.job.doneCount }} / {{ imp.job.total }}，失败 {{ imp.job.errors.length }}</template>
+            <template v-else-if="imp.job.status === 'fail'">导入失败{{ imp.job.message ? '：' + imp.job.message : '' }}</template>
+            <template v-else>导入完成：成功 {{ imp.job.doneCount }} / {{ imp.job.total }}<span v-if="imp.job.errors.length">，失败 {{ imp.job.errors.length }}</span></template>
+          </p>
+          <ul class="imp-errors" v-if="imp.job.errors && imp.job.errors.length">
+            <li v-for="(e, i) in imp.job.errors" :key="i">{{ e }}</li>
+          </ul>
+          <div class="modal-btns">
+            <button v-if="imp.job.status === 'running'" class="btn ghost" @click="cancelImport">取消导入</button>
+            <button class="btn ghost" @click="imp.open=false">关闭</button>
+            <button v-if="imp.job.status !== 'running'" class="btn primary" @click="dismissImportJob">返回</button>
+          </div>
         </div>
-        <div class="imp-list" v-if="imp.items.length">
-          <label class="imp-item" v-for="it in imp.items" :key="it.folder">
-            <input type="checkbox" v-model="it.pick">
-            <span class="t">
-              <b v-if="it.code" class="imp-code">{{ it.code }}</b>{{ it.title }}<span v-if="it.hasNfo" class="imp-nfo" title="检测到 NFO 元数据，将自动填充字段">NFO</span>
-            </span>
-            <span class="m">封面 {{ it.cover || '—' }} · 预览 {{ it.previews }} 张</span>
-          </label>
-        </div>
-        <p class="imp-empty" v-else-if="imp.scanned">{{ imp.msg }}</p>
-        <div class="modal-btns">
-          <button class="btn ghost" @click="imp.open=false">取消</button>
-          <button class="btn primary" :disabled="imp.busy || !imp.items.some(i => i.pick)" @click="runImport">
-            {{ imp.busy ? '导入中…' : '导入所选' }}
-          </button>
-        </div>
+        <template v-else>
+          <p class="imp-hint">每个子文件夹 = 一部作品：优先读取 NFO 元数据（番号 / 标题 / 发行日 / 时长 / 演员 / 片商 / 系列 / 标签 / 简介），无 NFO 时用文件夹名识别番号；cover / -poster 作封面，extrafanart/（或其余图片）作预览图。仅导入图片与元数据，不涉及视频。</p>
+          <div class="imp-row">
+            <input v-model.trim="imp.root" placeholder="例如 D:\收藏\作品合集" @keyup.enter="scanImport">
+            <button class="btn ghost" :disabled="imp.busy || !imp.root" @click="scanImport">扫描</button>
+          </div>
+          <div class="imp-list" v-if="imp.items.length">
+            <label class="imp-item" v-for="it in imp.items" :key="it.folder">
+              <input type="checkbox" v-model="it.pick">
+              <span class="t">
+                <b v-if="it.code" class="imp-code">{{ it.code }}</b>{{ it.title }}<span v-if="it.hasNfo" class="imp-nfo" title="检测到 NFO 元数据，将自动填充字段">NFO</span>
+              </span>
+              <span class="m">封面 {{ it.cover || '—' }} · 预览 {{ it.previews }} 张</span>
+            </label>
+          </div>
+          <p class="imp-empty" v-else-if="imp.scanned">{{ imp.msg }}</p>
+          <div class="modal-btns">
+            <button class="btn ghost" @click="imp.open=false">取消</button>
+            <button class="btn primary" :disabled="imp.busy || !imp.items.some(i => i.pick)" @click="runImport">
+              {{ imp.busy ? '提交中…' : '导入所选' }}
+            </button>
+          </div>
+        </template>
       </div>
     </div>
   </transition>

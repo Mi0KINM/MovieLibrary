@@ -669,97 +669,69 @@ public static class Api
         {
             var root = input.Root?.Trim() ?? "";
             if (root.Length == 0 || !Directory.Exists(root)) return Results.BadRequest("目录不存在");
-            var rootFull = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
-            var done = 0;
-            var errors = new List<string>();
-            using var conn = db.Open();
-            foreach (var folder in input.Folders ?? [])
+            var folders = (input.Folders ?? []).Where(f => !string.IsNullOrWhiteSpace(f)).Distinct().ToList();
+            if (folders.Count == 0) return Results.BadRequest("未选择文件夹");
+            int id;
+            using (var conn = db.Open())
+            using (var cmd = conn.CreateCommand())
             {
-                var dir = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar);
-                if (Path.GetDirectoryName(dir)?.Replace('\\', '/') != rootFull.Replace('\\', '/'))
-                {
-                    errors.Add(folder + "：不是扫描根目录的直接子文件夹");
-                    continue;
-                }
-                var imgs = ListImages(dir);
-                var nfo = TryParseNfo(dir);
-                var samples = ListSampleImages(dir);
-                var pool = imgs.Count > 0 ? imgs : samples;
-                if (pool.Count == 0)
-                {
-                    errors.Add(folder + "：没有图片");
-                    continue;
-                }
-                try
-                {
-                    using var tx = conn.BeginTransaction();
-                    var folderName = Path.GetFileName(dir);
-                    var cover = PickCoverSmart(dir, pool, nfo);
-                    var highlights = samples.Count > 0 && imgs.Count > 0
-                        ? samples
-                        : pool.Where(f => f != cover).ToList();
-                    var input2 = new MovieInput(
-                        nfo?.Title ?? folderName,
-                        nfo?.Year,
-                        nfo?.Director,
-                        nfo?.Cast,
-                        nfo?.Company,
-                        nfo?.Series,
-                        NormCode(nfo?.Code ?? ParseCode(folderName)),
-                        nfo?.ReleaseDate,
-                        nfo?.Duration,
-                        0,
-                        nfo?.Plot,
-                        nfo?.Tags,
-                        "",
-                        nfo?.OriginalTitle,
-                        nfo?.Label,
-                        null);
-                    var id = (int)InsertMovie(conn, input2, null);
-                    var movieDir = Path.Combine(postersDir, id.ToString());
-                    Directory.CreateDirectory(movieDir);
-                    var ts = DateTimeOffset.Now.ToUnixTimeMilliseconds();
-                    var coverExt = Path.GetExtension(cover).ToLowerInvariant();
-                    var coverName = $"poster_{ts}{coverExt}";
-                    File.Copy(cover, Path.Combine(movieDir, coverName), true);
-                    string thumbUrl;
-                    try
-                    {
-                        var thumbName = $"thumb_{coverName}";
-                        var pc = PrefixCropFor(db, input2.Code);
-                        MakeThumbnail(Path.Combine(movieDir, coverName), Path.Combine(movieDir, thumbName), pc?.X, pc?.W);
-                        thumbUrl = $"/posters/{id}/" + thumbName;
-                    }
-                    catch
-                    {
-                        thumbUrl = $"/posters/{id}/" + coverName;
-                    }
-                    using (var cmd = conn.CreateCommand())
-                    {
-                        cmd.CommandText = "UPDATE movies SET poster=$poster, thumb=$thumb WHERE id=$id";
-                        cmd.Parameters.AddWithValue("$poster", $"/posters/{id}/" + coverName);
-                        cmd.Parameters.AddWithValue("$thumb", thumbUrl);
-                        cmd.Parameters.AddWithValue("$id", id);
-                        cmd.ExecuteNonQuery();
-                    }
-                    var sort = 0;
-                    foreach (var img in highlights.Where(f => f != cover))
-                    {
-                        var ext = Path.GetExtension(img).ToLowerInvariant();
-                        var name = $"hl_{ts}_{sort}{ext}";
-                        File.Copy(img, Path.Combine(movieDir, name), true);
-                        InsertAttachmentRow(conn, new AttachmentDto(0, id, ext == ".gif" ? "gif" : "image", $"/posters/{id}/" + name, sort));
-                        sort++;
-                    }
-                    tx.Commit();
-                    done++;
-                }
-                catch (Exception ex)
-                {
-                    errors.Add(folder + "：" + ex.Message);
-                }
+                cmd.CommandText = "INSERT INTO import_jobs(root, folders, total) VALUES($r,$f,$t) RETURNING id";
+                cmd.Parameters.AddWithValue("$r", root);
+                cmd.Parameters.AddWithValue("$f", JsonSerializer.Serialize(folders));
+                cmd.Parameters.AddWithValue("$t", folders.Count);
+                id = Convert.ToInt32(cmd.ExecuteScalar());
             }
-            return Results.Ok(new { done, errors });
+            KickImportRunner(db, postersDir);
+            return Results.Ok(new { jobId = id });
+        });
+
+        app.MapGet("/api/import/jobs", () =>
+        {
+            KickImportRunner(db, postersDir);
+            var list = new List<object>();
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT id, root, status, total, done_count, current, message, errors, created_at, finished_at FROM import_jobs ORDER BY id DESC LIMIT 20";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+                list.Add(ImportJobDto(r.GetInt32(0), r));
+            return Results.Ok(list);
+        });
+
+        app.MapGet("/api/import/jobs/{id:int}", (int id) =>
+        {
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT id, root, status, total, done_count, current, message, errors, created_at, finished_at FROM import_jobs WHERE id=$id";
+            cmd.Parameters.AddWithValue("$id", id);
+            using var r = cmd.ExecuteReader();
+            if (!r.Read()) return Results.NotFound();
+            return Results.Ok(ImportJobDto(r.GetInt32(0), r));
+        });
+
+        app.MapPost("/api/import/jobs/{id:int}/cancel", (int id) =>
+        {
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE import_jobs SET cancel=1 WHERE id=$id AND status='running'";
+            cmd.Parameters.AddWithValue("$id", id);
+            return Results.Ok(new { ok = cmd.ExecuteNonQuery() > 0 });
+        });
+
+        app.MapDelete("/api/import/jobs/{id:int}", (int id) =>
+        {
+            using var conn = db.Open();
+            using var chk = conn.CreateCommand();
+            chk.CommandText = "SELECT status FROM import_jobs WHERE id=$id";
+            chk.Parameters.AddWithValue("$id", id);
+            var st = chk.ExecuteScalar() as string;
+            if (st is null) return Results.NotFound();
+            if (st == "running") return Results.Conflict(new { message = "进行中任务不可删除" });
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM import_jobs WHERE id=$id";
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.ExecuteNonQuery();
+            return Results.Ok(new { ok = true });
         });
 
         app.MapGet("/api/scrape/config", () =>
@@ -1283,6 +1255,221 @@ public static class Api
     }
 
     private static string PostersDirStatic = "";
+
+    private static int _importRunner;
+
+    private static void KickImportRunner(Db db, string postersDir)
+    {
+        if (Interlocked.CompareExchange(ref _importRunner, 1, 0) != 0) return;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                while (true)
+                {
+                    int id; string root, foldersJson;
+                    using (var conn = db.Open())
+                    using (var cmd = conn.CreateCommand())
+                    {
+                        cmd.CommandText = "SELECT id, root, folders FROM import_jobs WHERE status='running' ORDER BY id LIMIT 1";
+                        using var r = cmd.ExecuteReader();
+                        if (!r.Read()) return;
+                        id = r.GetInt32(0);
+                        root = r.GetString(1);
+                        foldersJson = r.GetString(2);
+                    }
+                    RunImportJob(db, postersDir, id, root, foldersJson);
+                }
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    using var conn = db.Open();
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = "UPDATE import_jobs SET status='fail', message=$m, finished_at=datetime('now','localtime') WHERE status='running'";
+                    cmd.Parameters.AddWithValue("$m", RootMsg(ex));
+                    cmd.ExecuteNonQuery();
+                }
+                catch { }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _importRunner, 0);
+            }
+            try
+            {
+                using var chk = db.Open();
+                using var c2 = chk.CreateCommand();
+                c2.CommandText = "SELECT 1 FROM import_jobs WHERE status='running' LIMIT 1";
+                if (c2.ExecuteScalar() is not null) KickImportRunner(db, postersDir);
+            }
+            catch { }
+        });
+    }
+
+    private static void RunImportJob(Db db, string postersDir, int id, string root, string foldersJson)
+    {
+        string[] folders;
+        try { folders = JsonSerializer.Deserialize<string[]>(foldersJson) ?? []; }
+        catch { folders = []; }
+        var rootFull = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
+        var done = 0;
+        var errors = new List<string>();
+        var status = "done";
+        try
+        {
+            using var conn = db.Open();
+            foreach (var folder in folders)
+            {
+                using (var c = db.Open())
+                using (var chk = c.CreateCommand())
+                {
+                    chk.CommandText = "SELECT cancel FROM import_jobs WHERE id=$id";
+                    chk.Parameters.AddWithValue("$id", id);
+                    if (chk.ExecuteScalar() is long l && l == 1) { status = "canceled"; break; }
+                }
+                using (var c = db.Open())
+                using (var up = c.CreateCommand())
+                {
+                    up.CommandText = "UPDATE import_jobs SET current=$cur, done_count=$d, errors=$e WHERE id=$id";
+                    up.Parameters.AddWithValue("$cur", Path.GetFileName(folder.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)));
+                    up.Parameters.AddWithValue("$d", done);
+                    up.Parameters.AddWithValue("$e", JsonSerializer.Serialize(errors));
+                    up.Parameters.AddWithValue("$id", id);
+                    up.ExecuteNonQuery();
+                }
+                var err = ImportOneFolder(db, postersDir, conn, rootFull, folder);
+                if (err is null) done++;
+                else errors.Add(err);
+            }
+        }
+        catch (Exception ex)
+        {
+            status = "fail";
+            errors.Add(RootMsg(ex));
+        }
+        using (var fin = db.Open())
+        using (var cmd = fin.CreateCommand())
+        {
+            cmd.CommandText = """
+                UPDATE import_jobs SET status=$s, done_count=$d, current='', message=$m, errors=$e,
+                    finished_at=datetime('now','localtime') WHERE id=$id
+            """;
+            cmd.Parameters.AddWithValue("$s", status);
+            cmd.Parameters.AddWithValue("$d", done);
+            cmd.Parameters.AddWithValue("$m", status switch
+            {
+                "fail" => errors.LastOrDefault() ?? "导入失败",
+                "canceled" => "已取消",
+                _ => ""
+            });
+            cmd.Parameters.AddWithValue("$e", JsonSerializer.Serialize(errors));
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.ExecuteNonQuery();
+        }
+        BumpMeta();
+    }
+
+    private static string? ImportOneFolder(Db db, string postersDir, SqliteConnection conn, string rootFull, string folder)
+    {
+        var dir = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar);
+        if (Path.GetDirectoryName(dir)?.Replace('\\', '/') != rootFull.Replace('\\', '/'))
+            return folder + "：不是扫描根目录的直接子文件夹";
+        var imgs = ListImages(dir);
+        var nfo = TryParseNfo(dir);
+        var samples = ListSampleImages(dir);
+        var pool = imgs.Count > 0 ? imgs : samples;
+        if (pool.Count == 0) return folder + "：没有图片";
+        try
+        {
+            using var tx = conn.BeginTransaction();
+            var folderName = Path.GetFileName(dir);
+            var cover = PickCoverSmart(dir, pool, nfo);
+            var highlights = samples.Count > 0 && imgs.Count > 0
+                ? samples
+                : pool.Where(f => f != cover).ToList();
+            var input2 = new MovieInput(
+                nfo?.Title ?? folderName,
+                nfo?.Year,
+                nfo?.Director,
+                nfo?.Cast,
+                nfo?.Company,
+                nfo?.Series,
+                NormCode(nfo?.Code ?? ParseCode(folderName)),
+                nfo?.ReleaseDate,
+                nfo?.Duration,
+                0,
+                nfo?.Plot,
+                nfo?.Tags,
+                "",
+                nfo?.OriginalTitle,
+                nfo?.Label,
+                null);
+            var id = (int)InsertMovie(conn, input2, null);
+            var movieDir = Path.Combine(postersDir, id.ToString());
+            Directory.CreateDirectory(movieDir);
+            var ts = DateTimeOffset.Now.ToUnixTimeMilliseconds();
+            var coverExt = Path.GetExtension(cover).ToLowerInvariant();
+            var coverName = $"poster_{ts}{coverExt}";
+            File.Copy(cover, Path.Combine(movieDir, coverName), true);
+            string thumbUrl;
+            try
+            {
+                var thumbName = $"thumb_{coverName}";
+                var pc = PrefixCropFor(db, input2.Code);
+                MakeThumbnail(Path.Combine(movieDir, coverName), Path.Combine(movieDir, thumbName), pc?.X, pc?.W);
+                thumbUrl = $"/posters/{id}/" + thumbName;
+            }
+            catch
+            {
+                thumbUrl = $"/posters/{id}/" + coverName;
+            }
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "UPDATE movies SET poster=$poster, thumb=$thumb WHERE id=$id";
+                cmd.Parameters.AddWithValue("$poster", $"/posters/{id}/" + coverName);
+                cmd.Parameters.AddWithValue("$thumb", thumbUrl);
+                cmd.Parameters.AddWithValue("$id", id);
+                cmd.ExecuteNonQuery();
+            }
+            var sort = 0;
+            foreach (var img in highlights.Where(f => f != cover))
+            {
+                var ext = Path.GetExtension(img).ToLowerInvariant();
+                var name = $"hl_{ts}_{sort}{ext}";
+                File.Copy(img, Path.Combine(movieDir, name), true);
+                InsertAttachmentRow(conn, new AttachmentDto(0, id, ext == ".gif" ? "gif" : "image", $"/posters/{id}/" + name, sort));
+                sort++;
+            }
+            tx.Commit();
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return folder + "：" + ex.Message;
+        }
+    }
+
+    private static object ImportJobDto(int id, SqliteDataReader r) => new
+    {
+        id,
+        root = r.GetString(1),
+        status = r.GetString(2),
+        total = r.GetInt32(3),
+        doneCount = r.GetInt32(4),
+        current = r.GetString(5),
+        message = r.GetString(6),
+        errors = JsonErrors(r.GetString(7)),
+        createdAt = r.GetString(8),
+        finishedAt = r.GetString(9)
+    };
+
+    private static string[] JsonErrors(string json)
+    {
+        try { return JsonSerializer.Deserialize<string[]>(json) ?? []; }
+        catch { return []; }
+    }
 
     private static async Task<ScrapeLookupResult> LookupAsync(Db db, string q)
     {

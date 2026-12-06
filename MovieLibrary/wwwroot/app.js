@@ -92,10 +92,10 @@ const app = createApp({
       cropCfg: { rules: [], busy: false, ok: null, msg: '' },
       cropEd: { open: false, scope: 'movie', movieId: 0, code: '', prefix: '', samples: [], sampleIdx: 0, x0: 0.54, x1: 1, imgW: 0, imgH: 0, busy: false, ok: null, msg: '' },
       thumbVer: Date.now(),
-      scrapeJobs: [], jobAdd: '', jobsTimer: null,
+      scrapeJobs: [], jobAdd: '', jobsTimer: null, jobsIdle: 0,
       lightbox: { open: false, index: 0 },
       dragIndex: null, dropIndex: null, hlBusy: false,
-      imp: { open: false, busy: false, root: '', items: [], scanned: false, msg: '' },
+      imp: { open: false, busy: false, root: '', items: [], scanned: false, msg: '', job: null }, impTimer: null,
       toast: null, toastTimer: null, searchTimer: null, pendingLoad: false
     };
   },
@@ -223,12 +223,17 @@ const app = createApp({
     this.loadMeta();
     this.loadMovies(true);
     this.loadJobs();
-    this.jobsTimer = setInterval(() => this.loadJobs(), 2000);
+    this.jobsTimer = setInterval(() => {
+      if (this.jobsIdle >= 5 && this.jobsIdle % 5 !== 0) { this.jobsIdle++; return; }
+      this.loadJobs();
+    }, 2000);
+    this.resumeImportJob();
     window.addEventListener('keydown', this.onKey);
   },
   beforeUnmount() {
     window.removeEventListener('keydown', this.onKey);
     clearInterval(this.jobsTimer);
+    clearInterval(this.impTimer);
   },
   methods: {
     onKey(e) {
@@ -965,7 +970,16 @@ const app = createApp({
         .catch(e => { this.showToast(e.message); this.refreshMovie(this.detail.id); });
     },
     openImport() {
-      this.imp = { open: true, busy: false, root: this.imp.root || '', items: [], scanned: false, msg: '' };
+      this.imp = { open: true, busy: false, root: this.imp.root || '', items: [], scanned: false, msg: '', job: this.imp.job };
+      if (!this.imp.job) this.resumeImportJob();
+    },
+    async resumeImportJob() {
+      if (this.imp.job) return;
+      try {
+        const list = await api('/api/import/jobs');
+        const run = list.find(j => j.status === 'running');
+        if (run) { this.imp.job = run; this.pollImportJob(); }
+      } catch (e) { }
     },
     async scanImport() {
       if (this.imp.busy || !this.imp.root) return;
@@ -989,16 +1003,43 @@ const app = createApp({
       if (this.imp.busy || !folders.length) return;
       this.imp.busy = true;
       try {
-        const r = await api('/api/import/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ root: this.imp.root, folders }) }, 600000);
-        this.imp.open = false;
-        await Promise.all([this.reload(), this.loadMeta()]);
-        const extra = r.errors && r.errors.length ? `，${r.errors.length} 个失败` : '';
-        this.showToast(`已导入 ${r.done} 部作品${extra}`);
+        const r = await api('/api/import/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ root: this.imp.root, folders }) });
+        this.imp.job = { id: r.jobId, status: 'running', total: folders.length, doneCount: 0, current: '', message: '', errors: [] };
+        this.pollImportJob();
       } catch (e) {
         this.showToast(e.message);
       } finally {
         this.imp.busy = false;
       }
+    },
+    pollImportJob() {
+      clearInterval(this.impTimer);
+      const tick = async () => {
+        if (!this.imp.job || this.imp.job.status !== 'running') { clearInterval(this.impTimer); return; }
+        try {
+          const j = await api(`/api/import/jobs/${this.imp.job.id}`);
+          const wasRunning = this.imp.job.status === 'running';
+          this.imp.job = j;
+          if (j.status !== 'running' && wasRunning) {
+            clearInterval(this.impTimer);
+            await Promise.all([this.reload(), this.loadMeta()]);
+            const failed = j.errors ? j.errors.length : 0;
+            if (j.status === 'canceled') this.showToast(`导入已取消，完成 ${j.doneCount} 部`);
+            else if (j.status === 'fail') this.showToast(`导入失败：${j.message || '未知错误'}`);
+            else this.showToast(`已导入 ${j.doneCount} 部作品${failed ? `，${failed} 个失败` : ''}`);
+            if (j.status === 'done' && !failed) setTimeout(() => { this.imp.job = null; }, 1500);
+          }
+        } catch (e) { }
+      };
+      this.impTimer = setInterval(tick, 1200);
+      tick();
+    },
+    async cancelImport() {
+      if (!this.imp.job) return;
+      try { await api(`/api/import/jobs/${this.imp.job.id}/cancel`, { method: 'POST' }); } catch (e) { this.showToast(e.message); }
+    },
+    dismissImportJob() {
+      this.imp.job = null;
     },
     resetScrape(code) {
       this.scrape = { code: code || '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [] };
@@ -1270,6 +1311,7 @@ const app = createApp({
         const list = await api('/api/scrape/jobs');
         const prevDone = this.scrapeJobs.filter(j => j.status === 'done').length;
         this.scrapeJobs = list;
+        this.jobsIdle = list.some(j => j.status === 'running') ? 0 : this.jobsIdle + 1;
         if (list.filter(j => j.status === 'done').length > prevDone) { this.loadMeta(); this.reload(); }
       } catch (e) { }
     },

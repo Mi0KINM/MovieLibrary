@@ -674,6 +674,11 @@ input, select, textarea { font-family: inherit; }
 .imp-code { display: inline-block; margin-right: 7px; padding: 1px 7px; border-radius: 5px; background: #f3e7c9; color: #8a6d1f; font-size: 12px; font-weight: 700; letter-spacing: .3px; vertical-align: 1px; }
 .imp-nfo { display: inline-block; margin-left: 7px; padding: 0 6px; border-radius: 5px; background: #e6efe6; color: #3f7a3f; font-size: 11px; font-weight: 700; vertical-align: 1px; }
 .imp-empty { padding: 18px; text-align: center; color: #8a8a8a; font-size: 13px; }
+.imp-progress { padding: 6px 0 2px; }
+.imp-bar { height: 10px; border-radius: 6px; background: #f0ead9; overflow: hidden; margin-bottom: 12px; }
+.imp-bar-in { height: 100%; border-radius: 6px; background: #b8860b; transition: width .4s ease; }
+.imp-stat { font-size: 14px; color: #2b2b2b; margin-bottom: 10px; }
+.imp-errors { max-height: 180px; overflow-y: auto; margin: 0 0 12px; padding: 10px 12px 10px 28px; border: 1px solid #f0dcd0; border-radius: 10px; background: #fdf6f1; font-size: 12.5px; line-height: 1.7; color: #9a4a2a; }
 /* 标签管理整页 */
 .tm-page { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
 .tm-top { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border-soft); flex-wrap: wrap; }
