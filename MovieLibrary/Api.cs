@@ -1,6 +1,3 @@
-using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
 using System.Net.Http;
 using System.Reflection;
 using System.Text;
@@ -15,6 +12,13 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using SixLabors.ImageSharp;
+using SixLabors.ImageSharp.Formats.Jpeg;
+using SixLabors.ImageSharp.PixelFormats;
+using SixLabors.ImageSharp.Processing;
+using Color = SixLabors.ImageSharp.Color;
+using Rectangle = SixLabors.ImageSharp.Rectangle;
+using Size = SixLabors.ImageSharp.Size;
 
 namespace MovieLibrary;
 
@@ -55,6 +59,13 @@ public static class Api
                 { ctx.Response.StatusCode = 403; return; }
             }
             await next();
+        });
+
+        // 写请求成功后统一失效 meta 缓存，免逐端点手工跟踪；后台刮削任务在 ScrapeAutoAsync 内自行 Bump
+        app.Use(async (ctx, next) =>
+        {
+            await next();
+            if (ctx.Request.Method != "GET" && ctx.Response.StatusCode < 400) BumpMeta();
         });
 
         app.MapGet("/api/movies", (string? q, string?[] tag, string? series, string? cast, string? label, double? minRate, int? year, string? sort, int page, int pageSize) =>
@@ -186,6 +197,9 @@ public static class Api
 
         app.MapGet("/api/meta", () =>
         {
+            var ver = Interlocked.Read(ref _metaVersion);
+            var cached = Volatile.Read(ref _metaCache);
+            if (cached is not null && cached.Ver == ver) return Results.Ok(cached.Payload);
             using var conn = db.Open();
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
@@ -260,7 +274,10 @@ public static class Api
                 cc.Parameters.AddRange(cp.ToArray());
                 composites.Add(new { name = cname, level = c.Level, members = c.Members, count = Convert.ToInt32(cc.ExecuteScalar()) });
             }
-            return Results.Ok(new { tags, years, series, seriesFacets, labelFacets, actors, tagRules, tagGroups, tagGroupOrder, composites, stats = new { total, avg = Math.Round(avg, 2), thisYear } });
+            var payload = new { tags, years, series, seriesFacets, labelFacets, actors, tagRules, tagGroups, tagGroupOrder, composites, stats = new { total, avg = Math.Round(avg, 2), thisYear } };
+            // 用构建前读到的版本号入缓存：构建期间若有写入（版本已前进），下次请求自然失效重建
+            Volatile.Write(ref _metaCache, new MetaCache(ver, payload));
+            return Results.Ok(payload);
         });
 
         app.MapPost("/api/tags/rename", (TagRenameInput input) =>
@@ -1120,6 +1137,12 @@ public static class Api
     private static bool IsLoopbackHost(string? h) =>
         h is "127.0.0.1" or "localhost" or "[::1]" or "::1";
 
+    // /api/meta 版本化缓存：任何写请求或后台刮削入库 Bump 版本，读命中直接返回
+    private static long _metaVersion;
+    private sealed record MetaCache(long Ver, object Payload);
+    private static MetaCache? _metaCache;
+    private static void BumpMeta() => Interlocked.Increment(ref _metaVersion);
+
     private sealed record ScrapeLookupResult(
         bool Found, string Message = "", string Code = "", string Title = "", int? Year = null,
         string Director = "", string Cast = "", string Company = "", string Series = "",
@@ -1192,6 +1215,7 @@ public static class Api
                 covers = 1;
             }
             var samples = await AddSamplesAsync(conn, id, lk.SampleUrls ?? [], AmaneBase(db), AmaneToken(db));
+            BumpMeta();
             return new ScrapeAutoResult(true, q, lk.Title, updated ? "已更新同番号条目" : "已入库", samples, covers, updated, id);
         }
         catch (Exception ex)
@@ -2144,7 +2168,8 @@ public static class Api
 
     private static void MakeThumbnail(string source, string dest, double? cropX = null, double? cropW = null)
     {
-        using var img = Image.FromFile(source);
+        // ImageSharp 解码（支持 webp，GDI+ 不支持）；输出行为与原 GDI+ 版一致
+        using var img = SixLabors.ImageSharp.Image.Load<Rgba32>(source);
         // 裁切只做横向：有自定义窗口（单片覆盖或前缀规则）按窗口取；否则完整封面（宽高比≥1.2）默认取右侧 0.46 宽（ABP-340 标准），竖版不裁
         double ratio, xStart;
         if (cropW is > 0 and <= 1)
@@ -2164,19 +2189,20 @@ public static class Api
         var width = 368;
         var height = (int)Math.Round(img.Height * (double)width / fw);
         var canvasH = Math.Max(height, 536);
-        using var bmp = new Bitmap(width, canvasH);
-        using (var g = Graphics.FromImage(bmp))
+        img.Mutate(ctx =>
         {
-            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            if (canvasH > height) g.Clear(Color.White);
-            var oy = (canvasH - height) / 2;
-            g.DrawImage(img, new System.Drawing.Rectangle(0, oy, width, height),
-                new System.Drawing.Rectangle(left, 0, fw, img.Height), GraphicsUnit.Pixel);
-        }
-        var jpegCodec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
-        using var ep = new EncoderParameters(1);
-        ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 82L);
-        bmp.Save(dest, jpegCodec, ep);
+            if (fw < img.Width) ctx.Crop(new Rectangle(left, 0, fw, img.Height));
+            // Pad 模式：等比缩放进 368xcanvasH、不足处白底填充、垂直居中，等价原两段式 DrawImage
+            ctx.Resize(new ResizeOptions
+            {
+                Mode = ResizeMode.Pad,
+                Size = new Size(width, canvasH),
+                PadColor = Color.White,
+                Position = AnchorPositionMode.Center,
+                Sampler = KnownResamplers.Bicubic
+            });
+        });
+        img.SaveAsJpeg(dest, new JpegEncoder { Quality = 82 });
     }
 
     // 读取前缀裁切规则（settings cover_crop）：兼容旧数字格式（视为右对齐）与 {w,x} 对象格式
