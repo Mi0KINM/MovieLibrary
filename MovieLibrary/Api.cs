@@ -1002,16 +1002,16 @@ public static class Api
     private static readonly System.Text.RegularExpressions.Regex CodeRx =
         new(@"^([A-Za-z]{2,6})-?(\d{2,5})", System.Text.RegularExpressions.RegexOptions.Compiled);
 
-    private static string ParseCode(string folderName)
+    internal static string ParseCode(string folderName)
     {
         var m = CodeRx.Match(folderName.Trim());
         return m.Success ? m.Groups[1].Value.ToUpperInvariant() + "-" + m.Groups[2].Value : "";
     }
 
     // 番号统一大写入库：卡片、详情标题等所有展示位自然一致
-    private static string NormCode(string? s) => (s ?? "").Trim().ToUpperInvariant();
+    internal static string NormCode(string? s) => (s ?? "").Trim().ToUpperInvariant();
 
-    private sealed record NfoData(
+    internal sealed record NfoData(
         string? Title, int? Year, string? Director, string? Cast, string? Company,
         string? Series, string? Code, string? ReleaseDate, int? Duration, string? Plot,
         string[] Tags, string? PosterFile, string? OriginalTitle = null, string? Label = null);
@@ -1043,7 +1043,7 @@ public static class Api
         catch { return null; }
     }
 
-    private static NfoData? TryParseNfo(string dir)
+    internal static NfoData? TryParseNfo(string dir)
     {
         var path = FindNfo(dir);
         if (path is null) return null;
@@ -1870,7 +1870,7 @@ public static class Api
         return newId;
     }
 
-    private static void ReplaceTags(SqliteConnection conn, int movieId, string[]? tags)
+    internal static void ReplaceTags(SqliteConnection conn, int movieId, string[]? tags)
     {
         using var del = conn.CreateCommand();
         del.CommandText = "DELETE FROM movie_tags WHERE movie_id=$id";
@@ -1891,7 +1891,7 @@ public static class Api
         }
     }
 
-    private static Dictionary<string, (string[] Members, int Level)> LoadComposites(SqliteConnection conn)
+    internal static Dictionary<string, (string[] Members, int Level)> LoadComposites(SqliteConnection conn)
     {
         var d = new Dictionary<string, (string[], int)>();
         using var cmd = conn.CreateCommand();
@@ -1902,7 +1902,7 @@ public static class Api
         return d;
     }
 
-    private static List<string> ExpandTagNames(SqliteConnection conn, IEnumerable<string?> names)
+    internal static List<string> ExpandTagNames(SqliteConnection conn, IEnumerable<string?> names)
     {
         var comps = LoadComposites(conn);
         var leaves = new List<string>();
@@ -1919,7 +1919,7 @@ public static class Api
         return leaves;
     }
 
-    private static bool BaseTagExists(SqliteConnection conn, string name)
+    internal static bool BaseTagExists(SqliteConnection conn, string name)
     {
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "SELECT 1 FROM tags WHERE name=$n UNION SELECT 1 FROM movie_tags WHERE tag=$n LIMIT 1";
@@ -1927,7 +1927,7 @@ public static class Api
         return cmd.ExecuteScalar() is not null;
     }
 
-    private static void RemapCompositeMembers(SqliteConnection conn, Dictionary<string, string> map)
+    internal static void RemapCompositeMembers(SqliteConnection conn, Dictionary<string, string> map)
     {
         var comps = LoadComposites(conn);
         var empty = new List<string>();
@@ -1945,7 +1945,7 @@ public static class Api
         if (empty.Count > 0) PruneComposites(conn, empty);
     }
 
-    private static void PruneComposites(SqliteConnection conn, List<string> removed)
+    internal static void PruneComposites(SqliteConnection conn, List<string> removed)
     {
         var gone = new HashSet<string>(removed);
         while (true)
@@ -2009,7 +2009,7 @@ public static class Api
         return (where.Count > 0 ? "WHERE " + string.Join(" AND ", where) : "", pars);
     }
 
-    private static IEnumerable<string> NormalizeTags(SqliteConnection conn, string[] tags)
+    internal static IEnumerable<string> NormalizeTags(SqliteConnection conn, string[] tags)
     {
         var rules = new Dictionary<string, string>();
         using var cmd = conn.CreateCommand();
@@ -2022,7 +2022,7 @@ public static class Api
             .Distinct();
     }
 
-    private static int ApplyTagRules(SqliteConnection conn, string[] sources, string target)
+    internal static int ApplyTagRules(SqliteConnection conn, string[] sources, string target)
     {
         var n = 0;
         foreach (var raw in sources)
@@ -2164,7 +2164,7 @@ public static class Api
         }
     }
 
-    private static void MakeThumbnail(string source, string dest, double? cropX = null, double? cropW = null)
+    internal static void MakeThumbnail(string source, string dest, double? cropX = null, double? cropW = null)
     {
         // ImageSharp 解码（支持 webp，GDI+ 不支持）；输出行为与原 GDI+ 版一致
         using var img = SixLabors.ImageSharp.Image.Load<Rgba32>(source);
@@ -2204,7 +2204,7 @@ public static class Api
     }
 
     // 读取前缀裁切规则（settings cover_crop）：兼容旧数字格式（视为右对齐）与 {w,x} 对象格式
-    private static Dictionary<string, (double X, double W)> LoadCropRules(Db db)
+    internal static Dictionary<string, (double X, double W)> LoadCropRules(Db db)
     {
         var result = new Dictionary<string, (double, double)>();
         Dictionary<string, JsonElement> raw;
@@ -2236,7 +2236,7 @@ public static class Api
     }
 
     // 番号前缀规则：最长前缀优先，大小写不敏感；无匹配返回 null（走默认启发式）
-    private static (double X, double W)? PrefixCropFor(Db db, string? code)
+    internal static (double X, double W)? PrefixCropFor(Db db, string? code)
     {
         var c = (code ?? "").Trim().ToUpperInvariant();
         if (c.Length == 0) return null;
@@ -2252,7 +2252,7 @@ public static class Api
     }
 
     // 生效裁切：单片覆盖 > 前缀规则 > null（默认启发式）
-    private static (double X, double W)? EffectiveCrop(double? movieX, double? movieW, Db db, string? code)
+    internal static (double X, double W)? EffectiveCrop(double? movieX, double? movieW, Db db, string? code)
     {
         if (movieW is > 0 and <= 1)
             return (Math.Clamp(movieX ?? 1 - movieW.Value, 0, 1 - movieW.Value), movieW.Value);

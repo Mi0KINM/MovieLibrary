@@ -23,4 +23,8 @@
     <EmbeddedResource Include="wwwroot\**\*" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="MovieLibrary.Tests" />
+  </ItemGroup>
+
 </Project>
