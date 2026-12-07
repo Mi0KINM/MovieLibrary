@@ -517,6 +517,58 @@ public static class Api
             return Results.Ok(new { ok = true, count });
         });
 
+        app.MapGet("/api/actors/{name}", (string name) =>
+        {
+            using var conn = db.Open();
+            object? info = null;
+            using (var ic = conn.CreateCommand())
+            {
+                ic.CommandText = "SELECT birthday,height,bust,waist,hip,cup,review FROM actor_info WHERE name=$n";
+                ic.Parameters.AddWithValue("$n", name);
+                using var r = ic.ExecuteReader();
+                if (r.Read())
+                    info = new
+                    {
+                        birthday = r.GetString(0), height = r.GetString(1), bust = r.GetString(2),
+                        waist = r.GetString(3), hip = r.GetString(4), cup = r.GetString(5),
+                        review = r.GetString(6)
+                    };
+            }
+            var cat = "";
+            using (var cc = conn.CreateCommand())
+            {
+                cc.CommandText = "SELECT cat FROM actor_category WHERE name=$n";
+                cc.Parameters.AddWithValue("$n", name);
+                cat = cc.ExecuteScalar() as string ?? "";
+            }
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT m.* FROM movies m WHERE m.cast LIKE $like ORDER BY m.release_date DESC, m.id DESC";
+            cmd.Parameters.AddWithValue("$like", "%" + name + "%");
+            var movies = ReadMovies(conn, cmd);
+            return Results.Ok(new { name, cat, cover = GfriendsIndex.Lookup(name), info, movies });
+        });
+
+        app.MapPost("/api/actors/{name}/info", (string name, ActorInfoInput input) =>
+        {
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO actor_info(name,birthday,height,bust,waist,hip,cup,review)
+                VALUES($n,$b,$h,$bu,$w,$hp,$c,$rv)
+                ON CONFLICT(name) DO UPDATE SET birthday=$b,height=$h,bust=$bu,waist=$w,hip=$hp,cup=$c,review=$rv
+                """;
+            cmd.Parameters.AddWithValue("$n", name);
+            cmd.Parameters.AddWithValue("$b", input.Birthday ?? "");
+            cmd.Parameters.AddWithValue("$h", input.Height ?? "");
+            cmd.Parameters.AddWithValue("$bu", input.Bust ?? "");
+            cmd.Parameters.AddWithValue("$w", input.Waist ?? "");
+            cmd.Parameters.AddWithValue("$hp", input.Hip ?? "");
+            cmd.Parameters.AddWithValue("$c", input.Cup ?? "");
+            cmd.Parameters.AddWithValue("$rv", input.Review ?? "");
+            cmd.ExecuteNonQuery();
+            return Results.Ok(new { ok = true });
+        });
+
         app.MapPost("/api/movies/{id:int}/poster", async (int id, HttpRequest request) =>
         {
             using var conn = db.Open();

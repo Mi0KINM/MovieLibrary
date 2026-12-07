@@ -77,6 +77,16 @@ public sealed class Db
                 name TEXT PRIMARY KEY COLLATE NOCASE,
                 cat TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS actor_info(
+                name TEXT PRIMARY KEY COLLATE NOCASE,
+                birthday TEXT NOT NULL DEFAULT '',
+                height TEXT NOT NULL DEFAULT '',
+                bust TEXT NOT NULL DEFAULT '',
+                waist TEXT NOT NULL DEFAULT '',
+                hip TEXT NOT NULL DEFAULT '',
+                cup TEXT NOT NULL DEFAULT '',
+                review TEXT NOT NULL DEFAULT ''
+            );
             CREATE TABLE IF NOT EXISTS scrape_jobs(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 code TEXT NOT NULL,
@@ -170,6 +180,17 @@ public sealed class Db
             alter.CommandText = "ALTER TABLE attachments ADD COLUMN source_url TEXT NOT NULL DEFAULT ''";
             alter.ExecuteNonQuery();
         }
+        using var aiInfo = conn.CreateCommand();
+        aiInfo.CommandText = "PRAGMA table_info(actor_info)";
+        var aiCols = new HashSet<string>();
+        using (var r = aiInfo.ExecuteReader())
+            while (r.Read()) aiCols.Add(r.GetString(1));
+        if (!aiCols.Contains("review"))
+        {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE actor_info ADD COLUMN review TEXT NOT NULL DEFAULT ''";
+            alter.ExecuteNonQuery();
+        }
     }
 
     public SqliteConnection Open()
@@ -221,6 +242,8 @@ public record MovieCropInput(double? X, double? W);
 public record TagAddInput(string Tag);
 
 public record ActorCategoryInput(string Name, string Cat);
+
+public record ActorInfoInput(string? Name, string? Birthday, string? Height, string? Bust, string? Waist, string? Hip, string? Cup, string? Review);
 
 public record TagRuleDeleteInput(string? Source);
 

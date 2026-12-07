@@ -68,7 +68,7 @@ const app = createApp({
       filters: { q: '', tags: [], series: '', cast: '', label: '', minRate: 0, year: '', sort: 'added' },
       section: 'library',
       facetTab: 'tags',
-      actorTab: 'active', actorPage: 1, actorPageSize: 30, avatarLoading: false,
+      actorTab: 'active', actorPage: 1, actorPageSize: 30, avatarLoading: false, actorDetail: null, actorInfoEdit: null,
       facetFocus: '',
       tagPicker: { open: false, q: '' },
       tagMgr: { tab: 'tags', sel: [], editValue: '', mergeTarget: '', addTag: '', adding: false, groupBulk: '', qRename: null, qMerge: [], qDelete: [], qGroup: [], busy: false },
@@ -341,6 +341,38 @@ const app = createApp({
       } catch (e) { this.showToast(e.message); }
       this.avatarLoading = false;
     },
+    async openActor(name) {
+      try {
+        const d = await api('/api/actors/' + encodeURIComponent(name));
+        this.actorDetail = d;
+        this.actorInfoEdit = null;
+      } catch (e) { this.showToast(e.message); }
+    },
+    closeActorDetail() { this.actorDetail = null; this.actorInfoEdit = null; },
+    fmtHeight(s) {
+      const t = (s || '').trim();
+      return /^\d+(\.\d+)?$/.test(t) ? t + 'cm' : t;
+    },
+    actorAge(s) {
+      const m = /(\d{4})\D+(\d{1,2})\D+(\d{1,2})/.exec(s || '');
+      if (!m) return 0;
+      const now = new Date();
+      let age = now.getFullYear() - Number(m[1]);
+      if ((now.getMonth() + 1) * 100 + now.getDate() < Number(m[2]) * 100 + Number(m[3])) age--;
+      return age > 0 && age < 120 ? age : 0;
+    },
+    startEditInfo() {
+      const i = this.actorDetail.info || {};
+      this.actorInfoEdit = { birthday: i.birthday || '', height: i.height || '', bust: i.bust || '', waist: i.waist || '', hip: i.hip || '', cup: i.cup || '', review: i.review || '' };
+    },
+    async saveInfo() {
+      try {
+        await api('/api/actors/' + encodeURIComponent(this.actorDetail.name) + '/info', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(this.actorInfoEdit) });
+        this.actorDetail.info = { ...this.actorInfoEdit };
+        this.actorInfoEdit = null;
+        this.showToast('已保存');
+      } catch (e) { this.showToast(e.message); }
+    },
     reload() { this.loadMovies(true); },
     onSearch() {
       if (this.section === 'actors' || this.section === 'companies') { this.actorPage = 1; return; }
@@ -354,7 +386,7 @@ const app = createApp({
       this.actorPage = 1;
       if (this.section === 'library') this.reload();
     },
-    setSection(s) { this.section = s; if (s === 'tags') this.facetTab = 'tags'; if (s === 'actors') this.actorPage = 1; if (s === 'library') this.reload(); },
+    setSection(s) { this.section = s; if (s === 'tags') this.facetTab = 'tags'; if (s === 'actors') { this.actorPage = 1; this.actorDetail = null; this.actorInfoEdit = null; } if (s === 'library') this.reload(); },
     pickFacet(name) {
       this.filters.cast = name;
       this.section = 'library';

@@ -179,7 +179,7 @@
     </div>
     <div v-if="section!=='library'" class="facet-view" :class="{wide: section==='actors' || section==='tags' || section==='companies'}">
       <h3 v-if="section!=='tags' && section!=='actors'" class="facet-title">{{ facetTitle }}</h3>
-      <template v-if="section==='actors'">
+      <template v-if="section==='actors' && !actorDetail">
         <div class="facet-tabs">
           <button :class="{on: actorTab==='active'}" @click="setActorTab('active')">活跃 {{ actorCounts.active }}</button>
           <button :class="{on: actorTab==='retired'}" @click="setActorTab('retired')">引退 {{ actorCounts.retired }}</button>
@@ -187,7 +187,7 @@
           <button class="btn ghost small" style="margin-left:auto" @click="refreshAvatars" :disabled="avatarLoading">{{ avatarLoading ? '加载中…' : '刷新头像' }}</button>
         </div>
         <div class="actor-grid cols6">
-          <button class="actor-card" :class="{focus: facetFocus && facetFocus.includes(f.name)}" v-for="f in actorPaged" :key="f.name" @click="pickFacet(f.name)" title="点击按此演员筛选片库">
+          <button class="actor-card" :class="{focus: facetFocus && facetFocus.includes(f.name)}" v-for="f in actorPaged" :key="f.name" @click="openActor(f.name)" title="查看演员详情">
             <div class="actor-cover">
               <img v-if="f.cover" :src="f.cover" loading="lazy" :alt="f.name">
               <div v-else class="poster-ph actor-ph">{{ f.name }}</div>
@@ -204,6 +204,71 @@
           <span class="pager-info">第 {{ actorPage }} / {{ actorTotalPages }} 页 · 共 {{ actorFiltered.length }} 人</span>
           <button class="btn ghost small" :disabled="actorPage>=actorTotalPages" @click="goActorPage(actorPage+1)">下一页</button>
           <button class="btn ghost small" :disabled="actorPage>=actorTotalPages" @click="goActorPage(actorTotalPages)">末页</button>
+        </div>
+      </template>
+      <template v-if="section==='actors' && actorDetail">
+        <div class="ad-topbar"><button class="btn ghost small ad-back" @click="closeActorDetail" title="返回演员列表"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
+        <div class="ad-hero">
+          <div class="ad-avatar">
+            <img v-if="actorDetail.cover" :src="actorDetail.cover" :alt="actorDetail.name">
+            <div v-else class="poster-ph actor-ph">{{ actorDetail.name }}</div>
+          </div>
+          <div class="ad-info">
+            <div class="ad-panel">
+              <div class="ad-name-row">
+                <span class="ad-name">{{ actorDetail.name }}</span>
+                <span class="actor-cat" :class="actorDetail.cat || 'active'" style="position:static;opacity:1">{{ {active:'活跃', retired:'引退', trans:'人妖'}[actorDetail.cat || 'active'] }}</span>
+                <span class="ad-sub">共 {{ actorDetail.movies.length }} 部作品</span>
+                <span class="ad-actions" v-if="!actorInfoEdit">
+                  <button class="btn ghost small" @click="startEditInfo">编辑资料</button>
+                </span>
+              </div>
+              <div class="ad-body" v-if="actorDetail.info && !actorInfoEdit">
+                <div class="ad-left">
+                  <div class="ad-fields">
+                    <div class="ad-field" v-if="actorDetail.info.birthday"><span class="k">生日</span><span class="v">{{ actorDetail.info.birthday }}<template v-if="actorAge(actorDetail.info.birthday)">（{{ actorAge(actorDetail.info.birthday) }} 岁）</template></span></div>
+                    <div class="ad-field" v-if="actorDetail.info.height"><span class="k">身高</span><span class="v">{{ fmtHeight(actorDetail.info.height) }}</span></div>
+                    <div class="ad-field" v-if="actorDetail.info.cup"><span class="k">罩杯</span><span class="v">{{ actorDetail.info.cup }}</span></div>
+                    <div class="ad-field" v-if="actorDetail.info.bust || actorDetail.info.waist || actorDetail.info.hip"><span class="k">胸围/腰围/臀围</span><span class="v">{{ [actorDetail.info.bust, actorDetail.info.waist, actorDetail.info.hip].filter(Boolean).join(' / ') }}</span></div>
+                  </div>
+                </div>
+                <div class="ad-review" v-if="actorDetail.info.review"><span class="k">点评</span><p>{{ actorDetail.info.review }}</p></div>
+              </div>
+              <div class="ad-edit" v-if="actorInfoEdit">
+                <div class="ad-edit-grid">
+                  <label>生日<input v-model="actorInfoEdit.birthday" placeholder="1998-03-31"></label>
+                  <label>身高<input v-model="actorInfoEdit.height" placeholder="155cm"></label>
+                  <label>罩杯<input v-model="actorInfoEdit.cup" placeholder="B"></label>
+                  <label class="ad-three"><span>三围</span><span class="ad-three-inputs"><input v-model="actorInfoEdit.bust" placeholder="胸围"><input v-model="actorInfoEdit.waist" placeholder="腰围"><input v-model="actorInfoEdit.hip" placeholder="臀围"></span></label>
+                  <label class="wide">点评<textarea v-model="actorInfoEdit.review" rows="3" placeholder="写一下你对这位演员的点评"></textarea></label>
+                </div>
+                <div class="ad-edit-btns">
+                  <button class="btn small" @click="saveInfo">保存</button>
+                  <button class="btn ghost small" @click="actorInfoEdit=null">取消</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="ad-works">
+          <h4>作品 <span class="n">{{ actorDetail.movies.length }} 部</span></h4>
+          <div class="grid">
+            <article class="card" v-for="m in actorDetail.movies" :key="m.id" @click="openDetail(m)">
+              <div class="poster">
+                <img v-if="m.thumb || m.poster" :src="tsrc(m.thumb || m.poster)" loading="lazy" :alt="m.title">
+                <div v-else class="poster-ph" :style="{background: phColor(m)}">{{ m.title.charAt(0) }}</div>
+                <div class="card-rate" v-if="m.rating>0">{{ m.rating.toFixed(1) }}</div>
+                <div class="card-date" v-if="m.releaseDate" title="发行日期">{{ m.releaseDate }}</div>
+              </div>
+              <div class="card-info">
+                <div class="card-code" v-if="m.code">{{ m.code }}</div>
+                <h3 class="card-title">{{ m.title }}</h3>
+                <p class="card-meta">{{ m.cast || '—' }}</p>
+                <star-display :rating="m.rating"></star-display>
+              </div>
+            </article>
+          </div>
+          <p v-if="!actorDetail.movies.length" class="facet-empty">暂无作品</p>
         </div>
       </template>
       <div v-if="section==='companies'" class="actor-grid">
