@@ -22,6 +22,7 @@ internal static class Program
         var db = new Db(Path.Combine(dataDir, "movies.db"));
         Api.MigrateToMovieFolders(db, postersDir);
         Api.PurgeOrphanFiles(db, postersDir);
+        Api.RepairMissingActorAvatars(db, postersDir);
 
         // 固定回环端口保持 origin 稳定，使主题/视图偏好在重启后仍可读取；被占用时退回随机端口
         var app = Api.Build(db, postersDir, 8931);

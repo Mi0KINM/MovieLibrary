@@ -210,8 +210,13 @@
         <div class="ad-topbar"><button class="btn ghost small ad-back" @click="closeActorDetail" title="返回演员列表"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
         <div class="ad-hero">
           <div class="ad-avatar">
-            <img v-if="actorDetail.cover" :src="actorDetail.cover" :alt="actorDetail.name">
+            <img v-if="actorDetail.cover" :src="tsrc(actorDetail.cover)" :alt="actorDetail.name">
             <div v-else class="poster-ph actor-ph">{{ actorDetail.name }}</div>
+            <label class="ad-avatar-up" :class="{busy: actorAvatarUploading}" title="上传本地头像">
+              {{ actorAvatarUploading ? '…' : '换头像' }}
+              <input type="file" accept="image/*" hidden :disabled="actorAvatarUploading" @change="uploadActorAvatar">
+            </label>
+            <span v-if="isLocked('avatar')" class="ad-lock on" @click="toggleLock('avatar')" title="头像已锁定，点击解锁">锁</span>
           </div>
           <div class="ad-info">
             <div class="ad-panel">
@@ -221,15 +226,31 @@
                 <span class="ad-sub">共 {{ actorDetail.movies.length }} 部作品</span>
                 <span class="ad-actions" v-if="!actorInfoEdit">
                   <button class="btn ghost small" @click="startEditInfo">编辑资料</button>
+                  <button class="btn small" @click="actorScrapeRun(null)" :disabled="actorScrape.busy">{{ actorScrape.busy ? '刮削中…' : '刮削资料' }}</button>
                 </span>
+              </div>
+              <div class="ad-scrape-msg" v-if="actorScrape.msg && !actorScrape.showCandidates">{{ actorScrape.msg }}</div>
+              <div class="ad-candidates" v-if="actorScrape.showCandidates">
+                <div class="ad-cand-head">{{ actorScrape.msg }}<button class="btn ghost small" @click="cancelActorCandidates">取消</button></div>
+                <div class="ad-cand-list">
+                  <button class="ad-cand" v-for="c in actorScrape.candidates" :key="c.id" @click="actorScrapeRun(c.id)" :disabled="actorScrape.busy">
+                    <img v-if="c.imageUrl" :src="c.imageUrl" loading="lazy">
+                    <span v-else class="ad-cand-ph">{{ (c.name||'?').charAt(0) }}</span>
+                    <span class="ad-cand-info">
+                      <b>{{ c.name }}</b>
+                      <small>{{ [c.count ? c.count+'部' : '', c.birthday, c.height ? c.height+'cm' : '', c.cup, c.birthplace].filter(Boolean).join(' · ') || '无更多信息' }}</small>
+                    </span>
+                  </button>
+                </div>
               </div>
               <div class="ad-body" v-if="actorDetail.info && !actorInfoEdit">
                 <div class="ad-left">
                   <div class="ad-fields">
-                    <div class="ad-field" v-if="actorDetail.info.birthday"><span class="k">生日</span><span class="v">{{ actorDetail.info.birthday }}<template v-if="actorAge(actorDetail.info.birthday)">（{{ actorAge(actorDetail.info.birthday) }} 岁）</template></span></div>
-                    <div class="ad-field" v-if="actorDetail.info.height"><span class="k">身高</span><span class="v">{{ fmtHeight(actorDetail.info.height) }}</span></div>
-                    <div class="ad-field" v-if="actorDetail.info.cup"><span class="k">罩杯</span><span class="v">{{ actorDetail.info.cup }}</span></div>
-                    <div class="ad-field" v-if="actorDetail.info.bust || actorDetail.info.waist || actorDetail.info.hip"><span class="k">胸围/腰围/臀围</span><span class="v">{{ [actorDetail.info.bust, actorDetail.info.waist, actorDetail.info.hip].filter(Boolean).join(' / ') }}</span></div>
+                    <div class="ad-field" v-if="actorDetail.info.birthday"><span class="k">生日<i class="ad-lock" :class="{on:isLocked('birthday')}" @click="toggleLock('birthday')" title="点击切换锁定">锁</i></span><span class="v">{{ actorDetail.info.birthday }}<template v-if="actorAge(actorDetail.info.birthday)">（{{ actorAge(actorDetail.info.birthday) }} 岁）</template></span></div>
+                    <div class="ad-field" v-if="actorDetail.info.height"><span class="k">身高<i class="ad-lock" :class="{on:isLocked('height')}" @click="toggleLock('height')" title="点击切换锁定">锁</i></span><span class="v">{{ fmtHeight(actorDetail.info.height) }}</span></div>
+                    <div class="ad-field" v-if="actorDetail.info.cup"><span class="k">罩杯<i class="ad-lock" :class="{on:isLocked('cup')}" @click="toggleLock('cup')" title="点击切换锁定">锁</i></span><span class="v">{{ actorDetail.info.cup }}</span></div>
+                    <div class="ad-field" v-if="actorDetail.info.bust || actorDetail.info.waist || actorDetail.info.hip"><span class="k">胸围/腰围/臀围<i class="ad-lock" :class="{on:isLocked('bust')||isLocked('waist')||isLocked('hip')}" @click="toggleLock('bust');toggleLock('waist');toggleLock('hip')" title="点击切换锁定">锁</i></span><span class="v">{{ [actorDetail.info.bust, actorDetail.info.waist, actorDetail.info.hip].filter(Boolean).join(' / ') }}</span></div>
+                    <div class="ad-field" v-if="actorDetail.info.aliases && actorDetail.info.aliases.length"><span class="k">别名<i class="ad-lock" :class="{on:isLocked('aliases')}" @click="toggleLock('aliases')" title="点击切换锁定">锁</i></span><span class="v">{{ actorDetail.info.aliases.join('、') }}</span></div>
                   </div>
                 </div>
                 <div class="ad-review" v-if="actorDetail.info.review"><span class="k">点评</span><p>{{ actorDetail.info.review }}</p></div>
@@ -240,6 +261,7 @@
                   <label>身高<input v-model="actorInfoEdit.height" placeholder="155cm"></label>
                   <label>罩杯<input v-model="actorInfoEdit.cup" placeholder="B"></label>
                   <label class="ad-three"><span>三围</span><span class="ad-three-inputs"><input v-model="actorInfoEdit.bust" placeholder="胸围"><input v-model="actorInfoEdit.waist" placeholder="腰围"><input v-model="actorInfoEdit.hip" placeholder="臀围"></span></label>
+                  <label class="wide">别名<input v-model="actorInfoEdit.aliasesText" placeholder="多个别名用逗号分隔"></label>
                   <label class="wide">点评<textarea v-model="actorInfoEdit.review" rows="3" placeholder="写一下你对这位演员的点评"></textarea></label>
                 </div>
                 <div class="ad-edit-btns">

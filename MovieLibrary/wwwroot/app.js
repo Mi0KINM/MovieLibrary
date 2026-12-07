@@ -69,6 +69,7 @@ const app = createApp({
       section: 'library',
       facetTab: 'tags',
       actorTab: 'active', actorPage: 1, actorPageSize: 30, avatarLoading: false, actorDetail: null, actorInfoEdit: null,
+      actorScrape: { busy: false, msg: '', candidates: [], showCandidates: false }, actorAvatarUploading: false,
       facetFocus: '',
       tagPicker: { open: false, q: '' },
       tagMgr: { tab: 'tags', sel: [], editValue: '', mergeTarget: '', addTag: '', adding: false, groupBulk: '', qRename: null, qMerge: [], qDelete: [], qGroup: [], busy: false },
@@ -346,9 +347,11 @@ const app = createApp({
         const d = await api('/api/actors/' + encodeURIComponent(name));
         this.actorDetail = d;
         this.actorInfoEdit = null;
+        this.actorScrape = { busy: false, msg: '', candidates: [], showCandidates: false };
       } catch (e) { this.showToast(e.message); }
     },
-    closeActorDetail() { this.actorDetail = null; this.actorInfoEdit = null; },
+    closeActorDetail() { this.actorDetail = null; this.actorInfoEdit = null; this.actorScrape = { busy: false, msg: '', candidates: [], showCandidates: false }; },
+    isLocked(field) { return (this.actorDetail && this.actorDetail.lockedFields || []).includes(field); },
     fmtHeight(s) {
       const t = (s || '').trim();
       return /^\d+(\.\d+)?$/.test(t) ? t + 'cm' : t;
@@ -363,15 +366,75 @@ const app = createApp({
     },
     startEditInfo() {
       const i = this.actorDetail.info || {};
-      this.actorInfoEdit = { birthday: i.birthday || '', height: i.height || '', bust: i.bust || '', waist: i.waist || '', hip: i.hip || '', cup: i.cup || '', review: i.review || '' };
+      this.actorInfoEdit = {
+        birthday: i.birthday || '', height: i.height || '', bust: i.bust || '', waist: i.waist || '',
+        hip: i.hip || '', cup: i.cup || '', review: i.review || '',
+        aliasesText: (i.aliases || []).join(', ')
+      };
     },
     async saveInfo() {
       try {
-        await api('/api/actors/' + encodeURIComponent(this.actorDetail.name) + '/info', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(this.actorInfoEdit) });
-        this.actorDetail.info = { ...this.actorInfoEdit };
+        const e = this.actorInfoEdit;
+        const body = {
+          birthday: e.birthday, height: e.height, bust: e.bust, waist: e.waist, hip: e.hip,
+          cup: e.cup, review: e.review,
+          aliases: (e.aliasesText || '').split(/[,，、;；]/).map(x => x.trim()).filter(Boolean)
+        };
+        const r = await api('/api/actors/' + encodeURIComponent(this.actorDetail.name) + '/info', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        this.actorDetail.info = { ...this.actorDetail.info, ...body, aliases: body.aliases };
+        if (r && r.lockedFields) this.actorDetail.lockedFields = r.lockedFields;
         this.actorInfoEdit = null;
-        this.showToast('已保存');
+        this.showToast('已保存（改动字段已自动加锁）');
       } catch (e) { this.showToast(e.message); }
+    },
+    async toggleLock(field) {
+      if (!this.actorDetail) return;
+      const cur = new Set(this.actorDetail.lockedFields || []);
+      if (cur.has(field)) cur.delete(field); else cur.add(field);
+      try {
+        const r = await api('/api/actors/' + encodeURIComponent(this.actorDetail.name) + '/locks', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fields: [...cur] }) });
+        this.actorDetail.lockedFields = r.lockedFields;
+      } catch (e) { this.showToast(e.message); }
+    },
+    async actorScrapeRun(amaneId) {
+      if (this.actorScrape.busy) return;
+      this.actorScrape.busy = true;
+      this.actorScrape.msg = '';
+      this.actorScrape.showCandidates = false;
+      try {
+        const r = await api('/api/actors/' + encodeURIComponent(this.actorDetail.name) + '/scrape', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ amaneId: amaneId || null }) });
+        if (r.needChoice && r.candidates) {
+          this.actorScrape.candidates = r.candidates;
+          this.actorScrape.showCandidates = true;
+          this.actorScrape.msg = r.message || '';
+        } else if (r.ok) {
+          this.actorScrape.msg = r.message || '刮削完成';
+          this.thumbVer = Date.now();
+          await this.openActor(this.actorDetail.name);
+          await this.loadMeta();
+        } else {
+          this.actorScrape.msg = r.message || '刮削失败';
+        }
+      } catch (e) { this.actorScrape.msg = e.message; }
+      this.actorScrape.busy = false;
+    },
+    cancelActorCandidates() { this.actorScrape.showCandidates = false; this.actorScrape.candidates = []; },
+    async uploadActorAvatar(ev) {
+      const f = ev.target.files && ev.target.files[0];
+      ev.target.value = '';
+      if (!f) return;
+      this.actorAvatarUploading = true;
+      try {
+        const fd = new FormData();
+        fd.append('file', f);
+        const r = await api('/api/actors/' + encodeURIComponent(this.actorDetail.name) + '/avatar', { method: 'POST', body: fd });
+        if (r && r.lockedFields) this.actorDetail.lockedFields = r.lockedFields;
+        this.thumbVer = Date.now();
+        await this.openActor(this.actorDetail.name);
+        await this.loadMeta();
+        this.showToast('头像已上传');
+      } catch (e) { this.showToast(e.message); }
+      this.actorAvatarUploading = false;
     },
     reload() { this.loadMovies(true); },
     onSearch() {

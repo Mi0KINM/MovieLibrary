@@ -85,7 +85,16 @@ public sealed class Db
                 waist TEXT NOT NULL DEFAULT '',
                 hip TEXT NOT NULL DEFAULT '',
                 cup TEXT NOT NULL DEFAULT '',
-                review TEXT NOT NULL DEFAULT ''
+                review TEXT NOT NULL DEFAULT '',
+                aliases TEXT NOT NULL DEFAULT '',
+                avatar TEXT NOT NULL DEFAULT '',
+                gender TEXT NOT NULL DEFAULT '',
+                birthplace TEXT NOT NULL DEFAULT '',
+                overview TEXT NOT NULL DEFAULT '',
+                provider_ids TEXT NOT NULL DEFAULT '',
+                source_urls TEXT NOT NULL DEFAULT '',
+                amane_id INTEGER,
+                locked_fields TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS scrape_jobs(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -185,10 +194,17 @@ public sealed class Db
         var aiCols = new HashSet<string>();
         using (var r = aiInfo.ExecuteReader())
             while (r.Read()) aiCols.Add(r.GetString(1));
-        if (!aiCols.Contains("review"))
+        foreach (var name in new[] { "review", "aliases", "avatar", "gender", "birthplace", "overview", "provider_ids", "source_urls", "locked_fields" })
+            if (!aiCols.Contains(name))
+            {
+                using var alter = conn.CreateCommand();
+                alter.CommandText = $"ALTER TABLE actor_info ADD COLUMN {name} TEXT NOT NULL DEFAULT ''";
+                alter.ExecuteNonQuery();
+            }
+        if (!aiCols.Contains("amane_id"))
         {
             using var alter = conn.CreateCommand();
-            alter.CommandText = "ALTER TABLE actor_info ADD COLUMN review TEXT NOT NULL DEFAULT ''";
+            alter.CommandText = "ALTER TABLE actor_info ADD COLUMN amane_id INTEGER";
             alter.ExecuteNonQuery();
         }
     }
@@ -243,7 +259,11 @@ public record TagAddInput(string Tag);
 
 public record ActorCategoryInput(string Name, string Cat);
 
-public record ActorInfoInput(string? Name, string? Birthday, string? Height, string? Bust, string? Waist, string? Hip, string? Cup, string? Review);
+public record ActorInfoInput(string? Name, string? Birthday, string? Height, string? Bust, string? Waist, string? Hip, string? Cup, string? Review, string?[]? Aliases, string? Gender, string? Birthplace, string? Overview);
+
+public record ActorLocksInput(string?[]? Fields);
+
+public record ActorScrapeInput(int? AmaneId);
 
 public record TagRuleDeleteInput(string? Source);
 

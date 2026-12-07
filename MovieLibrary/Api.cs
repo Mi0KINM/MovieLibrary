@@ -197,6 +197,7 @@ public static class Api
 
         app.MapGet("/api/meta", () =>
         {
+            KickAvatarBatchDebounced(db); // 打开演员墙/首页时，去抖触发后台头像本地化
             var ver = Interlocked.Read(ref _metaVersion);
             var cached = Volatile.Read(ref _metaCache);
             if (cached is not null && cached.Ver == ver) return Results.Ok(cached.Payload);
@@ -244,8 +245,24 @@ public static class Api
             cmd.CommandText = "SELECT name, cat FROM actor_category";
             using (var r = cmd.ExecuteReader())
                 while (r.Read()) actorCats[r.GetString(0)] = r.GetString(1);
+            var actorAvatars = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            cmd.CommandText = "SELECT name, avatar FROM actor_info WHERE avatar <> ''";
+            using (var r = cmd.ExecuteReader())
+                while (r.Read()) actorAvatars[r.GetString(0)] = r.GetString(1);
             var actors = actorAgg.OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key, StringComparer.Ordinal)
-                .Select(kv => (object)new { name = kv.Key, count = kv.Value, cover = GfriendsIndex.Lookup(kv.Key), cat = actorCats.GetValueOrDefault(kv.Key, "") }).ToList();
+                .Select(kv =>
+                {
+                    var local = LocalAvatarOrEmpty(actorAvatars.GetValueOrDefault(kv.Key, ""));
+                    var gf = GfriendsIndex.Lookup(kv.Key);
+                    return (object)new
+                    {
+                        name = kv.Key,
+                        count = kv.Value,
+                        avatar = local,
+                        cover = local.Length > 0 ? local : gf,
+                        cat = actorCats.GetValueOrDefault(kv.Key, "")
+                    };
+                }).ToList();
             cmd.CommandText = "SELECT COUNT(*), COALESCE(AVG(NULLIF(rating,0)),0) FROM movies";
             long total = 0; double avg = 0;
             using (var r = cmd.ExecuteReader())
@@ -520,20 +537,7 @@ public static class Api
         app.MapGet("/api/actors/{name}", (string name) =>
         {
             using var conn = db.Open();
-            object? info = null;
-            using (var ic = conn.CreateCommand())
-            {
-                ic.CommandText = "SELECT birthday,height,bust,waist,hip,cup,review FROM actor_info WHERE name=$n";
-                ic.Parameters.AddWithValue("$n", name);
-                using var r = ic.ExecuteReader();
-                if (r.Read())
-                    info = new
-                    {
-                        birthday = r.GetString(0), height = r.GetString(1), bust = r.GetString(2),
-                        waist = r.GetString(3), hip = r.GetString(4), cup = r.GetString(5),
-                        review = r.GetString(6)
-                    };
-            }
+            var row = ReadActorInfoRow(conn, name);
             var cat = "";
             using (var cc = conn.CreateCommand())
             {
@@ -545,28 +549,160 @@ public static class Api
             cmd.CommandText = "SELECT m.* FROM movies m WHERE m.cast LIKE $like ORDER BY m.release_date DESC, m.id DESC";
             cmd.Parameters.AddWithValue("$like", "%" + name + "%");
             var movies = ReadMovies(conn, cmd);
-            return Results.Ok(new { name, cat, cover = GfriendsIndex.Lookup(name), info, movies });
+            var gf = GfriendsIndex.Lookup(name) ?? "";
+            var localAv = LocalAvatarOrEmpty(row.Avatar);
+            var cover = localAv.Length > 0 ? localAv : gf;
+            // 本地头像缺失（含文件被删）且有热链时，后台静默下载落本地（不打扰本次响应）
+            if (localAv.Length == 0 && gf.Length > 0) KickAvatarLocalize(db, name);
+            object? info = row.Exists ? new
+            {
+                birthday = row.Birthday, height = row.Height, bust = row.Bust, waist = row.Waist,
+                hip = row.Hip, cup = row.Cup, review = row.Review, aliases = row.Aliases,
+                gender = row.Gender, birthplace = row.Birthplace, overview = row.Overview,
+                amaneId = row.AmaneId, providerIds = JsonObj(row.ProviderIds), sourceUrls = JsonObj(row.SourceUrls)
+            } : null;
+            return Results.Ok(new { name, cat, cover, avatar = localAv, gfriends = gf, lockedFields = row.LockedFields, info, movies });
         });
 
         app.MapPost("/api/actors/{name}/info", (string name, ActorInfoInput input) =>
         {
             using var conn = db.Open();
+            var old = ReadActorInfoRow(conn, name);
+            var locked = new HashSet<string>(old.LockedFields, StringComparer.Ordinal);
+            void Lock(string field, string? nv, string ov) { if (nv is not null && nv != ov) locked.Add(field); }
+            Lock("birthday", input.Birthday, old.Birthday);
+            Lock("height", input.Height, old.Height);
+            Lock("bust", input.Bust, old.Bust);
+            Lock("waist", input.Waist, old.Waist);
+            Lock("hip", input.Hip, old.Hip);
+            Lock("cup", input.Cup, old.Cup);
+            Lock("gender", input.Gender, old.Gender);
+            Lock("birthplace", input.Birthplace, old.Birthplace);
+            Lock("overview", input.Overview, old.Overview);
+            var aliasJson = input.Aliases is null ? null : JsonSerializer.Serialize(input.Aliases);
+            if (aliasJson is not null && aliasJson != JsonSerializer.Serialize(old.Aliases)) locked.Add("aliases");
+
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
-                INSERT INTO actor_info(name,birthday,height,bust,waist,hip,cup,review)
-                VALUES($n,$b,$h,$bu,$w,$hp,$c,$rv)
-                ON CONFLICT(name) DO UPDATE SET birthday=$b,height=$h,bust=$bu,waist=$w,hip=$hp,cup=$c,review=$rv
+                INSERT INTO actor_info(name,birthday,height,bust,waist,hip,cup,review,aliases,gender,birthplace,overview,locked_fields)
+                VALUES($n,$b,$h,$bu,$w,$hp,$c,$rv,$al,$g,$bp,$ov,$lk)
+                ON CONFLICT(name) DO UPDATE SET birthday=$b,height=$h,bust=$bu,waist=$w,hip=$hp,cup=$c,review=$rv,aliases=$al,gender=$g,birthplace=$bp,overview=$ov,locked_fields=$lk
                 """;
             cmd.Parameters.AddWithValue("$n", name);
-            cmd.Parameters.AddWithValue("$b", input.Birthday ?? "");
-            cmd.Parameters.AddWithValue("$h", input.Height ?? "");
-            cmd.Parameters.AddWithValue("$bu", input.Bust ?? "");
-            cmd.Parameters.AddWithValue("$w", input.Waist ?? "");
-            cmd.Parameters.AddWithValue("$hp", input.Hip ?? "");
-            cmd.Parameters.AddWithValue("$c", input.Cup ?? "");
-            cmd.Parameters.AddWithValue("$rv", input.Review ?? "");
+            cmd.Parameters.AddWithValue("$b", input.Birthday ?? old.Birthday);
+            cmd.Parameters.AddWithValue("$h", input.Height ?? old.Height);
+            cmd.Parameters.AddWithValue("$bu", input.Bust ?? old.Bust);
+            cmd.Parameters.AddWithValue("$w", input.Waist ?? old.Waist);
+            cmd.Parameters.AddWithValue("$hp", input.Hip ?? old.Hip);
+            cmd.Parameters.AddWithValue("$c", input.Cup ?? old.Cup);
+            cmd.Parameters.AddWithValue("$rv", input.Review ?? old.Review);
+            cmd.Parameters.AddWithValue("$al", aliasJson ?? JsonSerializer.Serialize(old.Aliases));
+            cmd.Parameters.AddWithValue("$g", input.Gender ?? old.Gender);
+            cmd.Parameters.AddWithValue("$bp", input.Birthplace ?? old.Birthplace);
+            cmd.Parameters.AddWithValue("$ov", input.Overview ?? old.Overview);
+            cmd.Parameters.AddWithValue("$lk", JsonSerializer.Serialize(locked.ToArray()));
             cmd.ExecuteNonQuery();
-            return Results.Ok(new { ok = true });
+            return Results.Ok(new { ok = true, lockedFields = locked.ToArray() });
+        });
+
+        app.MapPost("/api/actors/{name}/locks", (string name, ActorLocksInput input) =>
+        {
+            var fields = (input.Fields ?? []).Where(f => f is not null && ActorLockableFields.Contains(f)).Select(f => f!).Distinct().ToArray();
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO actor_info(name,locked_fields) VALUES($n,$lk)
+                ON CONFLICT(name) DO UPDATE SET locked_fields=$lk
+                """;
+            cmd.Parameters.AddWithValue("$n", name);
+            cmd.Parameters.AddWithValue("$lk", JsonSerializer.Serialize(fields));
+            cmd.ExecuteNonQuery();
+            return Results.Ok(new { ok = true, lockedFields = fields });
+        });
+
+        app.MapPost("/api/actors/{name}/avatar", async (string name, HttpRequest request) =>
+        {
+            if (!request.HasFormContentType) return Results.BadRequest("需要 multipart 表单");
+            var form = await request.ReadFormAsync();
+            var file = form.Files.FirstOrDefault();
+            if (file is null || file.Length == 0) return Results.BadRequest("缺少文件");
+            if (file.Length > 20 * 1024 * 1024) return Results.BadRequest("图片不能超过 20MB");
+            var ext = Path.GetExtension(file.FileName).ToLowerInvariant();
+            if (ext is not (".jpg" or ".jpeg" or ".png" or ".webp" or ".gif" or ".bmp")) return Results.BadRequest("不支持的图片格式");
+            var dirName = SafeActorDirName(name);
+            var dir = Path.Combine(postersDir, "actors", dirName);
+            Directory.CreateDirectory(dir);
+            var fname = $"avatar_{DateTimeOffset.Now.ToUnixTimeMilliseconds()}{ext}";
+            await using (var fs = File.Create(Path.Combine(dir, fname)))
+                await file.CopyToAsync(fs);
+            var url = $"/posters/actors/{dirName}/{fname}";
+            using var conn = db.Open();
+            var old = ReadActorInfoRow(conn, name);
+            if (old.Avatar.StartsWith("/posters/actors/"))
+            { var p = PosterPathFromUrl(old.Avatar); if (p is not null) try { File.Delete(p); } catch { } }
+            var locked = new HashSet<string>(old.LockedFields, StringComparer.Ordinal);
+            locked.Add("avatar");
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO actor_info(name,avatar,locked_fields) VALUES($n,$a,$lk)
+                ON CONFLICT(name) DO UPDATE SET avatar=$a,locked_fields=$lk
+                """;
+            cmd.Parameters.AddWithValue("$n", name);
+            cmd.Parameters.AddWithValue("$a", url);
+            cmd.Parameters.AddWithValue("$lk", JsonSerializer.Serialize(locked.ToArray()));
+            cmd.ExecuteNonQuery();
+            return Results.Ok(new { ok = true, avatar = url, lockedFields = locked.ToArray() });
+        }).DisableAntiforgery();
+
+        app.MapPost("/api/actors/{name}/scrape", async (string name, ActorScrapeInput input) =>
+        {
+            var baseU = AmaneBase(db);
+            var token = AmaneToken(db);
+            var notReady = await EnsureAmaneRunningAsync(db);
+            if (notReady is not null) return Results.Ok(new { ok = false, message = notReady });
+
+            int actorId;
+            if (input.AmaneId is > 0)
+            {
+                actorId = input.AmaneId.Value;
+            }
+            else
+            {
+                var (items, err) = await AmaneActorSearch(baseU, token, name);
+                if (err is not null) return Results.Ok(new { ok = false, message = err });
+                if (items.Count == 0)
+                    return Results.Ok(new { ok = false, message = "Amane 未找到该演员。请先用 Amane 刮削其任一影片，使演员进入 Amane 库后再试。" });
+                if (items.Count > 1)
+                {
+                    var candidates = items.Select(e => new
+                    {
+                        id = e.TryGetProperty("id", out var i) && i.ValueKind == JsonValueKind.Number ? i.GetInt32() : 0,
+                        name = GetStr(e, "name") ?? "",
+                        count = e.TryGetProperty("count", out var c) && c.ValueKind == JsonValueKind.Number ? c.GetInt32() : 0,
+                        birthday = GetStr(e, "birthday") ?? "",
+                        height = GetStr(e, "height") ?? "",
+                        cup = GetStr(e, "cup") ?? "",
+                        birthplace = GetStr(e, "birthplace") ?? "",
+                        imageUrl = AmaneStrings(e, "image_urls").FirstOrDefault(s => s.Length > 0) ?? ""
+                    }).Where(c => c.id > 0).ToList();
+                    return Results.Ok(new { ok = false, needChoice = true, candidates, message = $"Amane 找到 {candidates.Count} 位同名演员，请选择" });
+                }
+                actorId = items[0].TryGetProperty("id", out var id0) && id0.ValueKind == JsonValueKind.Number ? id0.GetInt32() : 0;
+                if (actorId == 0) return Results.Ok(new { ok = false, message = "Amane 候选缺少 id" });
+            }
+
+            var scrapeErr = await AmaneActorScrapeAndWait(baseU, token, actorId);
+            if (scrapeErr is not null) return Results.Ok(new { ok = false, message = scrapeErr });
+            var (actor, detailErr) = await AmaneActorDetail(baseU, token, actorId);
+            if (detailErr is not null) return Results.Ok(new { ok = false, message = detailErr });
+
+            byte[]? avatarBytes = null; var avatarExt = ".jpg";
+            var imgUrls = AmaneStrings(actor, "image_urls");
+            if (imgUrls.Length > 0) (avatarBytes, avatarExt) = await AmaneActorAvatarBytes(baseU, token, imgUrls[0]);
+
+            var (updated, lockedSkipped, avatarUrl) = ApplyAmaneActor(db, name, actor, avatarBytes, avatarExt);
+            var msg = $"已刮削，更新 {updated.Count} 个字段" + (lockedSkipped.Count > 0 ? $"；{lockedSkipped.Count} 个已锁字段保留原值" : "");
+            return Results.Ok(new { ok = true, amaneId = actorId, updated, lockedSkipped, avatar = avatarUrl, message = msg });
         });
 
         app.MapPost("/api/movies/{id:int}/poster", async (int id, HttpRequest request) =>
@@ -1015,6 +1151,7 @@ public static class Api
             return Results.Ok(new { added });
         });
 
+        StartAvatarLocalization(db);
         return app;
     }
 
@@ -1931,6 +2068,378 @@ public static class Api
     private static string[] SplitActors(string s) =>
         s.Split(ActorSep, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
+    private static readonly string[] ActorLockableFields =
+        { "birthday", "height", "bust", "waist", "hip", "cup", "aliases", "gender", "birthplace", "overview", "avatar" };
+
+    private sealed record ActorInfoRow(
+        bool Exists, string Birthday, string Height, string Bust, string Waist, string Hip, string Cup,
+        string Review, string[] Aliases, string Avatar, string Gender, string Birthplace, string Overview,
+        string ProviderIds, string SourceUrls, int? AmaneId, string[] LockedFields);
+
+    private static ActorInfoRow ReadActorInfoRow(SqliteConnection conn, string name)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT birthday,height,bust,waist,hip,cup,review,aliases,avatar,gender,birthplace,overview,provider_ids,source_urls,amane_id,locked_fields FROM actor_info WHERE name=$n";
+        cmd.Parameters.AddWithValue("$n", name);
+        using var r = cmd.ExecuteReader();
+        if (!r.Read())
+            return new ActorInfoRow(false, "", "", "", "", "", "", "", [], "", "", "", "", "{}", "{}", null, []);
+        string S(int i) => r.IsDBNull(i) ? "" : r.GetString(i);
+        var prov = S(12); if (prov.Length == 0) prov = "{}";
+        var src = S(13); if (src.Length == 0) src = "{}";
+        int? amaneId = r.IsDBNull(14) ? null : (int?)r.GetInt64(14);
+        return new ActorInfoRow(true, S(0), S(1), S(2), S(3), S(4), S(5), S(6),
+            JsonStrArr(S(7)), S(8), S(9), S(10), S(11), prov, src, amaneId, JsonStrArr(S(15)));
+    }
+
+    private static string[] JsonStrArr(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return [];
+        try { return JsonSerializer.Deserialize<string[]>(json) ?? []; }
+        catch { return []; }
+    }
+
+    private static object JsonObj(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return new Dictionary<string, string>();
+        try { return JsonSerializer.Deserialize<Dictionary<string, string>>(json) ?? new Dictionary<string, string>(); }
+        catch { return new Dictionary<string, string>(); }
+    }
+
+    private static string SafeActorDirName(string name)
+    {
+        var sb = new StringBuilder();
+        foreach (var ch in name)
+            sb.Append(ch == ' ' || Path.GetInvalidFileNameChars().Contains(ch) ? '_' : ch);
+        var s = sb.ToString().Trim('_');
+        return s.Length == 0 ? "unknown" : s;
+    }
+
+    private static async Task<(byte[] bytes, string ext)> DownloadRemoteImage(string url)
+    {
+        try
+        {
+            using var resp = await Http.GetAsync(url);
+            if (!resp.IsSuccessStatusCode) return ([], ".jpg");
+            var bytes = await resp.Content.ReadAsByteArrayAsync();
+            return bytes.Length == 0 ? ([], ".jpg") : (bytes, ExtFromBytes(bytes));
+        }
+        catch { return ([], ".jpg"); }
+    }
+
+    // ===== 演员头像自动本地化：缺失才从 Gfriends 静默下载到本地，失败回退热链，不打扰用户 =====
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _avatarInFlight = new(StringComparer.OrdinalIgnoreCase);
+    private static long _lastAvatarBatchTicks;
+
+    // 单个演员：详情页加载时触发，去重后后台下载
+    private static void KickAvatarLocalize(Db db, string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return;
+        if (!_avatarInFlight.TryAdd(name, 0)) return; // 已在下载/排队
+        _ = Task.Run(async () =>
+        {
+            try { await LocalizeOneAsync(db, name); }
+            catch { }
+            finally { _avatarInFlight.TryRemove(name, out _); }
+        });
+    }
+
+    // 下载并落库；avatar 已有值（含用户上传）时绝不覆盖。成功返回 true 并失效 meta 缓存
+    private static async Task<bool> LocalizeOneAsync(Db db, string name)
+    {
+        var url = GfriendsIndex.Lookup(name);
+        if (string.IsNullOrEmpty(url)) return false;
+        var (bytes, ext) = await DownloadRemoteImage(url);
+        if (bytes.Length == 0) return false;
+        var dirName = SafeActorDirName(name);
+        var dir = Path.Combine(PostersDirStatic, "actors", dirName);
+        Directory.CreateDirectory(dir);
+        var fname = $"avatar_{DateTimeOffset.Now.ToUnixTimeMilliseconds()}{ext}";
+        await File.WriteAllBytesAsync(Path.Combine(dir, fname), bytes);
+        var av = $"/posters/actors/{dirName}/{fname}";
+        int changed;
+        using (var conn = db.Open())
+        using (var cmd = conn.CreateCommand())
+        {
+            // 仅在 avatar 为空时写入，避免竞态覆盖用户上传/已本地化的头像
+            cmd.CommandText = """
+                INSERT INTO actor_info(name,avatar) VALUES($n,$a)
+                ON CONFLICT(name) DO UPDATE SET avatar=CASE WHEN avatar='' THEN $a ELSE avatar END
+                """;
+            cmd.Parameters.AddWithValue("$n", name);
+            cmd.Parameters.AddWithValue("$a", av);
+            changed = cmd.ExecuteNonQuery();
+        }
+        if (changed > 0) BumpMeta();
+        return true;
+    }
+
+    private static List<string> AllActorNames(Db db)
+    {
+        var names = new List<string>();
+        using var conn = db.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT m.cast FROM movies m WHERE m.cast <> ''";
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+            foreach (var part in r.GetString(0).Split('/', '、', ',', '，', ' '))
+            { var n = part.Trim(); if (n.Length > 0 && seen.Add(n)) names.Add(n); }
+        return names;
+    }
+
+    private static HashSet<string> ActorsWithLocalAvatar(Db db)
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using var conn = db.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT name FROM actor_info WHERE avatar <> ''";
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) set.Add(r.GetString(0));
+        return set;
+    }
+
+    // 分批同步存量/新增：取缺失本地头像且 Gfriends 有图的前 batch 个，低并发+间隔慢慢下
+    private static async Task<(int downloaded, int failed)> LocalizeAvatarBatchAsync(Db db, int batch, int concurrency, int delayMs)
+    {
+        var have = ActorsWithLocalAvatar(db);
+        var targets = new List<string>();
+        foreach (var n in AllActorNames(db))
+        {
+            if (targets.Count >= batch) break;
+            if (have.Contains(n) || _avatarInFlight.ContainsKey(n)) continue;
+            if (!string.IsNullOrEmpty(GfriendsIndex.Lookup(n))) targets.Add(n);
+        }
+        if (targets.Count == 0) return (0, 0);
+        int downloaded = 0, failed = 0;
+        using var sem = new SemaphoreSlim(concurrency);
+        var tasks = targets.Select(async name =>
+        {
+            await sem.WaitAsync();
+            if (!_avatarInFlight.TryAdd(name, 0)) { sem.Release(); return; }
+            try
+            {
+                if (delayMs > 0) await Task.Delay(delayMs);
+                if (await LocalizeOneAsync(db, name)) Interlocked.Increment(ref downloaded);
+                else Interlocked.Increment(ref failed);
+            }
+            catch { Interlocked.Increment(ref failed); }
+            finally { _avatarInFlight.TryRemove(name, out _); sem.Release(); }
+        });
+        await Task.WhenAll(tasks);
+        return (downloaded, failed);
+    }
+
+    // 打开列表/首页时去抖触发一批（2 分钟最多一次），避免频繁 meta 请求反复扫描
+    private static void KickAvatarBatchDebounced(Db db)
+    {
+        var now = DateTime.UtcNow.Ticks;
+        var last = Interlocked.Read(ref _lastAvatarBatchTicks);
+        if (now - last < TimeSpan.TicksPerMinute * 2) return;
+        if (Interlocked.CompareExchange(ref _lastAvatarBatchTicks, now, last) != last) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (!GfriendsIndex.CacheExists) await GfriendsIndex.RefreshAsync();
+                await LocalizeAvatarBatchAsync(db, 30, 4, 150);
+            }
+            catch { }
+        });
+    }
+
+    // 常驻后台：启动后延迟首扫，之后每 6 小时慢慢补齐历史存量与新增演员
+    internal static void StartAvatarLocalization(Db db)
+    {
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(20));
+            while (true)
+            {
+                try
+                {
+                    if (!GfriendsIndex.CacheExists) await GfriendsIndex.RefreshAsync();
+                    await LocalizeAvatarBatchAsync(db, 60, 4, 200);
+                }
+                catch { }
+                await Task.Delay(TimeSpan.FromHours(6));
+            }
+        });
+    }
+
+    private static async Task<(List<JsonElement> items, string? err)> AmaneActorSearch(string baseU, string token, string name)
+    {
+        try
+        {
+            var url = $"{baseU}/api/actors?search={Uri.EscapeDataString(name)}&limit=20";
+            using var req = AmaneRequest(HttpMethod.Get, url, token);
+            using var resp = await Http.SendAsync(req);
+            if (resp.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                return ([], "Amane token 不正确（401/403），请在刮削设置中检查");
+            if (!resp.IsSuccessStatusCode) return ([], $"Amane 返回 {(int)resp.StatusCode}");
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            var root = doc.RootElement;
+            var arr = root.ValueKind == JsonValueKind.Object && root.TryGetProperty("items", out var it) ? it : root;
+            var items = new List<JsonElement>();
+            if (arr.ValueKind == JsonValueKind.Array)
+                foreach (var e in arr.EnumerateArray()) items.Add(e.Clone());
+            // 精确同名优先：只保留 name 完全相等的候选
+            var exact = items.Where(e => string.Equals(GetStr(e, "name") ?? "", name, StringComparison.OrdinalIgnoreCase)).ToList();
+            return (exact.Count > 0 ? exact : items, null);
+        }
+        catch (Exception ex) { return ([], "无法连接 Amane：" + RootMsg(ex)); }
+    }
+
+    private static async Task<string?> AmaneActorScrapeAndWait(string baseU, string token, int actorId)
+    {
+        try
+        {
+            using var createReq = AmaneRequest(HttpMethod.Post, baseU + "/api/tasks/batch/submit", token,
+                JsonSerializer.Serialize(new { submissions = new[] { new { type = "actor_scrape", actor_id = actorId } } }));
+            using var createResp = await Http.SendAsync(createReq);
+            if (!createResp.IsSuccessStatusCode) return $"提交演员刮削任务失败（{(int)createResp.StatusCode}）";
+            using var createDoc = JsonDocument.Parse(await createResp.Content.ReadAsStringAsync());
+            string taskId = "";
+            if (createDoc.RootElement.TryGetProperty("task_ids", out var tids) && tids.ValueKind == JsonValueKind.Array)
+            {
+                var first = tids.EnumerateArray().FirstOrDefault();
+                if (first.ValueKind == JsonValueKind.Number) taskId = first.GetInt32().ToString();
+                else if (first.ValueKind == JsonValueKind.String) taskId = first.GetString() ?? "";
+            }
+            if (taskId.Length == 0) return "Amane 未返回任务 ID";
+            var deadline = DateTime.UtcNow.AddSeconds(180);
+            while (true)
+            {
+                await Task.Delay(1200);
+                using var tReq = AmaneRequest(HttpMethod.Get, $"{baseU}/api/tasks/{Uri.EscapeDataString(taskId)}", token);
+                using var tResp = await Http.SendAsync(tReq);
+                if (!tResp.IsSuccessStatusCode) continue;
+                using var tDoc = JsonDocument.Parse(await tResp.Content.ReadAsStringAsync());
+                var status = GetStr(tDoc.RootElement, "status") ?? "";
+                if (status is "done" or "completed" or "success") return null;
+                if (status is "failed" or "error" or "cancelled")
+                {
+                    var err = GetStr(tDoc.RootElement, "error") ?? "";
+                    return err.Length > 0 ? err : $"Amane 演员刮削失败（{status}）";
+                }
+                if (DateTime.UtcNow > deadline) return "Amane 演员刮削超时（3 分钟）";
+            }
+        }
+        catch (Exception ex) { return "无法连接 Amane：" + RootMsg(ex); }
+    }
+
+    private static async Task<(JsonElement actor, string? err)> AmaneActorDetail(string baseU, string token, int actorId)
+    {
+        try
+        {
+            using var req = AmaneRequest(HttpMethod.Get, $"{baseU}/api/actors/{actorId}", token);
+            using var resp = await Http.SendAsync(req);
+            if (!resp.IsSuccessStatusCode) return (default, $"读取 Amane 演员详情失败（{(int)resp.StatusCode}）");
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            return (doc.RootElement.Clone(), null);
+        }
+        catch (Exception ex) { return (default, "无法连接 Amane：" + RootMsg(ex)); }
+    }
+
+    private static async Task<(byte[] bytes, string ext)> AmaneActorAvatarBytes(string baseU, string token, string imageUrl)
+    {
+        var proxyUrl = $"{baseU}/api/resources/proxy?url={Uri.EscapeDataString(imageUrl)}";
+        var bytes = await AmaneGetBytesAsync(proxyUrl, token);
+        if (bytes.Length == 0) (bytes, _) = await DownloadRemoteImage(imageUrl);
+        return bytes.Length == 0 ? ([], ".jpg") : (bytes, ExtFromBytes(bytes));
+    }
+
+    // 冲突策略：仅覆盖未锁字段；amane_id/provider_ids/source_urls 始终更新（不可锁）
+    private static (List<string> updated, List<string> lockedSkipped, string avatarUrl) ApplyAmaneActor(
+        Db db, string name, JsonElement actor, byte[]? avatarBytes, string avatarExt)
+    {
+        using var conn = db.Open();
+        var old = ReadActorInfoRow(conn, name);
+        var locked = new HashSet<string>(old.LockedFields, StringComparer.Ordinal);
+        var updated = new List<string>();
+        var skipped = new List<string>();
+
+        string Scrape(string field, string? val)
+        {
+            val = (val ?? "").Trim();
+            if (val.Length == 0) return field switch
+            {
+                "birthday" => old.Birthday, "height" => old.Height, "bust" => old.Bust, "waist" => old.Waist,
+                "hip" => old.Hip, "cup" => old.Cup, "gender" => old.Gender, "birthplace" => old.Birthplace,
+                "overview" => old.Overview, _ => ""
+            };
+            if (locked.Contains(field)) { skipped.Add(field); return field switch
+            {
+                "birthday" => old.Birthday, "height" => old.Height, "bust" => old.Bust, "waist" => old.Waist,
+                "hip" => old.Hip, "cup" => old.Cup, "gender" => old.Gender, "birthplace" => old.Birthplace,
+                "overview" => old.Overview, _ => ""
+            }; }
+            updated.Add(field);
+            return val;
+        }
+
+        var birthday = Scrape("birthday", GetStr(actor, "birthday"));
+        var height = Scrape("height", GetStr(actor, "height"));
+        var bust = Scrape("bust", GetStr(actor, "bust"));
+        var waist = Scrape("waist", GetStr(actor, "waist"));
+        var hip = Scrape("hip", GetStr(actor, "hip"));
+        var cup = Scrape("cup", GetStr(actor, "cup"));
+        var gender = Scrape("gender", GetStr(actor, "gender"));
+        var birthplace = Scrape("birthplace", GetStr(actor, "birthplace"));
+        var overview = Scrape("overview", GetStr(actor, "overview"));
+
+        var aliasesArr = AmaneStrings(actor, "aliases");
+        string aliasesJson;
+        if (aliasesArr.Length == 0) aliasesJson = JsonSerializer.Serialize(old.Aliases);
+        else if (locked.Contains("aliases")) { skipped.Add("aliases"); aliasesJson = JsonSerializer.Serialize(old.Aliases); }
+        else { updated.Add("aliases"); aliasesJson = JsonSerializer.Serialize(aliasesArr); }
+
+        var amaneId = actor.TryGetProperty("id", out var idp) && idp.ValueKind == JsonValueKind.Number ? idp.GetInt32() : (int?)null;
+        var providerIds = actor.TryGetProperty("provider_ids", out var pv) && pv.ValueKind == JsonValueKind.Object ? pv.GetRawText() : old.ProviderIds;
+        var sourceUrls = actor.TryGetProperty("source_urls", out var su) ? su.GetRawText() : old.SourceUrls;
+
+        // 头像：仅未锁且有字节时落本地
+        var avatarUrl = old.Avatar;
+        if (avatarBytes is { Length: > 0 } && !locked.Contains("avatar"))
+        {
+            var dirName = SafeActorDirName(name);
+            var dir = Path.Combine(PostersDirStatic, "actors", dirName);
+            Directory.CreateDirectory(dir);
+            var fname = $"avatar_{DateTimeOffset.Now.ToUnixTimeMilliseconds()}{avatarExt}";
+            File.WriteAllBytes(Path.Combine(dir, fname), avatarBytes);
+            if (old.Avatar.StartsWith("/posters/actors/"))
+            { var p = PosterPathFromUrl(old.Avatar); if (p is not null) try { File.Delete(p); } catch { } }
+            avatarUrl = $"/posters/actors/{dirName}/{fname}";
+            updated.Add("avatar");
+        }
+        else if (avatarBytes is { Length: > 0 } && locked.Contains("avatar")) skipped.Add("avatar");
+
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO actor_info(name,birthday,height,bust,waist,hip,cup,review,aliases,avatar,gender,birthplace,overview,provider_ids,source_urls,amane_id)
+            VALUES($n,$b,$h,$bu,$w,$hp,$c,$rv,$al,$av,$g,$bp,$ov,$pv,$su,$ai)
+            ON CONFLICT(name) DO UPDATE SET birthday=$b,height=$h,bust=$bu,waist=$w,hip=$hp,cup=$c,review=$rv,aliases=$al,avatar=$av,gender=$g,birthplace=$bp,overview=$ov,provider_ids=$pv,source_urls=$su,amane_id=$ai
+            """;
+        cmd.Parameters.AddWithValue("$n", name);
+        cmd.Parameters.AddWithValue("$b", birthday);
+        cmd.Parameters.AddWithValue("$h", height);
+        cmd.Parameters.AddWithValue("$bu", bust);
+        cmd.Parameters.AddWithValue("$w", waist);
+        cmd.Parameters.AddWithValue("$hp", hip);
+        cmd.Parameters.AddWithValue("$c", cup);
+        cmd.Parameters.AddWithValue("$rv", old.Review);
+        cmd.Parameters.AddWithValue("$al", aliasesJson);
+        cmd.Parameters.AddWithValue("$av", avatarUrl);
+        cmd.Parameters.AddWithValue("$g", gender);
+        cmd.Parameters.AddWithValue("$bp", birthplace);
+        cmd.Parameters.AddWithValue("$ov", overview);
+        cmd.Parameters.AddWithValue("$pv", providerIds);
+        cmd.Parameters.AddWithValue("$su", sourceUrls);
+        cmd.Parameters.AddWithValue("$ai", (object?)amaneId ?? DBNull.Value);
+        cmd.ExecuteNonQuery();
+        return (updated, skipped, avatarUrl);
+    }
+
     private static string GuessMime(byte[] b) => ExtFromBytes(b) switch
     {
         ".png" => "image/png",
@@ -1998,11 +2507,43 @@ public static class Api
         cmd.CommandText = "SELECT path FROM attachments";
         using (var r = cmd.ExecuteReader())
             while (r.Read()) referenced.Add(RelativeUrl(r.GetString(0)));
+        // 演员头像也落在 posters/actors/ 下，必须纳入引用集，否则每次启动会被当孤儿删除
+        cmd.CommandText = "SELECT avatar FROM actor_info WHERE avatar <> ''";
+        using (var r = cmd.ExecuteReader())
+            while (r.Read()) referenced.Add(RelativeUrl(r.GetString(0)));
         foreach (var path in Directory.EnumerateFiles(postersDir, "*", SearchOption.AllDirectories))
             if (!referenced.Contains(RelativePath(postersDir, path)))
                 try { File.Delete(path); } catch { }
         foreach (var dir in Directory.EnumerateDirectories(postersDir))
             try { if (!Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir); } catch { }
+    }
+
+    // 启动自愈：把 avatar 指向已不存在文件的行清空，使后台批量任务能重新下载（修复历史被误删的头像）
+    public static void RepairMissingActorAvatars(Db db, string postersDir)
+    {
+        var stale = new List<string>();
+        using var conn = db.Open();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT name, avatar FROM actor_info WHERE avatar <> ''";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var av = r.GetString(1);
+                var p = av.StartsWith("/posters/")
+                    ? Path.Combine(postersDir, av["/posters/".Length..].Replace('/', Path.DirectorySeparatorChar))
+                    : null;
+                if (p is null || !File.Exists(p)) stale.Add(r.GetString(0));
+            }
+        }
+        if (stale.Count == 0) return;
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "UPDATE actor_info SET avatar='' WHERE name=$n";
+            var pn = cmd.CreateParameter(); pn.ParameterName = "$n"; cmd.Parameters.Add(pn);
+            foreach (var n in stale) { pn.Value = n; cmd.ExecuteNonQuery(); }
+        }
+        BumpMeta();
     }
 
     private static string RelativeUrl(string url) => url.StartsWith("/posters/") ? url["/posters/".Length..] : "";
@@ -2510,6 +3051,14 @@ public static class Api
         if (!url.StartsWith("/posters/")) return null;
         return Path.Combine(PostersDirStatic, url["/posters/".Length..].Replace('/', Path.DirectorySeparatorChar));
     }
+
+    // 仅当本地头像文件确实存在时才返回其 URL，否则返回空（避免渲染破图）
+    private static string LocalAvatarOrEmpty(string url)
+    {
+        if (string.IsNullOrEmpty(url)) return "";
+        var p = PosterPathFromUrl(url);
+        return p is not null && File.Exists(p) ? url : "";
+    }
 }
 
 internal static class GfriendsIndex
@@ -2521,6 +3070,8 @@ internal static class GfriendsIndex
 
     private static string CachePath =>
         Path.Combine(Path.GetDirectoryName(Environment.ProcessPath)!, "gfriends-filetree.json");
+
+    public static bool CacheExists => File.Exists(CachePath);
 
     public static string? Lookup(string actorName)
     {
