@@ -882,7 +882,8 @@ public static class Api
             {
                 amaneBaseUrl = db.GetSetting(AmaneBaseKey, AmaneDefaultBase),
                 amaneToken = db.GetSetting(AmaneTokenKey, ""),
-                amaneExe = db.GetSetting(AmaneExeKey, "")
+                amaneExe = db.GetSetting(AmaneExeKey, ""),
+                concurrency = JobsConcurrency(db)
             }));
 
         app.MapPut("/api/scrape/config", async (ScrapeConfigInput input) =>
@@ -891,20 +892,23 @@ public static class Api
             var amaneBase = db.GetSetting(AmaneBaseKey, AmaneDefaultBase);
             if (input.AmaneToken is not null) db.SetSetting(AmaneTokenKey, input.AmaneToken.Trim());
             if (input.AmaneExe is not null) db.SetSetting(AmaneExeKey, input.AmaneExe.Trim());
+            if (input.Concurrency is int cq) db.SetSetting(JobsConcurrencyKey, Math.Clamp(cq, 1, MaxJobsConcurrency).ToString());
+            var concurrency = JobsConcurrency(db);
+            _amaneHealthyAt = DateTime.MinValue;
             try
             {
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
                 using var req = AmaneRequest(HttpMethod.Get, amaneBase + "/api/health", AmaneToken(db));
                 using var resp = await Http.SendAsync(req, cts.Token);
                 if (resp.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
-                    return Results.Ok(new { amaneBaseUrl = amaneBase, ok = false, message = "Amane token 不正确（401/403）" });
+                    return Results.Ok(new { amaneBaseUrl = amaneBase, concurrency, ok = false, message = "Amane token 不正确（401/403）" });
                 return resp.IsSuccessStatusCode
-                    ? Results.Ok(new { amaneBaseUrl = amaneBase, ok = true, message = "Amane 连接成功" })
-                    : Results.Ok(new { amaneBaseUrl = amaneBase, ok = false, message = $"Amane 返回 {(int)resp.StatusCode}" });
+                    ? Results.Ok(new { amaneBaseUrl = amaneBase, concurrency, ok = true, message = "Amane 连接成功" })
+                    : Results.Ok(new { amaneBaseUrl = amaneBase, concurrency, ok = false, message = $"Amane 返回 {(int)resp.StatusCode}" });
             }
             catch (Exception ex)
             {
-                return Results.Ok(new { amaneBaseUrl = amaneBase, ok = false, message = "无法连接：" + RootMsg(ex) });
+                return Results.Ok(new { amaneBaseUrl = amaneBase, concurrency, ok = false, message = "无法连接：" + RootMsg(ex) });
             }
         });
 
@@ -1036,16 +1040,16 @@ public static class Api
             using var conn = db.Open();
             using (var run = conn.CreateCommand())
             {
-                run.CommandText = "SELECT code FROM scrape_jobs WHERE status='running'";
+                run.CommandText = "SELECT code FROM scrape_jobs WHERE status IN('running','queued')";
                 using var rr = run.ExecuteReader();
-                var running = new HashSet<string>();
-                while (rr.Read()) running.Add(rr.GetString(0));
-                codes = codes.Where(c => !running.Contains(c)).ToList();
+                var pending = new HashSet<string>();
+                while (rr.Read()) pending.Add(rr.GetString(0));
+                codes = codes.Where(c => !pending.Contains(c)).ToList();
             }
             foreach (var c in codes)
             {
                 using var cmd = conn.CreateCommand();
-                cmd.CommandText = "INSERT INTO scrape_jobs(code) VALUES($c)";
+                cmd.CommandText = "INSERT INTO scrape_jobs(code, status) VALUES($c,'queued')";
                 cmd.Parameters.AddWithValue("$c", c);
                 cmd.ExecuteNonQuery();
             }
@@ -1057,7 +1061,7 @@ public static class Api
         {
             using var conn = db.Open();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "UPDATE scrape_jobs SET status='running', covers=0, stills=0, message='', finished_at='' WHERE id=$id AND status<>'running'";
+            cmd.CommandText = "UPDATE scrape_jobs SET status='queued', covers=0, stills=0, message='', finished_at='' WHERE id=$id AND status NOT IN('running','queued')";
             cmd.Parameters.AddWithValue("$id", id);
             var n = cmd.ExecuteNonQuery();
             KickJobsRunner(db);
@@ -1072,7 +1076,7 @@ public static class Api
             chk.Parameters.AddWithValue("$id", id);
             var st = chk.ExecuteScalar() as string;
             if (st is null) return Results.NotFound();
-            if (st == "running") return Results.Conflict(new { message = "进行中任务不可删除" });
+            if (st is "running" or "queued") return Results.Conflict(new { message = "进行中任务不可删除" });
             using var cmd = conn.CreateCommand();
             cmd.CommandText = "DELETE FROM scrape_jobs WHERE id=$id";
             cmd.Parameters.AddWithValue("$id", id);
@@ -1228,7 +1232,7 @@ public static class Api
     private const string AmaneExeKey = "amane_exe";
     private const string CoverCropKey = "cover_crop";
     private const string AmaneDefaultBase = "http://127.0.0.1:18000";
-    private record ScrapeConfigInput(string? AmaneBaseUrl, string? AmaneToken, string? AmaneExe);
+    private record ScrapeConfigInput(string? AmaneBaseUrl, string? AmaneToken, string? AmaneExe, int? Concurrency);
     private record ScrapeSamplesInput(string[]? Urls);
 
     private static readonly HttpClient Http = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = true })
@@ -1356,7 +1360,16 @@ public static class Api
     }
 
     private static int _jobsRunner;
+    private const string JobsConcurrencyKey = "scrape_concurrency";
+    private const int DefaultJobsConcurrency = 4;
+    private const int MaxJobsConcurrency = 8;
 
+    private static int JobsConcurrency(Db db) =>
+        int.TryParse(db.GetSetting(JobsConcurrencyKey, ""), out var n) && n >= 1
+            ? Math.Min(n, MaxJobsConcurrency)
+            : DefaultJobsConcurrency;
+
+    // Amane 侧 worker 池默认 10 并发，串行跑队列等于只用一个槽
     private static void KickJobsRunner(Db db)
     {
         if (Interlocked.CompareExchange(ref _jobsRunner, 1, 0) != 0) return;
@@ -1364,55 +1377,88 @@ public static class Api
         {
             try
             {
-                while (true)
-                {
-                    int id; string code;
-                    using (var conn = db.Open())
-                    using (var cmd = conn.CreateCommand())
-                    {
-                        cmd.CommandText = "SELECT id, code FROM scrape_jobs WHERE status='running' ORDER BY id LIMIT 1";
-                        using var r = cmd.ExecuteReader();
-                        if (!r.Read()) return;
-                        id = r.GetInt32(0);
-                        code = r.GetString(1);
-                    }
-                    var res = await ScrapeAutoAsync(db, code);
-                    using (var conn = db.Open())
-                    using (var cmd = conn.CreateCommand())
-                    {
-                        cmd.CommandText = """
-                            UPDATE scrape_jobs SET status=$s, covers=$c, stills=$st, title=$t, message=$m,
-                                updated=$u, movie_id=$mid, finished_at=datetime('now','localtime') WHERE id=$id
-                            """;
-                        cmd.Parameters.AddWithValue("$s", res.Ok ? "done" : "fail");
-                        cmd.Parameters.AddWithValue("$c", res.Covers);
-                        cmd.Parameters.AddWithValue("$st", res.Samples);
-                        cmd.Parameters.AddWithValue("$t", res.Title);
-                        cmd.Parameters.AddWithValue("$m", res.Message);
-                        cmd.Parameters.AddWithValue("$u", res.Updated ? 1 : 0);
-                        cmd.Parameters.AddWithValue("$mid", res.MovieId < 0 ? DBNull.Value : res.MovieId);
-                        cmd.Parameters.AddWithValue("$id", id);
-                        cmd.ExecuteNonQuery();
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                using var conn = db.Open();
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = "UPDATE scrape_jobs SET status='fail', message=$m, finished_at=datetime('now','localtime') WHERE status='running'";
-                cmd.Parameters.AddWithValue("$m", RootMsg(ex));
-                cmd.ExecuteNonQuery();
+                await Task.WhenAll(Enumerable.Range(0, JobsConcurrency(db)).Select(_ => Task.Run(() => JobWorkerLoopAsync(db))));
             }
             finally
             {
                 Interlocked.Exchange(ref _jobsRunner, 0);
             }
+            // 标志清零后再查一次：与提交任务的新插入交错时，插入方与本方总有一边能看到待跑行
             using var chk = db.Open();
             using var c2 = chk.CreateCommand();
-            c2.CommandText = "SELECT 1 FROM scrape_jobs WHERE status='running' LIMIT 1";
+            c2.CommandText = "SELECT 1 FROM scrape_jobs WHERE status IN('queued','running') LIMIT 1";
             if (c2.ExecuteScalar() is not null) KickJobsRunner(db);
         });
+    }
+
+    private static async Task JobWorkerLoopAsync(Db db)
+    {
+        while (true)
+        {
+            (int id, string code)? claim;
+            try
+            {
+                claim = await ClaimJobAsync(db);
+            }
+            catch (Exception ex)
+            {
+                Log.Info("刮削队列认领失败：" + RootMsg(ex));
+                return;
+            }
+            if (claim is null) return;
+            var (id, code) = claim.Value;
+            ScrapeAutoResult res;
+            try
+            {
+                res = await ScrapeAutoAsync(db, code);
+            }
+            catch (Exception ex)
+            {
+                res = new ScrapeAutoResult(false, code, "", RootMsg(ex), 0, 0, false, -1);
+            }
+            try
+            {
+                await FinishJobAsync(db, id, res);
+            }
+            catch (Exception ex)
+            {
+                Log.Info($"刮削任务 #{id} 状态写回失败：" + RootMsg(ex));
+            }
+        }
+    }
+
+    // UPDATE...RETURNING 单语句完成出队与置位，并发 worker 不会认领到同一行
+    private static async Task<(int id, string code)?> ClaimJobAsync(Db db)
+    {
+        using var conn = db.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            UPDATE scrape_jobs SET status='running'
+            WHERE id = (SELECT id FROM scrape_jobs WHERE status='queued' ORDER BY id LIMIT 1)
+            RETURNING id, code
+            """;
+        using var r = await cmd.ExecuteReaderAsync();
+        if (!await r.ReadAsync()) return null;
+        return (r.GetInt32(0), r.GetString(1));
+    }
+
+    private static async Task FinishJobAsync(Db db, int id, ScrapeAutoResult res)
+    {
+        using var conn = db.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            UPDATE scrape_jobs SET status=$s, covers=$c, stills=$st, title=$t, message=$m,
+                updated=$u, movie_id=$mid, finished_at=datetime('now','localtime') WHERE id=$id
+            """;
+        cmd.Parameters.AddWithValue("$s", res.Ok ? "done" : "fail");
+        cmd.Parameters.AddWithValue("$c", res.Covers);
+        cmd.Parameters.AddWithValue("$st", res.Samples);
+        cmd.Parameters.AddWithValue("$t", res.Title);
+        cmd.Parameters.AddWithValue("$m", res.Message);
+        cmd.Parameters.AddWithValue("$u", res.Updated ? 1 : 0);
+        cmd.Parameters.AddWithValue("$mid", res.MovieId < 0 ? DBNull.Value : res.MovieId);
+        cmd.Parameters.AddWithValue("$id", id);
+        await cmd.ExecuteNonQueryAsync();
     }
 
     private static string PostersDirStatic = "";
@@ -1658,7 +1704,7 @@ public static class Api
             hashes.Add(Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(File.ReadAllBytes(f))));
         var added = 0;
         var pending = list.Where(u => downloaded.Add(u)).ToArray();
-        using var sem = new SemaphoreSlim(5);
+        using var sem = new SemaphoreSlim(6);
         var fetches = pending.Select(async u =>
         {
             await sem.WaitAsync();
@@ -1779,44 +1825,66 @@ public static class Api
         return best;
     }
 
-    // Amane 服务未运行时尝试自动拉起并等待就绪；返回 null 表示可用，否则为错误消息
+    // Amane 服务状态：并发 worker 与演员补刮都会探测，健康结果短暂缓存；拉起过程串行，避免重复启动进程
+    private static DateTime _amaneHealthyAt = DateTime.MinValue;
+    private static readonly SemaphoreSlim AmaneGate = new(1, 1);
+
+    // 服务未运行时尝试自动拉起并等待就绪；返回 null 表示可用，否则为错误消息
     private static async Task<string?> EnsureAmaneRunningAsync(Db db)
     {
-        var baseU = AmaneBase(db);
-        async Task<bool> Healthy()
-        {
-            try
-            {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                using var req = AmaneRequest(HttpMethod.Get, baseU + "/api/health", AmaneToken(db));
-                using var resp = await Http.SendAsync(req, cts.Token);
-                return resp.IsSuccessStatusCode;
-            }
-            catch { return false; }
-        }
-        if (await Healthy()) return null;
-        var exe = db.GetSetting(AmaneExeKey, "").Trim();
-        if (exe.Length == 0 || !File.Exists(exe)) exe = FindAmaneExe() ?? "";
-        if (exe.Length == 0)
-            return "无法连接 Amane，且未在本机找到 Amane.exe（可在刮削设置中指定程序路径）";
+        if (DateTime.UtcNow - _amaneHealthyAt < TimeSpan.FromSeconds(30)) return null;
+        await AmaneGate.WaitAsync();
         try
         {
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe)
+            if (DateTime.UtcNow - _amaneHealthyAt < TimeSpan.FromSeconds(30)) return null;
+            var baseU = AmaneBase(db);
+            async Task<bool> Healthy()
             {
-                UseShellExecute = true,
-                WorkingDirectory = Path.GetDirectoryName(exe) ?? ""
-            });
+                try
+                {
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                    using var req = AmaneRequest(HttpMethod.Get, baseU + "/api/health", AmaneToken(db));
+                    using var resp = await Http.SendAsync(req, cts.Token);
+                    return resp.IsSuccessStatusCode;
+                }
+                catch { return false; }
+            }
+            if (await Healthy())
+            {
+                _amaneHealthyAt = DateTime.UtcNow;
+                return null;
+            }
+            var exe = db.GetSetting(AmaneExeKey, "").Trim();
+            if (exe.Length == 0 || !File.Exists(exe)) exe = FindAmaneExe() ?? "";
+            if (exe.Length == 0)
+                return "无法连接 Amane，且未在本机找到 Amane.exe（可在刮削设置中指定程序路径）";
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe)
+                {
+                    UseShellExecute = true,
+                    WorkingDirectory = Path.GetDirectoryName(exe) ?? ""
+                });
+            }
+            catch (Exception ex)
+            {
+                return "自动启动 Amane 失败：" + RootMsg(ex);
+            }
+            for (var i = 0; i < 30; i++)
+            {
+                await Task.Delay(1000);
+                if (await Healthy())
+                {
+                    _amaneHealthyAt = DateTime.UtcNow;
+                    return null;
+                }
+            }
+            return "已尝试自动启动 Amane，但服务未在 30 秒内就绪，请稍后重试";
         }
-        catch (Exception ex)
+        finally
         {
-            return "自动启动 Amane 失败：" + RootMsg(ex);
+            AmaneGate.Release();
         }
-        for (var i = 0; i < 30; i++)
-        {
-            await Task.Delay(1000);
-            if (await Healthy()) return null;
-        }
-        return "已尝试自动启动 Amane，但服务未在 30 秒内就绪，请稍后重试";
     }
 
     private static HttpRequestMessage AmaneRequest(HttpMethod method, string url, string token, string? jsonBody = null)
@@ -1858,12 +1926,14 @@ public static class Api
             using var createDoc = JsonDocument.Parse(await createResp.Content.ReadAsStringAsync());
             var taskId = GetStr(createDoc.RootElement, "id") ?? "";
             if (taskId.Length == 0) return new ScrapeLookupResult(false, "Amane 未返回任务 ID");
-            // 首刮约 21s、缓存命中约 2.5s，轮询上限 3 分钟
+            // 首刮约 21s、缓存命中约 2.2s：300ms 起步指数退避到 1.5s，轮询上限 3 分钟
             var deadline = DateTime.UtcNow.AddSeconds(180);
+            var step = 300;
             string metaId = "";
             while (true)
             {
-                await Task.Delay(1200);
+                await Task.Delay(step);
+                step = Math.Min(step * 2, 1500);
                 using var tReq = AmaneRequest(HttpMethod.Get, $"{baseU}/api/tasks/{Uri.EscapeDataString(taskId)}", token);
                 using var tResp = await Http.SendAsync(tReq);
                 if (!tResp.IsSuccessStatusCode) continue;
@@ -1890,6 +1960,7 @@ public static class Api
         }
         catch (Exception ex)
         {
+            _amaneHealthyAt = DateTime.MinValue;
             return new ScrapeLookupResult(false, "无法连接 Amane：" + RootMsg(ex));
         }
         return await AmaneMapResult(baseU, token, meta);
@@ -1919,20 +1990,9 @@ public static class Api
         var samples = AmaneStrings(meta, "extrafanart");
         if (samples.Length == 0 && meta.TryGetProperty("extrafanart_urls", out var ef) && ef.ValueKind == JsonValueKind.Object)
             samples = ef.EnumerateObject().SelectMany(p => AmaneStrings(p.Value)).Where(u => u.StartsWith("http")).Distinct().ToArray();
-        // 探测过滤：Amane proxy 对上游缺图/占位图返回 404（有负缓存），只保留真实可下载的
-        var probes = samples.Select(async u =>
-        {
-            var url = $"{baseU}/api/resources/proxy?url={Uri.EscapeDataString(u)}";
-            try
-            {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-                using var pr = AmaneRequest(HttpMethod.Get, url, token);
-                using var resp = await Http.SendAsync(pr, HttpCompletionOption.ResponseHeadersRead, cts.Token);
-                return (url, ok: resp.StatusCode != System.Net.HttpStatusCode.NotFound);
-            }
-            catch { return (url, ok: true); }
-        });
-        var sampleUrls = (await Task.WhenAll(probes)).Where(r => r.ok).Select(r => r.url).Distinct().ToArray();
+        // 剧照走 Amane proxy 直接下载：上游缺图时 proxy 返 404，AddSamplesAsync 按空字节跳过，
+        // 不再先做一轮探测（同一批 URL 少付一次往返，失败图从两轮变一轮）
+        var sampleUrls = samples.Select(u => $"{baseU}/api/resources/proxy?url={Uri.EscapeDataString(u)}").Distinct().ToArray();
 
         // 封面：物化资源直接本地拉取；外链候选走 Amane proxy 逐个回退
         var coverDataUrl = "";
@@ -2280,9 +2340,11 @@ public static class Api
             }
             if (taskId.Length == 0) return "Amane 未返回任务 ID";
             var deadline = DateTime.UtcNow.AddSeconds(180);
+            var step = 300;
             while (true)
             {
-                await Task.Delay(1200);
+                await Task.Delay(step);
+                step = Math.Min(step * 2, 1500);
                 using var tReq = AmaneRequest(HttpMethod.Get, $"{baseU}/api/tasks/{Uri.EscapeDataString(taskId)}", token);
                 using var tResp = await Http.SendAsync(tReq);
                 if (!tResp.IsSuccessStatusCode) continue;
@@ -2486,18 +2548,68 @@ public static class Api
             && row.Gender.Length == 0 && row.Birthplace.Length == 0 && row.Overview.Length == 0;
     }
 
-    // 影片刮削完成后自动补刮 cast 里尚无资料的演员：后台执行、去重、失败静默，不阻塞影片刮削响应
+    // 影片刮削完成后自动补刮 cast 里尚无资料的演员：后台执行、去重、失败静默，不阻塞影片刮削响应。
+    // 补刮请求先入队，等 scrape_jobs 排空再限流处理——演员任务与影片任务共用 Amane 的 worker 槽，
+    // 批量刮削期间并发补刮会把影片任务挤到后面。
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _actorAutoScrapeInFlight = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly System.Collections.Concurrent.ConcurrentQueue<string> _actorAutoScrapeQueue = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _actorAutoScrapePending = new(StringComparer.OrdinalIgnoreCase);
+    private static int _actorDrainer;
+    private const int ActorAutoScrapeConcurrency = 2;
+    private const int ActorAutoScrapeMaxQueueWaitSec = 600;
 
     private static void KickActorAutoScrape(Db db, string castStr)
     {
         if (string.IsNullOrWhiteSpace(castStr)) return;
+        var added = false;
         foreach (var name in SplitActors(castStr))
         {
+            if (_actorAutoScrapePending.ContainsKey(name) || _actorAutoScrapeInFlight.ContainsKey(name)) continue;
             if (!ActorNeedsAutoScrape(db, name)) continue;
-            if (!_actorAutoScrapeInFlight.TryAdd(name, 0)) continue;
-            _ = Task.Run(async () =>
+            if (!_actorAutoScrapePending.TryAdd(name, 0)) continue;
+            _actorAutoScrapeQueue.Enqueue(name);
+            added = true;
+        }
+        if (added) KickActorDrainer(db);
+    }
+
+    private static void KickActorDrainer(Db db)
+    {
+        if (Interlocked.CompareExchange(ref _actorDrainer, 1, 0) != 0) return;
+        _ = Task.Run(async () =>
+        {
+            try
             {
+                await DrainActorAutoScrapeAsync(db);
+            }
+            catch (Exception ex)
+            {
+                Log.Info("演员补刮队列失败：" + RootMsg(ex));
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _actorDrainer, 0);
+            }
+            if (!_actorAutoScrapeQueue.IsEmpty) KickActorDrainer(db);
+        });
+    }
+
+    private static async Task DrainActorAutoScrapeAsync(Db db)
+    {
+        while (true)
+        {
+            // 让路给影片队列；长时间排不空（如 Amane 不可用导致任务卡住）时到点照跑，避免演员无限期不补
+            var waited = 0;
+            while (await JobsPendingAsync(db) && waited < ActorAutoScrapeMaxQueueWaitSec)
+            {
+                await Task.Delay(2000);
+                waited += 2;
+            }
+            var batch = TakeActorPendingBatch(ActorAutoScrapeConcurrency);
+            if (batch.Count == 0) return;
+            await Task.WhenAll(batch.Select(async name =>
+            {
+                if (!_actorAutoScrapeInFlight.TryAdd(name, 0)) return;
                 try
                 {
                     var r = await ScrapeActorByNameAsync(db, name, autoMode: true);
@@ -2505,8 +2617,27 @@ public static class Api
                 }
                 catch { }
                 finally { _actorAutoScrapeInFlight.TryRemove(name, out _); }
-            });
+            }));
         }
+    }
+
+    private static List<string> TakeActorPendingBatch(int max)
+    {
+        var list = new List<string>();
+        while (list.Count < max && _actorAutoScrapeQueue.TryDequeue(out var name))
+        {
+            if (!_actorAutoScrapePending.TryRemove(name, out _)) continue;
+            if (!_actorAutoScrapeInFlight.ContainsKey(name)) list.Add(name);
+        }
+        return list;
+    }
+
+    private static async Task<bool> JobsPendingAsync(Db db)
+    {
+        using var conn = db.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT 1 FROM scrape_jobs WHERE status IN('queued','running') LIMIT 1";
+        return await cmd.ExecuteScalarAsync() is not null;
     }
 
     private static string GuessMime(byte[] b) => ExtFromBytes(b) switch

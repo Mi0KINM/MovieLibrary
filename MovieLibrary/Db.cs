@@ -13,7 +13,9 @@ public sealed class Db
         {
             DataSource = path,
             Cache = SqliteCacheMode.Shared,
-            ForeignKeys = true
+            ForeignKeys = true,
+            // 并发刮削 worker 同时写库时，Microsoft.Data.Sqlite 在超时内自动重试 SQLITE_BUSY
+            DefaultTimeout = 30
         }.ToString();
         using var conn = Open();
         using var cmd = conn.CreateCommand();

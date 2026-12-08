@@ -7,6 +7,9 @@ publish/
 publish-v2/
 publish-dev/
 
+# 部署前备份快照
+backups/
+
 # 第三方工具与调研源码（不入库）
 Amane-v0.29.0-windows-x64/
 Amane/

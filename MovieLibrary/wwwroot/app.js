@@ -90,7 +90,7 @@ const app = createApp({
       },
       tagInput: '', saving: false,
       scrape: { code: '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [] },
-      scrapeCfg: { open: false, amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', busy: false, ok: null, msg: '' },
+      scrapeCfg: { open: false, amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', concurrency: 4, busy: false, ok: null, msg: '' },
       cropCfg: { rules: [], busy: false, ok: null, msg: '' },
       cropEd: { open: false, scope: 'movie', movieId: 0, code: '', prefix: '', samples: [], sampleIdx: 0, x0: 0.54, x1: 1, imgW: 0, imgH: 0, busy: false, ok: null, msg: '' },
       thumbVer: Date.now(),
@@ -164,6 +164,8 @@ const app = createApp({
       return this.seriesMgr.qDelete.reduce((s, n) => s + (m[n] || 0), 0);
     },
     jobsRunning() { return this.scrapeJobs.filter(j => j.status === 'running'); },
+    jobsQueued() { return this.scrapeJobs.filter(j => j.status === 'queued'); },
+    jobsActive() { return this.scrapeJobs.filter(j => j.status === 'running' || j.status === 'queued'); },
     jobsDone() { return this.scrapeJobs.filter(j => j.status === 'done'); },
     jobsFail() { return this.scrapeJobs.filter(j => j.status === 'fail'); },
     groupedTags() {
@@ -1164,12 +1166,13 @@ const app = createApp({
       this.scrape = { code: code || '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [] };
     },
     async openScrapeConfig() {
-      this.scrapeCfg = { open: true, amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', busy: false, ok: null, msg: '' };
+      this.scrapeCfg = { open: true, amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', concurrency: 4, busy: false, ok: null, msg: '' };
       try {
         const r = await api('/api/scrape/config');
         this.scrapeCfg.amaneBaseUrl = r.amaneBaseUrl || 'http://127.0.0.1:18000';
         this.scrapeCfg.amaneToken = r.amaneToken || '';
         this.scrapeCfg.amaneExe = r.amaneExe || '';
+        this.scrapeCfg.concurrency = r.concurrency || 4;
       } catch (e) { this.scrapeCfg.msg = e.message; this.scrapeCfg.ok = false; }
       this.cropCfg = { rules: [], busy: false, ok: null, msg: '' };
       try {
@@ -1413,10 +1416,11 @@ const app = createApp({
       this.scrapeCfg.busy = true;
       this.scrapeCfg.msg = '';
       try {
-        const r = await api('/api/scrape/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ amaneBaseUrl: this.scrapeCfg.amaneBaseUrl, amaneToken: this.scrapeCfg.amaneToken, amaneExe: this.scrapeCfg.amaneExe }) });
+        const r = await api('/api/scrape/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ amaneBaseUrl: this.scrapeCfg.amaneBaseUrl, amaneToken: this.scrapeCfg.amaneToken, amaneExe: this.scrapeCfg.amaneExe, concurrency: Number(this.scrapeCfg.concurrency) || 4 }) });
         this.scrapeCfg.ok = r.ok;
         this.scrapeCfg.msg = r.message;
         this.scrapeCfg.amaneBaseUrl = r.amaneBaseUrl;
+        this.scrapeCfg.concurrency = r.concurrency;
         if (r.ok) setTimeout(() => { this.scrapeCfg.open = false; }, 700);
       } catch (e) {
         this.scrapeCfg.ok = false;
@@ -1430,7 +1434,7 @@ const app = createApp({
         const list = await api('/api/scrape/jobs');
         const prevDone = this.scrapeJobs.filter(j => j.status === 'done').length;
         this.scrapeJobs = list;
-        this.jobsIdle = list.some(j => j.status === 'running') ? 0 : this.jobsIdle + 1;
+        this.jobsIdle = list.some(j => j.status === 'running' || j.status === 'queued') ? 0 : this.jobsIdle + 1;
         if (list.filter(j => j.status === 'done').length > prevDone) { this.loadMeta(); this.reload(); }
       } catch (e) { }
     },

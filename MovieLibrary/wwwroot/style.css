@@ -860,6 +860,7 @@ input, select, textarea { font-family: inherit; }
 .sj-nums { display: flex; gap: 4px; flex-shrink: 0; }
 .sj-nums i { font-style: normal; font-size: 11.5px; color: var(--muted); background: var(--surface2); border-radius: 5px; padding: 2px 8px; }
 .sj-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: sj-pulse 1.2s ease-in-out infinite; flex-shrink: 0; }
+.sj-dot.wait { background: var(--faint); animation: none; }
 @keyframes sj-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
 .sj-empty { padding: 18px; text-align: center; color: var(--faint); font-size: 12px; }
 .sj-hint { padding: 10px 16px; border-top: 1px solid var(--border-soft); }
