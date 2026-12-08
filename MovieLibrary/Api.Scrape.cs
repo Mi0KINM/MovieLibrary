@@ -1,0 +1,587 @@
+using System.Globalization;
+using System.Net.Http;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using System.Xml.Linq;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.StaticFiles;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using SixLabors.ImageSharp;
+using SixLabors.ImageSharp.Formats.Jpeg;
+using SixLabors.ImageSharp.PixelFormats;
+using SixLabors.ImageSharp.Processing;
+using Color = SixLabors.ImageSharp.Color;
+using Rectangle = SixLabors.ImageSharp.Rectangle;
+using Size = SixLabors.ImageSharp.Size;
+
+namespace MovieLibrary;
+
+public static partial class Api
+{
+    // ── 刮削配置 ──────────────────────────────────────────
+    private const string AmaneBaseKey = "amane_base";
+    private const string AmaneTokenKey = "amane_token";
+    private const string AmaneExeKey = "amane_exe";
+    private const string CoverCropKey = "cover_crop";
+    private const string AmaneDefaultBase = "http://127.0.0.1:18000";
+    private record ScrapeConfigInput(string? AmaneBaseUrl, string? AmaneToken, string? AmaneExe, int? Concurrency);
+    private record ScrapeSamplesInput(string[]? Urls);
+
+    private static readonly HttpClient Http = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = true })
+    {
+        Timeout = TimeSpan.FromSeconds(60)
+    };
+
+    private static string NormalizeBase(string? url)
+    {
+        var u = (url ?? "").Trim().TrimEnd('/');
+        if (u.Length == 0) return "";
+        if (!u.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !u.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            u = "http://" + u;
+        return u;
+    }
+
+    private static string RootMsg(Exception ex)
+    {
+        while (ex.InnerException is not null) ex = ex.InnerException;
+        return ex.Message;
+    }
+
+    private static bool IsLoopbackHost(string? h) =>
+        h is "127.0.0.1" or "localhost" or "[::1]" or "::1";
+
+    // /api/meta 版本化缓存：任何写请求或后台刮削入库 Bump 版本，读命中直接返回
+    private static long _metaVersion;
+    private sealed record MetaCache(long Ver, object Payload);
+    private static MetaCache? _metaCache;
+    private static void BumpMeta() => Interlocked.Increment(ref _metaVersion);
+
+    private sealed record ScrapeLookupResult(
+        bool Found, string Message = "", string Code = "", string Title = "", int? Year = null,
+        string Director = "", string Cast = "", string Company = "", string Series = "",
+        string OriginalTitle = "", string Label = "", string Source = "", string ReleaseDate = "",
+        int? Duration = null, string Review = "", string[]? Tags = null, string CoverDataUrl = "",
+        string[]? SampleUrls = null, string SourceUrl = "");
+
+    private record ScrapeAutoInput(string? Code);
+
+    private record ScrapeJobsInput(string[]? Codes);
+
+    private record ScrapeJobsClearInput(string? Status);
+
+    private sealed record ScrapeAutoResult(bool Ok, string Code, string Title, string Message, int Samples, int Covers, bool Updated, int MovieId);
+
+    private static async Task<ScrapeAutoResult> ScrapeAutoAsync(Db db, string q)
+    {
+        if (q.Length < 2) return new ScrapeAutoResult(false, q, "", "番号无效", 0, 0, false, -1);
+        var lk = await LookupAsync(db, q);
+        if (!lk.Found) return new ScrapeAutoResult(false, q, "", lk.Message, 0, 0, false, -1);
+        try
+        {
+            using var conn = db.Open();
+            long dupId = -1;
+            using (var dup = conn.CreateCommand())
+            {
+                dup.CommandText = "SELECT id FROM movies WHERE deleted_at IS NULL AND code=$code COLLATE NOCASE LIMIT 1";
+                dup.Parameters.AddWithValue("$code", q);
+                var v = dup.ExecuteScalar();
+                if (v is not null && v is not DBNull) dupId = Convert.ToInt64(v);
+            }
+            var tags = lk.Tags ?? [];
+            var id = -1;
+            var updated = false;
+            var oldPoster = "";
+            if (dupId < 0)
+            {
+                try
+                {
+                    using var tx = conn.BeginTransaction();
+                    id = (int)InsertMovie(conn, new MovieInput(lk.Title, lk.Year, lk.Director, lk.Cast, lk.Company, lk.Series, lk.Code, lk.ReleaseDate, lk.Duration, 0, lk.Review, tags, "", lk.OriginalTitle, lk.Label, lk.Source, ""), null);
+                    tx.Commit();
+                }
+                catch (SqliteException ex) when (ex.SqliteErrorCode == 19)
+                {
+                    // 并发刮削同番号：唯一索引兜底后转为更新已有记录
+                    var existing = FindActiveMovieByCode(conn, q);
+                    if (existing is null)
+                        return new ScrapeAutoResult(false, q, lk.Title, "番号冲突，请重试", 0, 0, false, -1);
+                    dupId = existing.Value.Id;
+                }
+            }
+            if (dupId >= 0)
+            {
+                id = (int)dupId;
+                var old = GetMovie(conn, id);
+                if (old is null)
+                    return new ScrapeAutoResult(false, q, lk.Title, "同番号影片已不存在，请重试", 0, 0, false, -1);
+                oldPoster = old.Poster;
+                var mergedTags = old.Tags.Concat(tags).Where(t => t.Length > 0).Distinct().ToArray();
+                using var tx = conn.BeginTransaction();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    UPDATE movies SET title=$title, year=$year, director=$director,
+                        cast=$cast, company=$company, series=$series,
+                        original_title=$original_title, label=$label, source=$source,
+                        code=$code, release_date=$release_date, duration=$duration,
+                        rating=$rating, review=$review, comment=$comment, poster=$poster, thumb=$thumb WHERE id=$id
+                    """;
+                BindInput(cmd, new MovieInput(lk.Title, lk.Year, lk.Director, lk.Cast, lk.Company, lk.Series, lk.Code, lk.ReleaseDate, lk.Duration, old.Rating, old.Review, mergedTags, old.Poster, lk.OriginalTitle, lk.Label, lk.Source, old.Comment));
+                cmd.Parameters["$thumb"].Value = old.Thumb;
+                cmd.Parameters.AddWithValue("$id", id);
+                cmd.ExecuteNonQuery();
+                ReplaceTags(conn, id, mergedTags);
+                tx.Commit();
+                updated = true;
+            }
+            if (id < 0) return new ScrapeAutoResult(false, q, lk.Title, "入库失败", 0, 0, false, -1);
+            var covers = 0;
+            if (lk.CoverDataUrl.Length > 0 && oldPoster.Length == 0)
+            {
+                if (await SaveCoverFromDataUrlAsync(db, id, lk.CoverDataUrl)) covers = 1;
+            }
+            var samples = await AddSamplesAsync(conn, id, lk.SampleUrls ?? [], AmaneBase(db), AmaneToken(db));
+            BumpMeta();
+            KickActorAutoScrape(db, lk.Cast);
+            return new ScrapeAutoResult(true, q, lk.Title, updated ? "已更新同番号条目" : "已入库", samples, covers, updated, id);
+        }
+        catch (Exception ex)
+        {
+            return new ScrapeAutoResult(false, q, "", RootMsg(ex), 0, 0, false, -1);
+        }
+    }
+
+    private static int _jobsRunner;
+    private const string JobsConcurrencyKey = "scrape_concurrency";
+    private const int DefaultJobsConcurrency = 4;
+    private const int MaxJobsConcurrency = 8;
+
+    private static int JobsConcurrency(Db db) =>
+        int.TryParse(db.GetSetting(JobsConcurrencyKey, ""), out var n) && n >= 1
+            ? Math.Min(n, MaxJobsConcurrency)
+            : DefaultJobsConcurrency;
+
+    // Amane 侧 worker 池默认 10 并发，串行跑队列等于只用一个槽
+    private static void KickJobsRunner(Db db)
+    {
+        if (Interlocked.CompareExchange(ref _jobsRunner, 1, 0) != 0) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.WhenAll(Enumerable.Range(0, JobsConcurrency(db)).Select(_ => Task.Run(() => JobWorkerLoopAsync(db))));
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _jobsRunner, 0);
+            }
+            // 标志清零后再查一次：与提交任务的新插入交错时，插入方与本方总有一边能看到待跑行
+            using var chk = db.Open();
+            using var c2 = chk.CreateCommand();
+            c2.CommandText = "SELECT 1 FROM scrape_jobs WHERE status IN('queued','running') LIMIT 1";
+            if (c2.ExecuteScalar() is not null) KickJobsRunner(db);
+        });
+    }
+
+    private static async Task JobWorkerLoopAsync(Db db)
+    {
+        while (true)
+        {
+            (int id, string code)? claim;
+            try
+            {
+                claim = await ClaimJobAsync(db);
+            }
+            catch (Exception ex)
+            {
+                Log.Info("刮削队列认领失败：" + RootMsg(ex));
+                return;
+            }
+            if (claim is null) return;
+            var (id, code) = claim.Value;
+            ScrapeAutoResult res;
+            try
+            {
+                res = await ScrapeAutoAsync(db, code);
+            }
+            catch (Exception ex)
+            {
+                res = new ScrapeAutoResult(false, code, "", RootMsg(ex), 0, 0, false, -1);
+            }
+            try
+            {
+                await FinishJobAsync(db, id, res);
+            }
+            catch (Exception ex)
+            {
+                Log.Info($"刮削任务 #{id} 状态写回失败：" + RootMsg(ex));
+            }
+        }
+    }
+
+    // UPDATE...RETURNING 单语句完成出队与置位，并发 worker 不会认领到同一行
+    private static async Task<(int id, string code)?> ClaimJobAsync(Db db)
+    {
+        using var conn = db.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            UPDATE scrape_jobs SET status='running'
+            WHERE id = (SELECT id FROM scrape_jobs WHERE status='queued' ORDER BY id LIMIT 1)
+            RETURNING id, code
+            """;
+        using var r = await cmd.ExecuteReaderAsync();
+        if (!await r.ReadAsync()) return null;
+        return (r.GetInt32(0), r.GetString(1));
+    }
+
+    private static async Task FinishJobAsync(Db db, int id, ScrapeAutoResult res)
+    {
+        using var conn = db.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            UPDATE scrape_jobs SET status=$s, covers=$c, stills=$st, title=$t, message=$m,
+                updated=$u, movie_id=$mid, finished_at=datetime('now','localtime') WHERE id=$id
+            """;
+        cmd.Parameters.AddWithValue("$s", res.Ok ? "done" : "fail");
+        cmd.Parameters.AddWithValue("$c", res.Covers);
+        cmd.Parameters.AddWithValue("$st", res.Samples);
+        cmd.Parameters.AddWithValue("$t", res.Title);
+        cmd.Parameters.AddWithValue("$m", res.Message);
+        cmd.Parameters.AddWithValue("$u", res.Updated ? 1 : 0);
+        cmd.Parameters.AddWithValue("$mid", res.MovieId < 0 ? DBNull.Value : res.MovieId);
+        cmd.Parameters.AddWithValue("$id", id);
+        await cmd.ExecuteNonQueryAsync();
+    }
+
+    private static string PostersDirStatic = "";
+
+    private static int _importRunner;
+
+    private static void KickImportRunner(Db db, string postersDir)
+    {
+        if (Interlocked.CompareExchange(ref _importRunner, 1, 0) != 0) return;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                while (true)
+                {
+                    int id; string root, foldersJson;
+                    using (var conn = db.Open())
+                    using (var cmd = conn.CreateCommand())
+                    {
+                        cmd.CommandText = "SELECT id, root, folders FROM import_jobs WHERE status='running' ORDER BY id LIMIT 1";
+                        using var r = cmd.ExecuteReader();
+                        if (!r.Read()) return;
+                        id = r.GetInt32(0);
+                        root = r.GetString(1);
+                        foldersJson = r.GetString(2);
+                    }
+                    RunImportJob(db, postersDir, id, root, foldersJson);
+                }
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    using var conn = db.Open();
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = "UPDATE import_jobs SET status='fail', message=$m, finished_at=datetime('now','localtime') WHERE status='running'";
+                    cmd.Parameters.AddWithValue("$m", RootMsg(ex));
+                    cmd.ExecuteNonQuery();
+                }
+                catch { }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _importRunner, 0);
+            }
+            try
+            {
+                using var chk = db.Open();
+                using var c2 = chk.CreateCommand();
+                c2.CommandText = "SELECT 1 FROM import_jobs WHERE status='running' LIMIT 1";
+                if (c2.ExecuteScalar() is not null) KickImportRunner(db, postersDir);
+            }
+            catch { }
+        });
+    }
+
+    private static void RunImportJob(Db db, string postersDir, int id, string root, string foldersJson)
+    {
+        string[] folders;
+        try { folders = JsonSerializer.Deserialize<string[]>(foldersJson) ?? []; }
+        catch { folders = []; }
+        var rootFull = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
+        var done = 0;
+        var errors = new List<string>();
+        var status = "done";
+        try
+        {
+            using var conn = db.Open();
+            foreach (var folder in folders)
+            {
+                using (var c = db.Open())
+                using (var chk = c.CreateCommand())
+                {
+                    chk.CommandText = "SELECT cancel FROM import_jobs WHERE id=$id";
+                    chk.Parameters.AddWithValue("$id", id);
+                    if (chk.ExecuteScalar() is long l && l == 1) { status = "canceled"; break; }
+                }
+                using (var c = db.Open())
+                using (var up = c.CreateCommand())
+                {
+                    up.CommandText = "UPDATE import_jobs SET current=$cur, done_count=$d, errors=$e WHERE id=$id";
+                    up.Parameters.AddWithValue("$cur", Path.GetFileName(folder.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)));
+                    up.Parameters.AddWithValue("$d", done);
+                    up.Parameters.AddWithValue("$e", JsonSerializer.Serialize(errors));
+                    up.Parameters.AddWithValue("$id", id);
+                    up.ExecuteNonQuery();
+                }
+                var err = ImportOneFolder(db, postersDir, conn, rootFull, folder);
+                if (err is null) done++;
+                else errors.Add(err);
+            }
+        }
+        catch (Exception ex)
+        {
+            status = "fail";
+            errors.Add(RootMsg(ex));
+        }
+        using (var fin = db.Open())
+        using (var cmd = fin.CreateCommand())
+        {
+            cmd.CommandText = """
+                UPDATE import_jobs SET status=$s, done_count=$d, current='', message=$m, errors=$e,
+                    finished_at=datetime('now','localtime') WHERE id=$id
+            """;
+            cmd.Parameters.AddWithValue("$s", status);
+            cmd.Parameters.AddWithValue("$d", done);
+            cmd.Parameters.AddWithValue("$m", status switch
+            {
+                "fail" => errors.LastOrDefault() ?? "导入失败",
+                "canceled" => "已取消",
+                _ => ""
+            });
+            cmd.Parameters.AddWithValue("$e", JsonSerializer.Serialize(errors));
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.ExecuteNonQuery();
+        }
+        BumpMeta();
+    }
+
+    private static string? ImportOneFolder(Db db, string postersDir, SqliteConnection conn, string rootFull, string folder)
+    {
+        var dir = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar);
+        if (Path.GetDirectoryName(dir)?.Replace('\\', '/') != rootFull.Replace('\\', '/'))
+            return folder + "：不是扫描根目录的直接子文件夹";
+        var imgs = ListImages(dir);
+        var nfo = TryParseNfo(dir);
+        var samples = ListSampleImages(dir);
+        var pool = imgs.Count > 0 ? imgs : samples;
+        if (pool.Count == 0) return folder + "：没有图片";
+        try
+        {
+            using var tx = conn.BeginTransaction();
+            var folderName = Path.GetFileName(dir);
+            var cover = PickCoverSmart(dir, pool, nfo);
+            var highlights = samples.Count > 0 && imgs.Count > 0
+                ? samples
+                : pool.Where(f => f != cover).ToList();
+            var input2 = new MovieInput(
+                nfo?.Title ?? folderName,
+                nfo?.Year,
+                nfo?.Director,
+                nfo?.Cast,
+                nfo?.Company,
+                nfo?.Series,
+                NormCode(nfo?.Code ?? ParseCode(folderName)),
+                nfo?.ReleaseDate,
+                nfo?.Duration,
+                0,
+                nfo?.Plot,
+                nfo?.Tags,
+                "",
+                nfo?.OriginalTitle,
+                nfo?.Label,
+                null);
+            var id = -1;
+            try { id = (int)InsertMovie(conn, input2, null); }
+            catch (SqliteException ex) when (ex.SqliteErrorCode == 19 && !string.IsNullOrEmpty(input2.Code))
+            {
+                var dup = FindActiveMovieByCode(conn, input2.Code);
+                return folder + "：番号 " + input2.Code + " 已存在"
+                    + (dup is null ? "，已跳过" : $"（影片 #{dup.Value.Id}《{dup.Value.Title}》），已跳过");
+            }
+            var movieDir = Path.Combine(postersDir, id.ToString());
+            Directory.CreateDirectory(movieDir);
+            var ts = DateTimeOffset.Now.ToUnixTimeMilliseconds();
+            var coverExt = Path.GetExtension(cover).ToLowerInvariant();
+            var coverName = $"poster_{ts}{coverExt}";
+            File.Copy(cover, Path.Combine(movieDir, coverName), true);
+            string thumbUrl;
+            try
+            {
+                var thumbName = ThumbNameFor(coverName);
+                var pc = PrefixCropFor(db, input2.Code);
+                MakeThumbnail(Path.Combine(movieDir, coverName), Path.Combine(movieDir, thumbName), pc?.X, pc?.W);
+                thumbUrl = $"/posters/{id}/" + thumbName;
+            }
+            catch
+            {
+                thumbUrl = $"/posters/{id}/" + coverName;
+            }
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "UPDATE movies SET poster=$poster, thumb=$thumb WHERE id=$id";
+                cmd.Parameters.AddWithValue("$poster", $"/posters/{id}/" + coverName);
+                cmd.Parameters.AddWithValue("$thumb", thumbUrl);
+                cmd.Parameters.AddWithValue("$id", id);
+                cmd.ExecuteNonQuery();
+            }
+            var sort = 0;
+            foreach (var img in highlights.Where(f => f != cover))
+            {
+                var ext = Path.GetExtension(img).ToLowerInvariant();
+                var name = $"hl_{ts}_{sort}{ext}";
+                File.Copy(img, Path.Combine(movieDir, name), true);
+                InsertAttachmentRow(conn, new AttachmentDto(0, id, ext == ".gif" ? "gif" : "image", $"/posters/{id}/" + name, sort));
+                sort++;
+            }
+            tx.Commit();
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return folder + "：" + ex.Message;
+        }
+    }
+
+    private static object ImportJobDto(int id, SqliteDataReader r) => new
+    {
+        id,
+        root = r.GetString(1),
+        status = r.GetString(2),
+        total = r.GetInt32(3),
+        doneCount = r.GetInt32(4),
+        current = r.GetString(5),
+        message = r.GetString(6),
+        errors = JsonErrors(r.GetString(7)),
+        createdAt = r.GetString(8),
+        finishedAt = r.GetString(9)
+    };
+
+    private static string[] JsonErrors(string json)
+    {
+        try { return JsonSerializer.Deserialize<string[]>(json) ?? []; }
+        catch { return []; }
+    }
+
+    private static async Task<ScrapeLookupResult> LookupAsync(Db db, string q)
+    {
+        return await AmaneLookup(db, q);
+    }
+
+    private static async Task<int> AddSamplesAsync(SqliteConnection conn, int id, string[] urls, string amaneBase, string amaneToken)
+    {
+        var list = urls.Where(u => !string.IsNullOrWhiteSpace(u) && u.StartsWith("http")).ToArray();
+        if (list.Length == 0) return 0;
+        var existing = ReadAttachments(conn, id);
+        var sort = existing.Length;
+        var downloaded = new HashSet<string>(existing.Select(a => a.SourceUrl).Where(s => s.Length > 0), StringComparer.OrdinalIgnoreCase);
+        var dir = Path.Combine(PostersDirStatic, id.ToString());
+        Directory.CreateDirectory(dir);
+        var hashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var f in Directory.EnumerateFiles(dir))
+            hashes.Add(Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(File.ReadAllBytes(f))));
+        var added = 0;
+        var pending = list.Where(u => downloaded.Add(u)).ToArray();
+        using var sem = new SemaphoreSlim(6);
+        var fetches = pending.Select(async u =>
+        {
+            await sem.WaitAsync();
+            try
+            {
+                if (u.StartsWith(amaneBase, StringComparison.OrdinalIgnoreCase))
+                    return (u, bytes: (byte[]?)await AmaneGetBytesAsync(u, amaneToken));
+                return (u, bytes: (byte[]?)[]);
+            }
+            catch { return (u, bytes: (byte[]?)null); }
+            finally { sem.Release(); }
+        });
+        var fetched = await Task.WhenAll(fetches);
+        foreach (var (u, bytes) in fetched)
+        {
+            if (bytes is null || bytes.Length == 0) continue;
+            if (!hashes.Add(Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(bytes)))) continue;
+            var ext = ExtFromBytes(bytes);
+            var name = $"hl_{DateTimeOffset.Now.ToUnixTimeMilliseconds()}_{sort}{ext}";
+            await File.WriteAllBytesAsync(Path.Combine(dir, name), bytes);
+            InsertAttachmentRow(conn, new AttachmentDto(0, id, ext == ".gif" ? "gif" : "image", $"/posters/{id}/" + name, sort, u));
+            sort++;
+            added++;
+        }
+        return added;
+    }
+
+    // 返回是否真正落盘封面：数据 URL 非法/空字节/异常时早退返回 false，调用方据此计数，避免 covers 虚增
+    private static async Task<bool> SaveCoverFromDataUrlAsync(Db db, int id, string dataUrl)
+    {
+        try
+        {
+            var comma = dataUrl.IndexOf(',');
+            if (comma < 0) return false;
+            var bytes = Convert.FromBase64String(dataUrl[(comma + 1)..]);
+            if (bytes.Length == 0) return false;
+            var ext = ExtFromBytes(bytes);
+            var dir = Path.Combine(PostersDirStatic, id.ToString());
+            Directory.CreateDirectory(dir);
+            var name = $"poster_{DateTimeOffset.Now.ToUnixTimeMilliseconds()}{ext}";
+            await File.WriteAllBytesAsync(Path.Combine(dir, name), bytes);
+            string thumbUrl;
+            try
+            {
+                string? code;
+                double? mx = null, mw = null;
+                using (var cq = db.Open())
+                using (var cmd0 = cq.CreateCommand())
+                {
+                    cmd0.CommandText = "SELECT code,crop_x,crop_w FROM movies WHERE id=$id";
+                    cmd0.Parameters.AddWithValue("$id", id);
+                    using var cr = cmd0.ExecuteReader();
+                    if (cr.Read())
+                    {
+                        code = cr.IsDBNull(0) ? null : cr.GetString(0);
+                        mx = cr.IsDBNull(1) ? null : cr.GetDouble(1);
+                        mw = cr.IsDBNull(2) ? null : cr.GetDouble(2);
+                    }
+                    else code = null;
+                }
+                var ec = EffectiveCrop(mx, mw, db, code);
+                var thumbName = ThumbNameFor(name);
+                MakeThumbnail(Path.Combine(dir, name), Path.Combine(dir, thumbName), ec?.X, ec?.W);
+                thumbUrl = $"/posters/{id}/" + thumbName;
+            }
+            catch
+            {
+                thumbUrl = $"/posters/{id}/" + name;
+            }
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE movies SET poster=$p, thumb=$t WHERE id=$id";
+            cmd.Parameters.AddWithValue("$p", $"/posters/{id}/" + name);
+            cmd.Parameters.AddWithValue("$t", thumbUrl);
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.ExecuteNonQuery();
+            return true;
+        }
+        catch { return false; }
+    }
+
+}

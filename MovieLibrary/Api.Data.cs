@@ -1,0 +1,498 @@
+using System.Globalization;
+using System.Net.Http;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using System.Xml.Linq;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.StaticFiles;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using SixLabors.ImageSharp;
+using SixLabors.ImageSharp.Formats.Jpeg;
+using SixLabors.ImageSharp.PixelFormats;
+using SixLabors.ImageSharp.Processing;
+using Color = SixLabors.ImageSharp.Color;
+using Rectangle = SixLabors.ImageSharp.Rectangle;
+using Size = SixLabors.ImageSharp.Size;
+
+namespace MovieLibrary;
+
+public static partial class Api
+{
+    private static void BindInput(SqliteCommand cmd, MovieInput input)
+    {
+        cmd.Parameters.AddWithValue("$title", input.Title.Trim());
+        var year = input.Year;
+        if (year is null or 0 && input.ReleaseDate is { Length: >= 4 } rd
+            && int.TryParse(rd[..4], out var ry) && ry is >= 1888 and <= 2100)
+            year = ry;
+        cmd.Parameters.AddWithValue("$year", (object?)year ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$director", input.Director?.Trim() ?? "");
+        cmd.Parameters.AddWithValue("$cast", input.Cast?.Trim() ?? "");
+        cmd.Parameters.AddWithValue("$company", input.Company?.Trim() ?? "");
+        cmd.Parameters.AddWithValue("$series", input.Series?.Trim() ?? "");
+        cmd.Parameters.AddWithValue("$original_title", input.OriginalTitle?.Trim() ?? "");
+        cmd.Parameters.AddWithValue("$label", input.Label?.Trim() ?? "");
+        cmd.Parameters.AddWithValue("$source", input.Source?.Trim() ?? "");
+        cmd.Parameters.AddWithValue("$code", NormCode(input.Code));
+        cmd.Parameters.AddWithValue("$release_date", input.ReleaseDate?.Trim() ?? "");
+        cmd.Parameters.AddWithValue("$duration", input.Duration ?? 0);
+        cmd.Parameters.AddWithValue("$rating", Math.Clamp(input.Rating, 0, 5));
+        cmd.Parameters.AddWithValue("$review", input.Review ?? "");
+        cmd.Parameters.AddWithValue("$comment", input.Comment ?? "");
+        var poster = input.Poster?.Trim() ?? "";
+        cmd.Parameters.AddWithValue("$poster", poster);
+        cmd.Parameters.AddWithValue("$thumb", poster.StartsWith("/posters/") ? "" : poster);
+    }
+
+    private static long InsertMovie(SqliteConnection conn, MovieInput input, int? id)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = id.HasValue
+            ? """
+              INSERT INTO movies(id,title,year,director,cast,company,series,original_title,label,source,code,release_date,duration,rating,review,comment,poster,thumb)
+              VALUES($id,$title,$year,$director,$cast,$company,$series,$original_title,$label,$source,$code,$release_date,$duration,$rating,$review,$comment,$poster,$thumb);
+              """
+            : """
+              INSERT INTO movies(title,year,director,cast,company,series,original_title,label,source,code,release_date,duration,rating,review,comment,poster,thumb)
+              VALUES($title,$year,$director,$cast,$company,$series,$original_title,$label,$source,$code,$release_date,$duration,$rating,$review,$comment,$poster,$thumb)
+              RETURNING id;
+              """;
+        BindInput(cmd, input);
+        if (id.HasValue)
+        {
+            cmd.Parameters.AddWithValue("$id", id.Value);
+            cmd.ExecuteNonQuery();
+            ReplaceTags(conn, id.Value, input.Tags);
+            return id.Value;
+        }
+        var newId = Convert.ToInt64(cmd.ExecuteScalar());
+        ReplaceTags(conn, (int)newId, input.Tags);
+        return newId;
+    }
+
+    internal static void ReplaceTags(SqliteConnection conn, int movieId, string[]? tags)
+    {
+        using var del = conn.CreateCommand();
+        del.CommandText = "DELETE FROM movie_tags WHERE movie_id=$id";
+        del.Parameters.AddWithValue("$id", movieId);
+        del.ExecuteNonQuery();
+        if (tags is null) return;
+        foreach (var tag in NormalizeTags(conn, tags))
+        {
+            using var ins = conn.CreateCommand();
+            ins.CommandText = "INSERT OR IGNORE INTO movie_tags(movie_id,tag) VALUES($id,$tag)";
+            ins.Parameters.AddWithValue("$id", movieId);
+            ins.Parameters.AddWithValue("$tag", tag);
+            ins.ExecuteNonQuery();
+            using var reg = conn.CreateCommand();
+            reg.CommandText = "INSERT OR IGNORE INTO tags(name) VALUES($tag)";
+            reg.Parameters.AddWithValue("$tag", tag);
+            reg.ExecuteNonQuery();
+        }
+    }
+
+    internal static Dictionary<string, (string[] Members, int Level)> LoadComposites(SqliteConnection conn)
+    {
+        var d = new Dictionary<string, (string[], int)>(StringComparer.OrdinalIgnoreCase);
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT name, members, level FROM tag_composites ORDER BY name";
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            var members = (JsonSerializer.Deserialize<string[]>(r.GetString(1)) ?? [])
+                .Select(NormTag).Where(m => m.Length > 0).Distinct().ToArray();
+            d[NormTag(r.GetString(0))] = (members, r.GetInt32(2));
+        }
+        return d;
+    }
+
+    internal static List<string> ExpandTagNames(SqliteConnection conn, IEnumerable<string?> names)
+    {
+        var comps = LoadComposites(conn);
+        var leaves = new List<string>();
+        var seen = new HashSet<string>();
+        void Walk(string name, HashSet<string> path)
+        {
+            name = NormTag(name);
+            if (name.Length == 0 || !path.Add(name)) return;
+            if (comps.TryGetValue(name, out var c))
+                foreach (var m in c.Members) Walk(m, path);
+            else if (seen.Add(name)) leaves.Add(name);
+            path.Remove(name);
+        }
+        foreach (var n in names) Walk(n ?? "", new HashSet<string>());
+        return leaves;
+    }
+
+    internal static bool BaseTagExists(SqliteConnection conn, string name)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT 1 FROM tags WHERE name=$n COLLATE NOCASE UNION SELECT 1 FROM movie_tags WHERE tag=$n COLLATE NOCASE LIMIT 1";
+        cmd.Parameters.AddWithValue("$n", name);
+        return cmd.ExecuteScalar() is not null;
+    }
+
+    internal static void RemapCompositeMembers(SqliteConnection conn, Dictionary<string, string> map)
+    {
+        var comps = LoadComposites(conn);
+        var empty = new List<string>();
+        foreach (var (name, c) in comps)
+        {
+            var nm = c.Members.Select(m => map.TryGetValue(m, out var t) ? t : m).Select(NormTag).Distinct().ToArray();
+            if (nm.SequenceEqual(c.Members)) continue;
+            if (nm.Length == 0) { empty.Add(name); continue; }
+            using var up = conn.CreateCommand();
+            up.CommandText = "UPDATE tag_composites SET members=$m WHERE name=$n";
+            up.Parameters.AddWithValue("$m", JsonSerializer.Serialize(nm));
+            up.Parameters.AddWithValue("$n", name);
+            up.ExecuteNonQuery();
+        }
+        if (empty.Count > 0) PruneComposites(conn, empty);
+    }
+
+    internal static void PruneComposites(SqliteConnection conn, List<string> removed)
+    {
+        var gone = new HashSet<string>(removed.Select(NormTag), StringComparer.OrdinalIgnoreCase);
+        while (true)
+        {
+            var comps = LoadComposites(conn);
+            var newly = new List<string>();
+            foreach (var (name, c) in comps)
+            {
+                if (gone.Contains(name)) continue;
+                var nm = c.Members.Where(m => !gone.Contains(m)).ToArray();
+                if (nm.Length == c.Members.Length) continue;
+                if (nm.Length == 0) { newly.Add(name); continue; }
+                using var up = conn.CreateCommand();
+                up.CommandText = "UPDATE tag_composites SET members=$m WHERE name=$n";
+                up.Parameters.AddWithValue("$m", JsonSerializer.Serialize(nm));
+                up.Parameters.AddWithValue("$n", name);
+                up.ExecuteNonQuery();
+            }
+            if (newly.Count == 0) break;
+            foreach (var n in newly) gone.Add(n);
+        }
+        foreach (var n in gone)
+        {
+            using var del = conn.CreateCommand();
+            del.CommandText = "DELETE FROM tag_composites WHERE name=$n";
+            del.Parameters.AddWithValue("$n", n);
+            del.ExecuteNonQuery();
+        }
+    }
+
+    private static (string WhereSql, List<SqliteParameter> Pars) BuildMovieFilter(SqliteConnection conn, string? q, string?[] tag, string? series, string? cast, string? label, double? minRate, int? year)
+    {
+        var where = new List<string> { "m.deleted_at IS NULL" };
+        var pars = new List<SqliteParameter>();
+        void Add(string cond, string name, object? value)
+        {
+            where.Add(cond);
+            pars.Add(new SqliteParameter(name, value ?? DBNull.Value));
+        }
+        if (!string.IsNullOrWhiteSpace(q))
+            Add("(m.title LIKE $q OR m.director LIKE $q OR m.cast LIKE $q OR m.company LIKE $q OR m.series LIKE $q OR m.review LIKE $q)", "$q", $"%{q.Trim()}%");
+        if (tag is not null)
+        {
+            var ti = 0;
+            foreach (var t in ExpandTagNames(conn, tag))
+            {
+                Add($"EXISTS(SELECT 1 FROM movie_tags t WHERE t.movie_id=m.id AND t.tag=$tg{ti})", $"$tg{ti}", t);
+                ti++;
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(series))
+            Add("m.series = $series", "$series", series);
+        if (!string.IsNullOrWhiteSpace(cast))
+            Add("m.cast LIKE $cast", "$cast", $"%{cast.Trim()}%");
+        if (!string.IsNullOrWhiteSpace(label))
+            Add("m.label = $label", "$label", label);
+        if (minRate is > 0)
+            Add("m.rating >= $minRate", "$minRate", minRate.Value);
+        if (year.HasValue)
+            Add("m.year = $year", "$year", year.Value);
+        return (where.Count > 0 ? "WHERE " + string.Join(" AND ", where) : "", pars);
+    }
+
+    internal static IEnumerable<string> NormalizeTags(SqliteConnection conn, string[] tags)
+    {
+        var rules = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT source, target FROM tag_rules";
+        using (var r = cmd.ExecuteReader())
+            while (r.Read()) rules[NormTag(r.GetString(0))] = NormTag(r.GetString(1));
+        return tags.Select(NormTag)
+            .Select(t => rules.TryGetValue(t, out var tgt) ? tgt : t)
+            .Where(t => t.Length > 0)
+            .Distinct();
+    }
+
+    internal static int ApplyTagRules(SqliteConnection conn, string[] sources, string target)
+    {
+        var n = 0;
+        var t = NormTag(target);
+        foreach (var raw in sources)
+        {
+            var s = NormTag(raw);
+            if (s.Length == 0 || s == t) continue;
+            using var mv = conn.CreateCommand();
+            mv.CommandText = "UPDATE OR IGNORE movie_tags SET tag=$t WHERE tag=$s COLLATE NOCASE";
+            mv.Parameters.AddWithValue("$t", t);
+            mv.Parameters.AddWithValue("$s", s);
+            n += mv.ExecuteNonQuery();
+            using var del = conn.CreateCommand();
+            del.CommandText = "DELETE FROM movie_tags WHERE tag=$s COLLATE NOCASE";
+            del.Parameters.AddWithValue("$s", s);
+            del.ExecuteNonQuery();
+            using var mvGrp = conn.CreateCommand();
+            mvGrp.CommandText = "INSERT OR IGNORE INTO tag_group(tag,grp) SELECT $t,grp FROM tag_group WHERE tag=$s COLLATE NOCASE; DELETE FROM tag_group WHERE tag=$s COLLATE NOCASE";
+            mvGrp.Parameters.AddWithValue("$t", t);
+            mvGrp.Parameters.AddWithValue("$s", s);
+            mvGrp.ExecuteNonQuery();
+            using var mvReg = conn.CreateCommand();
+            mvReg.CommandText = "INSERT OR IGNORE INTO tags(name) SELECT $t FROM tags WHERE name=$s COLLATE NOCASE; DELETE FROM tags WHERE name=$s COLLATE NOCASE";
+            mvReg.Parameters.AddWithValue("$t", t);
+            mvReg.Parameters.AddWithValue("$s", s);
+            mvReg.ExecuteNonQuery();
+            using var rule = conn.CreateCommand();
+            rule.CommandText = "INSERT OR REPLACE INTO tag_rules(source,target) VALUES($s,$t)";
+            rule.Parameters.AddWithValue("$t", t);
+            rule.Parameters.AddWithValue("$s", s);
+            rule.ExecuteNonQuery();
+            using var rechain = conn.CreateCommand();
+            rechain.CommandText = "UPDATE tag_rules SET target=$t WHERE target=$s COLLATE NOCASE AND source<>$s";
+            rechain.Parameters.AddWithValue("$t", t);
+            rechain.Parameters.AddWithValue("$s", s);
+            rechain.ExecuteNonQuery();
+        }
+        return n;
+    }
+
+    private static List<MovieDto> ReadMovies(SqliteConnection conn, SqliteCommand cmd)
+    {
+        var list = new List<MovieDto>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            list.Add(new MovieDto(
+                r.GetInt32(r.GetOrdinal("id")),
+                r.GetString(r.GetOrdinal("title")),
+                r.IsDBNull(r.GetOrdinal("year")) ? null : r.GetInt32(r.GetOrdinal("year")),
+                r.GetString(r.GetOrdinal("director")),
+                r.GetString(r.GetOrdinal("cast")),
+                r.GetString(r.GetOrdinal("company")),
+                r.GetString(r.GetOrdinal("series")),
+                r.GetString(r.GetOrdinal("code")),
+                r.GetString(r.GetOrdinal("release_date")),
+                r.GetInt32(r.GetOrdinal("duration")),
+                r.GetDouble(r.GetOrdinal("rating")),
+                r.GetString(r.GetOrdinal("review")),
+                r.GetString(r.GetOrdinal("poster")),
+                r.GetString(r.GetOrdinal("thumb")),
+                [],
+                r.GetString(r.GetOrdinal("created_at")),
+                [],
+                r.GetString(r.GetOrdinal("original_title")),
+                r.GetString(r.GetOrdinal("label")),
+                r.GetString(r.GetOrdinal("source")),
+                r.GetString(r.GetOrdinal("comment")),
+                r.IsDBNull(r.GetOrdinal("crop_x")) ? null : r.GetDouble(r.GetOrdinal("crop_x")),
+                r.IsDBNull(r.GetOrdinal("crop_w")) ? null : r.GetDouble(r.GetOrdinal("crop_w"))));
+        }
+        r.Close();
+        if (list.Count == 0) return list;
+        var names = new string[list.Count];
+        for (var i = 0; i < list.Count; i++) names[i] = "$id" + i;
+        var inSql = string.Join(",", names);
+        var tagsByMovie = new Dictionary<int, List<string>>();
+        using (var tagCmd = conn.CreateCommand())
+        {
+            tagCmd.CommandText = $"SELECT movie_id, tag FROM movie_tags WHERE movie_id IN ({inSql}) ORDER BY tag";
+            for (var i = 0; i < list.Count; i++) tagCmd.Parameters.AddWithValue(names[i], list[i].Id);
+            using var tr = tagCmd.ExecuteReader();
+            while (tr.Read())
+            {
+                var mid = tr.GetInt32(0);
+                if (!tagsByMovie.TryGetValue(mid, out var tl)) tagsByMovie[mid] = tl = new List<string>();
+                tl.Add(tr.GetString(1));
+            }
+        }
+        var attByMovie = new Dictionary<int, List<AttachmentDto>>();
+        using (var attCmd = conn.CreateCommand())
+        {
+            attCmd.CommandText = $"SELECT id,movie_id,kind,path,sort,source_url FROM attachments WHERE movie_id IN ({inSql}) ORDER BY sort, id";
+            for (var i = 0; i < list.Count; i++) attCmd.Parameters.AddWithValue(names[i], list[i].Id);
+            using var ar = attCmd.ExecuteReader();
+            while (ar.Read())
+            {
+                var mid = ar.GetInt32(1);
+                if (!attByMovie.TryGetValue(mid, out var al)) attByMovie[mid] = al = new List<AttachmentDto>();
+                al.Add(new AttachmentDto(ar.GetInt32(0), mid, ar.GetString(2), ar.GetString(3), ar.GetInt32(4), ar.GetString(5)));
+            }
+        }
+        for (var i = 0; i < list.Count; i++)
+            list[i] = list[i] with
+            {
+                Tags = tagsByMovie.TryGetValue(list[i].Id, out var tl) ? tl.ToArray() : [],
+                Attachments = attByMovie.TryGetValue(list[i].Id, out var al) ? al.ToArray() : []
+            };
+        return list;
+    }
+
+    private static AttachmentDto[] ReadAttachments(SqliteConnection conn, int movieId)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT id,movie_id,kind,path,sort,source_url FROM attachments WHERE movie_id=$id ORDER BY sort, id";
+        cmd.Parameters.AddWithValue("$id", movieId);
+        var list = new List<AttachmentDto>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+            list.Add(new AttachmentDto(r.GetInt32(0), r.GetInt32(1), r.GetString(2), r.GetString(3), r.GetInt32(4), r.GetString(5)));
+        return list.ToArray();
+    }
+
+    private static MovieDto? GetMovie(SqliteConnection conn, int id)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT m.* FROM movies m WHERE m.id=$id AND m.deleted_at IS NULL";
+        cmd.Parameters.AddWithValue("$id", id);
+        return ReadMovies(conn, cmd).FirstOrDefault();
+    }
+
+    private static void DeletePosterFiles(MovieDto movie, string postersDir)
+    {
+        foreach (var url in new[] { movie.Poster, movie.Thumb })
+        {
+            var rel = RelativeUrl(url);
+            if (rel.Length == 0) continue;
+            var path = Path.Combine(postersDir, rel.Replace('/', Path.DirectorySeparatorChar));
+            try { if (File.Exists(path)) File.Delete(path); } catch { }
+        }
+    }
+
+    // 解码像素上限：ImageSharp 2.x 无内建限制，超大图（解压炸弹）在分配像素缓冲前先按头部尺寸拒绝，避免内存膨胀
+    private const long MaxDecodePixels = 40_000_000; // 40MP
+
+    // 缩略图恒为 JPEG 编码，文件名统一用 .jpg 扩展名，避免沿用源图扩展名（如 .webp）造成扩展名与实际编码不符
+    internal static string ThumbNameFor(string posterFileName) =>
+        "thumb_" + Path.ChangeExtension(posterFileName, ".jpg");
+
+    internal static void MakeThumbnail(string source, string dest, double? cropX = null, double? cropW = null)
+    {
+        // 先只读头部拿尺寸做上限校验，再解码像素（ImageSharp 支持 webp，GDI+ 不支持）
+        var info = SixLabors.ImageSharp.Image.Identify(source);
+        if (info is null || (long)info.Width * info.Height > MaxDecodePixels)
+            throw new InvalidOperationException($"图片像素超过解码上限 {MaxDecodePixels}");
+        using var img = SixLabors.ImageSharp.Image.Load<Rgba32>(source);
+        // 裁切只做横向：有自定义窗口（单片覆盖或前缀规则）按窗口取；否则完整封面（宽高比≥1.2）默认取右侧 0.46 宽（ABP-340 标准），竖版不裁
+        double ratio, xStart;
+        if (cropW is > 0 and <= 1)
+        {
+            ratio = cropW.Value;
+            xStart = Math.Clamp(cropX ?? 1 - ratio, 0, 1 - ratio);
+        }
+        else
+        {
+            ratio = img.Width * 5 >= img.Height * 6 ? 0.46 : 1.0;
+            xStart = 1 - ratio;
+        }
+        var fw = Math.Clamp((int)Math.Round(img.Width * ratio), 1, img.Width);
+        var left = Math.Clamp((int)Math.Round(img.Width * xStart), 0, img.Width - fw);
+        // 小 cover 宽度统一为 ABP-340 标准（800×0.46=368），高度按裁切窗口等比；
+        // 高度不足 536（卡片标准高）时补白到 368x536、垂直居中，避免前端 cover 放大
+        var width = 368;
+        var height = (int)Math.Round(img.Height * (double)width / fw);
+        var canvasH = Math.Max(height, 536);
+        img.Mutate(ctx =>
+        {
+            if (fw < img.Width) ctx.Crop(new Rectangle(left, 0, fw, img.Height));
+            // Pad 模式：等比缩放进 368xcanvasH、不足处白底填充、垂直居中，等价原两段式 DrawImage
+            ctx.Resize(new ResizeOptions
+            {
+                Mode = ResizeMode.Pad,
+                Size = new Size(width, canvasH),
+                PadColor = Color.White,
+                Position = AnchorPositionMode.Center,
+                Sampler = KnownResamplers.Bicubic
+            });
+        });
+        img.SaveAsJpeg(dest, new JpegEncoder { Quality = 82 });
+    }
+
+    // 读取前缀裁切规则（settings cover_crop）：兼容旧数字格式（视为右对齐）与 {w,x} 对象格式
+    internal static Dictionary<string, (double X, double W)> LoadCropRules(Db db)
+    {
+        var result = new Dictionary<string, (double, double)>();
+        Dictionary<string, JsonElement> raw;
+        try { raw = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(db.GetSetting(CoverCropKey, "{}")) ?? []; }
+        catch { return result; }
+        foreach (var (prefix, el) in raw)
+        {
+            var p = (prefix ?? "").Trim().ToUpperInvariant();
+            if (p.Length == 0) continue;
+            try
+            {
+                if (el.ValueKind == JsonValueKind.Number)
+                {
+                    var v = el.GetDouble();
+                    if (v > 0 && v <= 1) result[p] = (1 - v, v);
+                }
+                else if (el.ValueKind == JsonValueKind.Object)
+                {
+                    var w = el.TryGetProperty("w", out var wEl) ? wEl.GetDouble() : 0;
+                    if (w <= 0 || w > 1) continue;
+                    var x = el.TryGetProperty("x", out var xEl) && xEl.ValueKind == JsonValueKind.Number ? xEl.GetDouble() : 1 - w;
+                    x = Math.Clamp(x, 0, 1 - w);
+                    result[p] = (x, w);
+                }
+            }
+            catch { }
+        }
+        return result;
+    }
+
+    // 番号前缀规则：最长前缀优先，大小写不敏感；无匹配返回 null（走默认启发式）
+    internal static (double X, double W)? PrefixCropFor(Db db, string? code)
+    {
+        var c = (code ?? "").Trim().ToUpperInvariant();
+        if (c.Length == 0) return null;
+        (double X, double W)? best = null;
+        var bestLen = 0;
+        foreach (var (prefix, crop) in LoadCropRules(db))
+        {
+            if (prefix.Length <= bestLen || !c.StartsWith(prefix, StringComparison.Ordinal)) continue;
+            best = crop;
+            bestLen = prefix.Length;
+        }
+        return best;
+    }
+
+    // 生效裁切：单片覆盖 > 前缀规则 > null（默认启发式）
+    internal static (double X, double W)? EffectiveCrop(double? movieX, double? movieW, Db db, string? code)
+    {
+        if (movieW is > 0 and <= 1)
+            return (Math.Clamp(movieX ?? 1 - movieW.Value, 0, 1 - movieW.Value), movieW.Value);
+        return PrefixCropFor(db, code);
+    }
+
+    private static string? PosterPathFromUrl(string url)
+    {
+        if (!url.StartsWith("/posters/")) return null;
+        return Path.Combine(PostersDirStatic, url["/posters/".Length..].Replace('/', Path.DirectorySeparatorChar));
+    }
+
+    // 仅当本地头像文件确实存在时才返回其 URL，否则返回空（避免渲染破图）
+    private static string LocalAvatarOrEmpty(string url)
+    {
+        if (string.IsNullOrEmpty(url)) return "";
+        var p = PosterPathFromUrl(url);
+        return p is not null && File.Exists(p) ? url : "";
+    }
+}
