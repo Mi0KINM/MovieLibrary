@@ -30,7 +30,7 @@ cd MovieLibrary
 ```
 - 必须重定向到文件再 tail，直接输出会被截断。
 - build.sh 行为：taskkill 现有实例 → `dotnet publish -c Release -r win-x64 --self-contained false` → 拷贝 dll/exe/json 到 publish-dev 与 publish-v2 → sha256 三处一致性校验 → `--dev` 参数时重启 dev 并探活。
-- **框架依赖版多文件部署是强制的**：火绒安全会拦截单文件 exe 的运行时解包（CreateDirectory Error 5）。bundle 版仅保留为 `MovieLibrary.bundle.exe`，不要用。
+- **框架依赖版多文件部署是强制的**：火绒安全会拦截单文件 exe 的运行时解包（CreateDirectory Error 5）。单文件 bundle 版已删除（2026-12-08），不要再生成或使用。
 
 ## 环境坑（本机实测）
 - curl 必须 `--noproxy '*'`，否则被环境代理拦截报 exit 7。
