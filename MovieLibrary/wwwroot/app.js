@@ -47,8 +47,9 @@ async function api(url, options, timeoutMs = 60000) {
     let data = null;
     try {
       const t = await res.text();
-      if (t && t.length < 200) msg = t.replace(/"/g, '');
-      data = JSON.parse(t);
+      try { data = JSON.parse(t); } catch {}
+      if (data && typeof data.message === 'string' && data.message) msg = data.message;
+      else if (t && t.length < 200) msg = t.replace(/"/g, '');
     } catch {}
     const e = new Error(msg);
     e.status = res.status;
@@ -970,14 +971,14 @@ const app = createApp({
     },
     async removeMovie(m) {
       try {
-        const deleted = await api('/api/movies/' + m.id, { method: 'DELETE' });
+        await api('/api/movies/' + m.id, { method: 'DELETE' });
         this.movies = this.movies.filter(x => x.id !== m.id);
         this.total = Math.max(0, this.total - 1);
         if (this.detail?.id === m.id) this.detail = null;
         this.loadMeta();
         this.showToast(`已删除《${m.title}》`, '撤销', async () => {
           try {
-            await api('/api/movies/restore', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(deleted) });
+            await api('/api/movies/' + m.id + '/restore', { method: 'POST' });
             this.showToast(`已恢复《${m.title}》`);
             await Promise.all([this.reload(), this.loadMeta()]);
           } catch (e) { this.showToast(e.message); }

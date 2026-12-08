@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net.Http;
 using System.Reflection;
 using System.Text;
@@ -107,19 +108,22 @@ public static class Api
             if (string.IsNullOrWhiteSpace(input.Title)) return Results.BadRequest("片名不能为空");
             using var conn = db.Open();
             var code = NormCode(input.Code);
-            if (code.Length > 0)
+            if (code.Length > 0 && FindActiveMovieByCode(conn, code) is { } dup)
+                return Results.Conflict(new { duplicateId = dup.Id, title = dup.Title });
+            try
             {
-                using var dup = conn.CreateCommand();
-                dup.CommandText = "SELECT id, title FROM movies WHERE code=$code COLLATE NOCASE LIMIT 1";
-                dup.Parameters.AddWithValue("$code", code);
-                using var rd = dup.ExecuteReader();
-                if (rd.Read())
-                    return Results.Conflict(new { duplicateId = rd.GetInt64(0), title = rd.GetString(1) });
+                using var tx = conn.BeginTransaction();
+                var id = InsertMovie(conn, input, null);
+                tx.Commit();
+                return Results.Ok(GetMovie(conn, (int)id));
             }
-            using var tx = conn.BeginTransaction();
-            var id = InsertMovie(conn, input, null);
-            tx.Commit();
-            return Results.Ok(GetMovie(conn, (int)id));
+            catch (SqliteException ex) when (ex.SqliteErrorCode == 19)
+            {
+                // 唯一索引兜底：并发新增同番号时后写入者转 409，前端仍按原有合并流程处理
+                if (code.Length > 0 && FindActiveMovieByCode(conn, code) is { } again)
+                    return Results.Conflict(new { duplicateId = again.Id, title = again.Title });
+                return Results.Conflict(new { message = "番号冲突，请重试" });
+            }
         });
 
         app.MapPut("/api/movies/{id:int}", (int id, MovieInput input) =>
@@ -128,25 +132,35 @@ public static class Api
             using var conn = db.Open();
             var old = GetMovie(conn, id);
             if (old is null) return Results.NotFound();
-            using var tx = conn.BeginTransaction();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                UPDATE movies SET title=$title, year=$year, director=$director,
-                    cast=$cast, company=$company, series=$series,
-                    original_title=$original_title, label=$label, source=$source,
-                    code=$code, release_date=$release_date, duration=$duration,
-                    rating=$rating, review=$review, comment=$comment, poster=$poster, thumb=$thumb WHERE id=$id
-                """;
-            BindInput(cmd, input);
-            var newPoster = input.Poster?.Trim() ?? "";
-            var thumb = newPoster == old.Poster ? old.Thumb : newPoster;
-            cmd.Parameters["$thumb"].Value = thumb;
-            cmd.Parameters.AddWithValue("$id", id);
-            cmd.ExecuteNonQuery();
-            ReplaceTags(conn, id, input.Tags);
-            tx.Commit();
-            if (newPoster != old.Poster) DeletePosterFiles(old, postersDir);
-            return Results.Ok(GetMovie(conn, id));
+            try
+            {
+                using var tx = conn.BeginTransaction();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    UPDATE movies SET title=$title, year=$year, director=$director,
+                        cast=$cast, company=$company, series=$series,
+                        original_title=$original_title, label=$label, source=$source,
+                        code=$code, release_date=$release_date, duration=$duration,
+                        rating=$rating, review=$review, comment=$comment, poster=$poster, thumb=$thumb WHERE id=$id
+                    """;
+                BindInput(cmd, input);
+                var newPoster = input.Poster?.Trim() ?? "";
+                var thumb = newPoster == old.Poster ? old.Thumb : newPoster;
+                cmd.Parameters["$thumb"].Value = thumb;
+                cmd.Parameters.AddWithValue("$id", id);
+                cmd.ExecuteNonQuery();
+                ReplaceTags(conn, id, input.Tags);
+                tx.Commit();
+                if (newPoster != old.Poster) DeletePosterFiles(old, postersDir);
+                return Results.Ok(GetMovie(conn, id));
+            }
+            catch (SqliteException ex) when (ex.SqliteErrorCode == 19)
+            {
+                var code = NormCode(input.Code);
+                if (code.Length > 0 && FindActiveMovieByCode(conn, code) is { } dup && dup.Id != id)
+                    return Results.Conflict(new { message = $"番号 {code} 已被《{dup.Title}》使用", duplicateId = dup.Id, title = dup.Title });
+                return Results.Conflict(new { message = "番号冲突，请重试" });
+            }
         });
 
         app.MapDelete("/api/movies/{id:int}", (int id) =>
@@ -155,45 +169,17 @@ public static class Api
             var movie = GetMovie(conn, id);
             if (movie is null) return Results.NotFound();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "DELETE FROM movies WHERE id=$id";
+            cmd.CommandText = "UPDATE movies SET deleted_at=datetime('now','localtime') WHERE id=$id AND deleted_at IS NULL";
             cmd.Parameters.AddWithValue("$id", id);
-            cmd.ExecuteNonQuery();
-            try { Directory.Delete(Path.Combine(postersDir, id.ToString()), true); } catch { }
+            if (cmd.ExecuteNonQuery() == 0) return Results.NotFound();
+            var recycle = MoveMovieFolderToRecycle(postersDir, id);
+            Log.Info($"已删除影片 #{id}《{movie.Title}》，文件移至回收站 {Path.GetFileName(recycle)}");
             return Results.Ok(movie);
         });
 
-        app.MapPost("/api/movies/restore", (MovieDto movie) =>
-        {
-            using var conn = db.Open();
-            using var tx = conn.BeginTransaction();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                INSERT INTO movies(id,title,year,director,cast,company,series,original_title,label,source,rating,review,comment,poster,thumb,created_at)
-                VALUES($id,$title,$year,$director,$cast,$company,$series,$original_title,$label,$source,$rating,$review,$comment,$poster,$thumb,$created)
-                """;
-            cmd.Parameters.AddWithValue("$id", movie.Id);
-            cmd.Parameters.AddWithValue("$title", movie.Title);
-            cmd.Parameters.AddWithValue("$year", (object?)movie.Year ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$director", movie.Director);
-            cmd.Parameters.AddWithValue("$cast", movie.Cast);
-            cmd.Parameters.AddWithValue("$company", movie.Company);
-            cmd.Parameters.AddWithValue("$series", movie.Series);
-            cmd.Parameters.AddWithValue("$original_title", movie.OriginalTitle);
-            cmd.Parameters.AddWithValue("$label", movie.Label);
-            cmd.Parameters.AddWithValue("$source", movie.Source);
-            cmd.Parameters.AddWithValue("$rating", movie.Rating);
-            cmd.Parameters.AddWithValue("$review", movie.Review);
-            cmd.Parameters.AddWithValue("$comment", movie.Comment);
-            cmd.Parameters.AddWithValue("$poster", movie.Poster);
-            cmd.Parameters.AddWithValue("$thumb", movie.Thumb);
-            cmd.Parameters.AddWithValue("$created", movie.CreatedAt);
-            cmd.ExecuteNonQuery();
-            ReplaceTags(conn, movie.Id, movie.Tags);
-            foreach (var a in movie.Attachments)
-                InsertAttachmentRow(conn, a);
-            tx.Commit();
-            return Results.Ok(GetMovie(conn, movie.Id));
-        });
+        app.MapPost("/api/movies/{id:int}/restore", (int id) => RestoreMovie(db, postersDir, id, null));
+
+        app.MapPost("/api/movies/restore", (MovieDto movie) => RestoreMovie(db, postersDir, movie.Id, movie));
 
         app.MapGet("/api/meta", () =>
         {
@@ -205,31 +191,34 @@ public static class Api
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
                 SELECT name, n FROM (
-                    SELECT tag AS name, COUNT(*) AS n FROM movie_tags GROUP BY tag
+                    SELECT mt.tag AS name, COUNT(*) AS n FROM movie_tags mt
+                    JOIN movies m ON m.id = mt.movie_id
+                    WHERE m.deleted_at IS NULL GROUP BY mt.tag
                     UNION
-                    SELECT name, (SELECT COUNT(*) FROM movie_tags mt WHERE mt.tag = tags.name) AS n FROM tags
+                    SELECT name, (SELECT COUNT(*) FROM movie_tags mt JOIN movies m ON m.id = mt.movie_id
+                        WHERE mt.tag = tags.name AND m.deleted_at IS NULL) AS n FROM tags
                 ) ORDER BY n DESC, name;
                 """;
             var tags = new List<object>();
             using (var r = cmd.ExecuteReader())
                 while (r.Read()) tags.Add(new { name = r.GetString(0), count = r.GetInt32(1) });
-            cmd.CommandText = "SELECT DISTINCT year FROM movies WHERE year IS NOT NULL ORDER BY year DESC";
+            cmd.CommandText = "SELECT DISTINCT year FROM movies WHERE deleted_at IS NULL AND year IS NOT NULL ORDER BY year DESC";
             var years = new List<int>();
             using (var r = cmd.ExecuteReader())
                 while (r.Read()) years.Add(r.GetInt32(0));
-            cmd.CommandText = "SELECT DISTINCT series FROM movies WHERE series <> '' ORDER BY series COLLATE NOCASE";
+            cmd.CommandText = "SELECT DISTINCT series FROM movies WHERE deleted_at IS NULL AND series <> '' ORDER BY series COLLATE NOCASE";
             var series = new List<string>();
             using (var r = cmd.ExecuteReader())
                 while (r.Read()) series.Add(r.GetString(0));
-            cmd.CommandText = "SELECT series, COUNT(*) AS n FROM movies WHERE series <> '' GROUP BY series ORDER BY n DESC, series COLLATE NOCASE";
+            cmd.CommandText = "SELECT series, COUNT(*) AS n FROM movies WHERE deleted_at IS NULL AND series <> '' GROUP BY series ORDER BY n DESC, series COLLATE NOCASE";
             var seriesFacets = new List<object>();
             using (var r = cmd.ExecuteReader())
                 while (r.Read()) seriesFacets.Add(new { name = r.GetString(0), count = r.GetInt32(1) });
-            cmd.CommandText = "SELECT label, COUNT(*) AS n FROM movies WHERE label <> '' GROUP BY label ORDER BY n DESC, label COLLATE NOCASE";
+            cmd.CommandText = "SELECT label, COUNT(*) AS n FROM movies WHERE deleted_at IS NULL AND label <> '' GROUP BY label ORDER BY n DESC, label COLLATE NOCASE";
             var labelFacets = new List<object>();
             using (var r = cmd.ExecuteReader())
                 while (r.Read()) labelFacets.Add(new { name = r.GetString(0), count = r.GetInt32(1) });
-            cmd.CommandText = "SELECT m.cast FROM movies m WHERE m.cast <> ''";
+            cmd.CommandText = "SELECT m.cast FROM movies m WHERE m.deleted_at IS NULL AND m.cast <> ''";
             var actorAgg = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             using (var r = cmd.ExecuteReader())
                 while (r.Read())
@@ -263,11 +252,11 @@ public static class Api
                         cat = actorCats.GetValueOrDefault(kv.Key, "")
                     };
                 }).ToList();
-            cmd.CommandText = "SELECT COUNT(*), COALESCE(AVG(NULLIF(rating,0)),0) FROM movies";
+            cmd.CommandText = "SELECT COUNT(*), COALESCE(AVG(NULLIF(rating,0)),0) FROM movies WHERE deleted_at IS NULL";
             long total = 0; double avg = 0;
             using (var r = cmd.ExecuteReader())
                 if (r.Read()) { total = r.GetInt64(0); avg = r.GetDouble(1); }
-            cmd.CommandText = "SELECT COUNT(*) FROM movies WHERE created_at LIKE $prefix";
+            cmd.CommandText = "SELECT COUNT(*) FROM movies WHERE deleted_at IS NULL AND created_at LIKE $prefix";
             cmd.Parameters.AddWithValue("$prefix", DateTime.Now.Year + "%");
             var thisYear = Convert.ToInt32(cmd.ExecuteScalar());
             cmd.CommandText = "SELECT source, target FROM tag_rules ORDER BY source";
@@ -297,26 +286,26 @@ public static class Api
 
         app.MapPost("/api/tags/rename", (TagRenameInput input) =>
         {
-            var target = input.Target?.Trim() ?? "";
+            var target = NormTag(input.Target);
             if (target.Length == 0) return Results.BadRequest("目标标签名不能为空");
             using var conn = db.Open();
             if (LoadComposites(conn).ContainsKey(target)) return Results.BadRequest("目标名与复合标签重名");
             using var tx = conn.BeginTransaction();
-            ApplyTagRules(conn, [input.Source ?? ""], target);
-            RemapCompositeMembers(conn, new Dictionary<string, string> { [(input.Source ?? "").Trim()] = target });
+            ApplyTagRules(conn, [NormTag(input.Source)], target);
+            RemapCompositeMembers(conn, new Dictionary<string, string> { [NormTag(input.Source)] = target });
             tx.Commit();
             return Results.Ok(new { ok = true });
         });
 
         app.MapPost("/api/tags/merge", (TagMergeInput input) =>
         {
-            var target = input.Target?.Trim() ?? "";
+            var target = NormTag(input.Target);
             if (target.Length == 0) return Results.BadRequest("目标标签名不能为空");
             using var conn = db.Open();
             if (LoadComposites(conn).ContainsKey(target)) return Results.BadRequest("目标名与复合标签重名");
             using var tx = conn.BeginTransaction();
             ApplyTagRules(conn, input.Sources ?? [], target);
-            var map = (input.Sources ?? []).Select(s => (s ?? "").Trim()).Where(s => s.Length > 0 && s != target).Distinct().ToDictionary(s => s, _ => target);
+            var map = (input.Sources ?? []).Select(NormTag).Where(s => s.Length > 0 && s != target).Distinct().ToDictionary(s => s, _ => target);
             if (map.Count > 0) RemapCompositeMembers(conn, map);
             tx.Commit();
             return Results.Ok(new { ok = true });
@@ -330,7 +319,7 @@ public static class Api
             var removed = new List<string>();
             foreach (var raw in input.Tags ?? [])
             {
-                var t = raw.Trim();
+                var t = NormTag(raw);
                 if (t.Length == 0) continue;
                 removed.Add(t);
                 if (comps.ContainsKey(t)) continue;
@@ -392,7 +381,7 @@ public static class Api
 
         app.MapPost("/api/tags/add", (TagAddInput input) =>
         {
-            var tag = input.Tag?.Trim() ?? "";
+            var tag = NormTag(input.Tag);
             if (tag.Length == 0) return Results.BadRequest("标签名不能为空");
             using var conn = db.Open();
             if (LoadComposites(conn).ContainsKey(tag)) return Results.BadRequest("该名已是复合标签");
@@ -405,9 +394,9 @@ public static class Api
 
         app.MapPost("/api/composites/add", (CompositeAddInput input) =>
         {
-            var name = input.Name?.Trim() ?? "";
+            var name = NormTag(input.Name);
             if (name.Length == 0) return Results.BadRequest("复合标签名不能为空");
-            var members = (input.Members ?? []).Select(m => (m ?? "").Trim()).Where(m => m.Length > 0).Distinct().ToArray();
+            var members = (input.Members ?? []).Select(NormTag).Where(m => m.Length > 0).Distinct().ToArray();
             if (members.Length < 2) return Results.BadRequest("复合至少需要 2 个成员");
             using var conn = db.Open();
             var comps = LoadComposites(conn);
@@ -433,8 +422,8 @@ public static class Api
 
         app.MapPost("/api/composites/rename", (TagRenameInput input) =>
         {
-            var src = input.Source?.Trim() ?? "";
-            var target = input.Target?.Trim() ?? "";
+            var src = NormTag(input.Source);
+            var target = NormTag(input.Target);
             if (src.Length == 0 || target.Length == 0) return Results.BadRequest("名称不能为空");
             if (src == target) return Results.Ok(new { ok = true });
             using var conn = db.Open();
@@ -454,7 +443,7 @@ public static class Api
 
         app.MapPost("/api/composites/delete", (CompositeDeleteInput input) =>
         {
-            var names = (input.Names ?? []).Select(t => (t ?? "").Trim()).Where(t => t.Length > 0).Distinct().ToList();
+            var names = (input.Names ?? []).Select(NormTag).Where(t => t.Length > 0).Distinct().ToList();
             if (names.Count == 0) return Results.Ok(new { ok = true });
             using var conn = db.Open();
             using var tx = conn.BeginTransaction();
@@ -465,7 +454,7 @@ public static class Api
 
         app.MapPost("/api/tags/rule/delete", (TagRuleDeleteInput input) =>
         {
-            var source = input.Source?.Trim() ?? "";
+            var source = NormTag(input.Source);
             if (source.Length == 0) return Results.BadRequest("规则来源不能为空");
             using var conn = db.Open();
             using var cmd = conn.CreateCommand();
@@ -481,7 +470,7 @@ public static class Api
             using var conn = db.Open();
             foreach (var raw in input.Tags ?? [])
             {
-                var t = raw.Trim();
+                var t = NormTag(raw);
                 if (t.Length == 0) continue;
                 using var cmd = conn.CreateCommand();
                 if (grp.Length == 0)
@@ -546,7 +535,7 @@ public static class Api
                 cat = cc.ExecuteScalar() as string ?? "";
             }
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT m.* FROM movies m WHERE m.cast LIKE $like ORDER BY m.release_date DESC, m.id DESC";
+            cmd.CommandText = "SELECT m.* FROM movies m WHERE m.deleted_at IS NULL AND m.cast LIKE $like ORDER BY m.release_date DESC, m.id DESC";
             cmd.Parameters.AddWithValue("$like", "%" + name + "%");
             var movies = ReadMovies(conn, cmd);
             var gf = GfriendsIndex.Lookup(name) ?? "";
@@ -762,6 +751,7 @@ public static class Api
         app.MapGet("/api/movies/{id:int}/attachments", (int id) =>
         {
             using var conn = db.Open();
+            if (GetMovie(conn, id) is null) return Results.NotFound();
             return Results.Ok(ReadAttachments(conn, id));
         });
 
@@ -990,7 +980,7 @@ public static class Api
             using (var conn = db.Open())
             using (var cmd = conn.CreateCommand())
             {
-                cmd.CommandText = "SELECT code,poster,thumb,crop_x,crop_w FROM movies WHERE poster<>'' AND thumb<>''";
+                cmd.CommandText = "SELECT code,poster,thumb,crop_x,crop_w FROM movies WHERE deleted_at IS NULL AND poster<>'' AND thumb<>''";
                 using var r = cmd.ExecuteReader();
                 while (r.Read()) rows.Add((r.GetString(0), r.GetString(1), r.GetString(2),
                     r.IsDBNull(3) ? null : r.GetDouble(3), r.IsDBNull(4) ? null : r.GetDouble(4)));
@@ -1179,6 +1169,9 @@ public static class Api
     // 番号统一大写入库：卡片、详情标题等所有展示位自然一致
     internal static string NormCode(string? s) => (s ?? "").Trim().ToUpperInvariant();
 
+    // 标签统一大写并去首尾空白；所有写入口与比较都走这里，配合 NOCASE 唯一索引防止大小写重复
+    internal static string NormTag(string? s) => (s ?? "").Trim().ToUpperInvariant();
+
     internal sealed record NfoData(
         string? Title, int? Year, string? Director, string? Cast, string? Company,
         string? Series, string? Code, string? ReleaseDate, int? Duration, string? Plot,
@@ -1335,26 +1328,38 @@ public static class Api
             long dupId = -1;
             using (var dup = conn.CreateCommand())
             {
-                dup.CommandText = "SELECT id FROM movies WHERE code=$code COLLATE NOCASE LIMIT 1";
+                dup.CommandText = "SELECT id FROM movies WHERE deleted_at IS NULL AND code=$code COLLATE NOCASE LIMIT 1";
                 dup.Parameters.AddWithValue("$code", q);
                 var v = dup.ExecuteScalar();
                 if (v is not null && v is not DBNull) dupId = Convert.ToInt64(v);
             }
             var tags = lk.Tags ?? [];
-            int id;
-            bool updated;
-            string oldPoster = "";
+            var id = -1;
+            var updated = false;
+            var oldPoster = "";
             if (dupId < 0)
             {
-                using var tx = conn.BeginTransaction();
-                id = (int)InsertMovie(conn, new MovieInput(lk.Title, lk.Year, lk.Director, lk.Cast, lk.Company, lk.Series, lk.Code, lk.ReleaseDate, lk.Duration, 0, lk.Review, tags, "", lk.OriginalTitle, lk.Label, lk.Source, ""), null);
-                tx.Commit();
-                updated = false;
+                try
+                {
+                    using var tx = conn.BeginTransaction();
+                    id = (int)InsertMovie(conn, new MovieInput(lk.Title, lk.Year, lk.Director, lk.Cast, lk.Company, lk.Series, lk.Code, lk.ReleaseDate, lk.Duration, 0, lk.Review, tags, "", lk.OriginalTitle, lk.Label, lk.Source, ""), null);
+                    tx.Commit();
+                }
+                catch (SqliteException ex) when (ex.SqliteErrorCode == 19)
+                {
+                    // 并发刮削同番号：唯一索引兜底后转为更新已有记录
+                    var existing = FindActiveMovieByCode(conn, q);
+                    if (existing is null)
+                        return new ScrapeAutoResult(false, q, lk.Title, "番号冲突，请重试", 0, 0, false, -1);
+                    dupId = existing.Value.Id;
+                }
             }
-            else
+            if (dupId >= 0)
             {
                 id = (int)dupId;
                 var old = GetMovie(conn, id);
+                if (old is null)
+                    return new ScrapeAutoResult(false, q, lk.Title, "同番号影片已不存在，请重试", 0, 0, false, -1);
                 oldPoster = old.Poster;
                 var mergedTags = old.Tags.Concat(tags).Where(t => t.Length > 0).Distinct().ToArray();
                 using var tx = conn.BeginTransaction();
@@ -1374,6 +1379,7 @@ public static class Api
                 tx.Commit();
                 updated = true;
             }
+            if (id < 0) return new ScrapeAutoResult(false, q, lk.Title, "入库失败", 0, 0, false, -1);
             var covers = 0;
             if (lk.CoverDataUrl.Length > 0 && oldPoster.Length == 0)
             {
@@ -1602,7 +1608,14 @@ public static class Api
                 nfo?.OriginalTitle,
                 nfo?.Label,
                 null);
-            var id = (int)InsertMovie(conn, input2, null);
+            var id = -1;
+            try { id = (int)InsertMovie(conn, input2, null); }
+            catch (SqliteException ex) when (ex.SqliteErrorCode == 19 && !string.IsNullOrEmpty(input2.Code))
+            {
+                var dup = FindActiveMovieByCode(conn, input2.Code);
+                return folder + "：番号 " + input2.Code + " 已存在"
+                    + (dup is null ? "，已跳过" : $"（影片 #{dup.Value.Id}《{dup.Value.Title}》），已跳过");
+            }
             var movieDir = Path.Combine(postersDir, id.ToString());
             Directory.CreateDirectory(movieDir);
             var ts = DateTimeOffset.Now.ToUnixTimeMilliseconds();
@@ -2179,7 +2192,7 @@ public static class Api
         var names = new List<string>();
         using var conn = db.Open();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT m.cast FROM movies m WHERE m.cast <> ''";
+        cmd.CommandText = "SELECT m.cast FROM movies m WHERE m.deleted_at IS NULL AND m.cast <> ''";
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         using var r = cmd.ExecuteReader();
         while (r.Read())
@@ -2492,30 +2505,337 @@ public static class Api
         return r.Read() ? new AttachmentDto(r.GetInt32(0), r.GetInt32(1), r.GetString(2), r.GetString(3), r.GetInt32(4), r.GetString(5)) : null;
     }
 
+    private static (long Id, string Title)? FindActiveMovieByCode(SqliteConnection conn, string code)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT id,title FROM movies WHERE deleted_at IS NULL AND code=$code COLLATE NOCASE LIMIT 1";
+        cmd.Parameters.AddWithValue("$code", code);
+        using var r = cmd.ExecuteReader();
+        return r.Read() ? (r.GetInt64(0), r.GetString(1)) : null;
+    }
+
+    // 软删除恢复：优先恢复仍标记为 deleted 的记录并把回收站文件移回；旧版客户端可继续 POST 完整 DTO
+    private static IResult RestoreMovie(Db db, string postersDir, int id, MovieDto? fallback)
+    {
+        using var conn = db.Open();
+        long foundId = 0;
+        string code = "";
+        var deleted = false;
+        using (var q = conn.CreateCommand())
+        {
+            q.CommandText = "SELECT id, code, deleted_at FROM movies WHERE id=$id";
+            q.Parameters.AddWithValue("$id", id);
+            using var r = q.ExecuteReader();
+            if (r.Read())
+            {
+                foundId = r.GetInt64(0);
+                code = r.GetString(1);
+                deleted = !r.IsDBNull(2);
+            }
+        }
+
+        if (foundId != 0)
+        {
+            if (!deleted) return Results.Ok(GetMovie(conn, id));
+            if (code.Length > 0 && FindActiveMovieByCode(conn, code) is { } conflict && conflict.Id != id)
+                return Results.Conflict(new { message = $"同番号《{conflict.Title}》已存在，无法撤销", duplicateId = conflict.Id, title = conflict.Title });
+            var moved = RestoreMovieFolder(postersDir, id);
+            try
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "UPDATE movies SET deleted_at=NULL WHERE id=$id AND deleted_at IS NOT NULL";
+                cmd.Parameters.AddWithValue("$id", id);
+                if (cmd.ExecuteNonQuery() == 0)
+                {
+                    if (moved) MoveMovieFolderToRecycle(postersDir, id);
+                    return Results.NotFound(new { message = "影片已不存在" });
+                }
+            }
+            catch (SqliteException ex) when (ex.SqliteErrorCode == 19)
+            {
+                if (moved) MoveMovieFolderToRecycle(postersDir, id);
+                return Results.Conflict(new { message = "同番号影片已存在，无法撤销" });
+            }
+            Log.Info($"已恢复影片 #{id}，回收站文件{(moved ? "已移回" : "不存在")}");
+            return Results.Ok(GetMovie(conn, id));
+        }
+
+        // 兼容旧版：记录已被硬删除时，用客户端携带的完整数据重建（文件通常已不存在）
+        if (fallback is null || fallback.Id != id)
+            return Results.NotFound(new { message = "影片不存在或已从回收站清理" });
+        var fallbackCode = NormCode(fallback.Code);
+        if (fallbackCode.Length > 0 && FindActiveMovieByCode(conn, fallbackCode) is { } dup)
+            return Results.Conflict(new { message = $"同番号《{dup.Title}》已存在，无法撤销", duplicateId = dup.Id, title = dup.Title });
+        try
+        {
+            using var tx = conn.BeginTransaction();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO movies(id,title,year,director,cast,company,series,original_title,label,source,code,release_date,duration,rating,review,comment,poster,thumb,created_at,crop_x,crop_w)
+                VALUES($id,$title,$year,$director,$cast,$company,$series,$original_title,$label,$source,$code,$release_date,$duration,$rating,$review,$comment,$poster,$thumb,$created,$cx,$cw)
+                """;
+            cmd.Parameters.AddWithValue("$id", fallback.Id);
+            cmd.Parameters.AddWithValue("$title", fallback.Title);
+            cmd.Parameters.AddWithValue("$year", (object?)fallback.Year ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$director", fallback.Director);
+            cmd.Parameters.AddWithValue("$cast", fallback.Cast);
+            cmd.Parameters.AddWithValue("$company", fallback.Company);
+            cmd.Parameters.AddWithValue("$series", fallback.Series);
+            cmd.Parameters.AddWithValue("$original_title", fallback.OriginalTitle);
+            cmd.Parameters.AddWithValue("$label", fallback.Label);
+            cmd.Parameters.AddWithValue("$source", fallback.Source);
+            cmd.Parameters.AddWithValue("$code", fallbackCode);
+            cmd.Parameters.AddWithValue("$release_date", fallback.ReleaseDate);
+            cmd.Parameters.AddWithValue("$duration", fallback.Duration);
+            cmd.Parameters.AddWithValue("$rating", fallback.Rating);
+            cmd.Parameters.AddWithValue("$review", fallback.Review);
+            cmd.Parameters.AddWithValue("$comment", fallback.Comment);
+            cmd.Parameters.AddWithValue("$poster", fallback.Poster);
+            cmd.Parameters.AddWithValue("$thumb", fallback.Thumb);
+            cmd.Parameters.AddWithValue("$created", string.IsNullOrWhiteSpace(fallback.CreatedAt)
+                ? DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") : fallback.CreatedAt);
+            cmd.Parameters.AddWithValue("$cx", fallback.CropX is null ? DBNull.Value : fallback.CropX);
+            cmd.Parameters.AddWithValue("$cw", fallback.CropW is null ? DBNull.Value : fallback.CropW);
+            cmd.ExecuteNonQuery();
+            ReplaceTags(conn, fallback.Id, fallback.Tags);
+            foreach (var a in fallback.Attachments)
+                InsertAttachmentRow(conn, a);
+            tx.Commit();
+        }
+        catch (SqliteException ex) when (ex.SqliteErrorCode == 19)
+        {
+            return Results.Conflict(new { message = "同番号影片已存在，无法撤销" });
+        }
+        return Results.Ok(GetMovie(conn, id));
+    }
+
+    private const int RecycleRetentionDays = 7;
+
+    private static string RecycleRoot(string postersDir)
+    {
+        var full = Path.GetFullPath(postersDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return Path.Combine(Path.GetDirectoryName(full) ?? full, "recycle");
+    }
+
+    private static bool TryParseRecycleName(string name, out DateTime createdUtc, out int movieId)
+    {
+        createdUtc = default;
+        movieId = 0;
+        var idx = name.IndexOf('_');
+        if (idx != 17) return false;
+        if (!DateTime.TryParseExact(name[..idx], "yyyyMMddHHmmssfff", CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out createdUtc)) return false;
+        return int.TryParse(name[(idx + 1)..], out movieId) && movieId > 0;
+    }
+
+    private static string MoveMovieFolderToRecycle(string postersDir, int id)
+    {
+        var root = RecycleRoot(postersDir);
+        Directory.CreateDirectory(root);
+        var stamp = DateTime.UtcNow;
+        string dest;
+        do
+        {
+            dest = Path.Combine(root, stamp.ToString("yyyyMMddHHmmssfff") + "_" + id);
+            stamp = stamp.AddMilliseconds(1);
+        } while (Directory.Exists(dest));
+        var src = Path.Combine(postersDir, id.ToString());
+        try
+        {
+            if (Directory.Exists(src)) Directory.Move(src, dest);
+            else Directory.CreateDirectory(dest);
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"影片 #{id} 文件移入回收站失败，原文件保留", ex);
+            Directory.CreateDirectory(dest);
+        }
+        return dest;
+    }
+
+    private static bool RestoreMovieFolder(string postersDir, int id)
+    {
+        var root = RecycleRoot(postersDir);
+        if (!Directory.Exists(root)) return false;
+        var entry = Directory.EnumerateDirectories(root)
+            .Where(d => TryParseRecycleName(Path.GetFileName(d), out _, out var mid) && mid == id)
+            .OrderByDescending(d => Path.GetFileName(d), StringComparer.Ordinal)
+            .FirstOrDefault();
+        if (entry is null) return false;
+        var dest = Path.Combine(postersDir, id.ToString());
+        try
+        {
+            if (!Directory.Exists(dest))
+            {
+                Directory.Move(entry, dest);
+                return true;
+            }
+            foreach (var file in Directory.EnumerateFiles(entry, "*", SearchOption.AllDirectories))
+            {
+                var rel = Path.GetRelativePath(entry, file);
+                var target = Path.Combine(dest, rel);
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.Move(file, target, true);
+            }
+            Directory.Delete(entry, true);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"影片 #{id} 回收站文件移回失败", ex);
+            return false;
+        }
+    }
+
+    // 清理超过保留期的回收站目录；对应记录仍是软删除状态才一并硬删除，已恢复的记录不碰
+    public static void CleanupRecycleBin(Db db, string postersDir)
+    {
+        var root = RecycleRoot(postersDir);
+        if (!Directory.Exists(root)) return;
+        var cutoff = DateTime.UtcNow.AddDays(-RecycleRetentionDays);
+        var removedDirs = 0;
+        var removedRows = 0;
+        using var conn = db.Open();
+        foreach (var dir in Directory.EnumerateDirectories(root))
+        {
+            var name = Path.GetFileName(dir);
+            if (!TryParseRecycleName(name, out var created, out var movieId))
+            {
+                Log.Warn("回收站存在无法识别的目录，已跳过：" + name);
+                continue;
+            }
+            if (created >= cutoff) continue;
+            string? deletedAt = null;
+            var rowExists = false;
+            using (var row = conn.CreateCommand())
+            {
+                row.CommandText = "SELECT deleted_at FROM movies WHERE id=$id";
+                row.Parameters.AddWithValue("$id", movieId);
+                using var r = row.ExecuteReader();
+                if (r.Read())
+                {
+                    rowExists = true;
+                    deletedAt = r.IsDBNull(0) ? null : r.GetString(0);
+                }
+            }
+            if (rowExists && deletedAt is null)
+            {
+                Log.Warn($"回收站目录 {name} 对应影片已恢复，跳过清理");
+                continue;
+            }
+            if (rowExists && DateTime.TryParseExact(deletedAt, "yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture,
+                    DateTimeStyles.None, out var deletedLocal) && deletedLocal >= cutoff.ToLocalTime())
+            {
+                // 旧目录未清理干净但影片又被重新删除：以最新一次删除时间为准，避免提前硬删除
+                continue;
+            }
+            if (rowExists)
+            {
+                using var del = conn.CreateCommand();
+                del.CommandText = "DELETE FROM movies WHERE id=$id AND deleted_at IS NOT NULL";
+                del.Parameters.AddWithValue("$id", movieId);
+                removedRows += del.ExecuteNonQuery();
+            }
+            try
+            {
+                Directory.Delete(dir, true);
+                removedDirs++;
+                Log.Info($"回收站清理：已删除 {name}");
+            }
+            catch (Exception ex) { Log.Error($"回收站目录删除失败：{name}", ex); }
+        }
+        if (removedDirs > 0 || removedRows > 0)
+        {
+            Log.Info($"回收站清理完成：目录 {removedDirs} 个，记录 {removedRows} 条");
+            BumpMeta();
+        }
+    }
+
+    private const int PurgeMinMovies = 5;
+
+    // 孤儿文件清理：空库/少量库/首次运行/刚迁移时跳过；只处理 posters/{数字id}/ 下的已知图片名
     public static void PurgeOrphanFiles(Db db, string postersDir)
     {
-        var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!Directory.Exists(postersDir)) return;
         using var conn = db.Open();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT poster, thumb FROM movies";
-        using (var r = cmd.ExecuteReader())
-            while (r.Read())
-            {
-                referenced.Add(RelativeUrl(r.GetString(0)));
-                referenced.Add(RelativeUrl(r.GetString(1)));
-            }
-        cmd.CommandText = "SELECT path FROM attachments";
-        using (var r = cmd.ExecuteReader())
-            while (r.Read()) referenced.Add(RelativeUrl(r.GetString(0)));
-        // 演员头像也落在 posters/actors/ 下，必须纳入引用集，否则每次启动会被当孤儿删除
-        cmd.CommandText = "SELECT avatar FROM actor_info WHERE avatar <> ''";
-        using (var r = cmd.ExecuteReader())
-            while (r.Read()) referenced.Add(RelativeUrl(r.GetString(0)));
-        foreach (var path in Directory.EnumerateFiles(postersDir, "*", SearchOption.AllDirectories))
-            if (!referenced.Contains(RelativePath(postersDir, path)))
-                try { File.Delete(path); } catch { }
+        long movieCount;
+        using (var cnt = conn.CreateCommand())
+        {
+            cnt.CommandText = "SELECT COUNT(*) FROM movies WHERE deleted_at IS NULL";
+            movieCount = Convert.ToInt64(cnt.ExecuteScalar());
+        }
+        if (movieCount == 0)
+        {
+            Log.Info("孤儿文件清理已跳过：影片库为空");
+            return;
+        }
+        if (movieCount < PurgeMinMovies)
+        {
+            Log.Info($"孤儿文件清理已跳过：仅有 {movieCount} 部影片，低于保护阈值 {PurgeMinMovies}");
+            return;
+        }
+        if (db.GetSetting("purge_initialized", "") != "1")
+        {
+            db.SetSetting("purge_initialized", "1");
+            Log.Info("孤儿文件清理首次运行，已跳过以保护存量文件");
+            return;
+        }
+
+        var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT poster, thumb FROM movies";
+            using (var r = cmd.ExecuteReader())
+                while (r.Read())
+                {
+                    referenced.Add(RelativeUrl(r.GetString(0)));
+                    referenced.Add(RelativeUrl(r.GetString(1)));
+                }
+            cmd.CommandText = "SELECT path FROM attachments";
+            using (var r = cmd.ExecuteReader())
+                while (r.Read()) referenced.Add(RelativeUrl(r.GetString(0)));
+            cmd.CommandText = "SELECT avatar FROM actor_info WHERE avatar <> ''";
+            using (var r = cmd.ExecuteReader())
+                while (r.Read()) referenced.Add(RelativeUrl(r.GetString(0)));
+        }
+
+        var candidates = new List<(string Full, string Rel)>();
         foreach (var dir in Directory.EnumerateDirectories(postersDir))
+        {
+            var dirName = Path.GetFileName(dir);
+            if (dirName.Length == 0 || !dirName.All(char.IsDigit)) continue;
+            foreach (var file in Directory.EnumerateFiles(dir))
+            {
+                var fileName = Path.GetFileName(file);
+                if (!ImgExts.Contains(Path.GetExtension(fileName).ToLowerInvariant())) continue;
+                if (!(fileName.StartsWith("poster_", StringComparison.OrdinalIgnoreCase)
+                    || fileName.StartsWith("thumb_", StringComparison.OrdinalIgnoreCase)
+                    || fileName.StartsWith("hl_", StringComparison.OrdinalIgnoreCase))) continue;
+                var rel = RelativePath(postersDir, file);
+                if (!referenced.Contains(rel)) candidates.Add((file, rel));
+            }
+        }
+        if (candidates.Count == 0)
+        {
+            Log.Info("孤儿文件清理：没有发现可清理文件");
+            return;
+        }
+        Log.Info($"孤儿文件清理：准备删除 {candidates.Count} 个文件（引用 {referenced.Count} 个），清单如下");
+        foreach (var c in candidates.Take(500)) Log.Info("  - " + c.Rel);
+        if (candidates.Count > 500) Log.Info($"  ... 其余 {candidates.Count - 500} 个略");
+        var deleted = 0;
+        foreach (var (full, rel) in candidates)
+        {
+            try { File.Delete(full); deleted++; }
+            catch (Exception ex) { Log.Error("删除孤儿文件失败：" + rel, ex); }
+        }
+        foreach (var dir in Directory.EnumerateDirectories(postersDir))
+        {
+            var dirName = Path.GetFileName(dir);
+            if (dirName.Length == 0 || !dirName.All(char.IsDigit)) continue;
             try { if (!Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir); } catch { }
+        }
+        Log.Info($"孤儿文件清理完成：删除 {deleted}/{candidates.Count} 个文件");
     }
 
     // 启动自愈：把 avatar 指向已不存在文件的行清空，使后台批量任务能重新下载（修复历史被误删的头像）
@@ -2562,8 +2882,224 @@ public static class Api
         return "/posters/" + movieId + "/" + rel;
     }
 
-    public static void MigrateToMovieFolders(Db db, string postersDir)
+    // 番号唯一索引迁移：先合并存量重复（保留最早记录，补齐空字段并迁移标签/附件文件），再建活动记录唯一索引
+    public static bool MergeDuplicateMovieCodes(Db db, string postersDir)
     {
+        var merged = 0;
+        using var conn = db.Open();
+        var codes = new List<string>();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT UPPER(TRIM(code)) FROM movies
+                WHERE deleted_at IS NULL AND TRIM(code) <> ''
+                GROUP BY UPPER(TRIM(code)) HAVING COUNT(*) > 1 ORDER BY 1
+                """;
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) codes.Add(r.GetString(0));
+        }
+        foreach (var code in codes)
+        {
+            using var tx = conn.BeginTransaction();
+            try
+            {
+                merged += MergeMovieGroup(conn, postersDir, code);
+                tx.Commit();
+            }
+            catch (Exception ex)
+            {
+                tx.Rollback();
+                Log.Error($"合并重复番号 {code} 失败，已回滚数据库", ex);
+            }
+        }
+        try
+        {
+            using var idx = conn.CreateCommand();
+            idx.CommandText = """
+                CREATE UNIQUE INDEX IF NOT EXISTS ux_movies_code_active
+                ON movies(code COLLATE NOCASE) WHERE code <> '' AND deleted_at IS NULL;
+                """;
+            idx.ExecuteNonQuery();
+        }
+        catch (Exception ex) { Log.Error("创建番号唯一索引失败", ex); }
+        if (merged > 0)
+        {
+            BumpMeta();
+            Log.Info($"番号迁移：已合并 {merged} 条重复记录");
+        }
+        return merged > 0;
+    }
+
+    private sealed record MovieMergeRow(
+        int Id, string Title, int? Year, string Director, string Cast, string Company, string Series,
+        string OriginalTitle, string Label, string Source, string Code, string ReleaseDate, int Duration,
+        double Rating, string Review, string Comment, string Poster, string Thumb, double? CropX, double? CropW);
+
+    private static int MergeMovieGroup(SqliteConnection conn, string postersDir, string code)
+    {
+        var rows = new List<MovieMergeRow>();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT id,title,year,director,"cast",company,series,original_title,label,source,code,release_date,
+                       duration,rating,review,comment,poster,thumb,crop_x,crop_w
+                FROM movies WHERE deleted_at IS NULL AND UPPER(TRIM(code))=$code ORDER BY id
+                """;
+            cmd.Parameters.AddWithValue("$code", code);
+            using var r = cmd.ExecuteReader();
+            string S(int i) => r.IsDBNull(i) ? "" : r.GetString(i);
+            while (r.Read())
+                rows.Add(new MovieMergeRow(
+                    r.GetInt32(0), S(1), r.IsDBNull(2) ? null : r.GetInt32(2), S(3), S(4), S(5), S(6),
+                    S(7), S(8), S(9), S(10), S(11), r.GetInt32(12), r.GetDouble(13), S(14), S(15),
+                    S(16), S(17), r.IsDBNull(18) ? null : r.GetDouble(18), r.IsDBNull(19) ? null : r.GetDouble(19)));
+        }
+        if (rows.Count < 2) return 0;
+        var keeper = rows[0];
+        foreach (var duplicate in rows.Skip(1))
+        {
+            var poster = keeper.Poster;
+            var thumb = keeper.Thumb;
+            if (poster.Length == 0 && duplicate.Poster.Length > 0)
+                poster = MoveMovieFile(postersDir, duplicate.Id, keeper.Id, duplicate.Poster);
+            if (thumb.Length == 0)
+            {
+                if (duplicate.Thumb.Length > 0 && duplicate.Thumb != duplicate.Poster)
+                    thumb = MoveMovieFile(postersDir, duplicate.Id, keeper.Id, duplicate.Thumb);
+                else if (poster.Length > 0)
+                    thumb = poster;
+            }
+            keeper = keeper with
+            {
+                Title = keeper.Title.Length > 0 ? keeper.Title : duplicate.Title,
+                Year = keeper.Year ?? duplicate.Year,
+                Director = keeper.Director.Length > 0 ? keeper.Director : duplicate.Director,
+                Cast = keeper.Cast.Length > 0 ? keeper.Cast : duplicate.Cast,
+                Company = keeper.Company.Length > 0 ? keeper.Company : duplicate.Company,
+                Series = keeper.Series.Length > 0 ? keeper.Series : duplicate.Series,
+                OriginalTitle = keeper.OriginalTitle.Length > 0 ? keeper.OriginalTitle : duplicate.OriginalTitle,
+                Label = keeper.Label.Length > 0 ? keeper.Label : duplicate.Label,
+                Source = keeper.Source.Length > 0 ? keeper.Source : duplicate.Source,
+                ReleaseDate = keeper.ReleaseDate.Length > 0 ? keeper.ReleaseDate : duplicate.ReleaseDate,
+                Duration = keeper.Duration != 0 ? keeper.Duration : duplicate.Duration,
+                Rating = keeper.Rating != 0 ? keeper.Rating : duplicate.Rating,
+                Review = keeper.Review.Length > 0 ? keeper.Review : duplicate.Review,
+                Comment = keeper.Comment.Length > 0 ? keeper.Comment : duplicate.Comment,
+                Poster = poster,
+                Thumb = thumb,
+                CropX = keeper.CropX ?? duplicate.CropX,
+                CropW = keeper.CropW ?? duplicate.CropW
+            };
+
+            using (var tags = conn.CreateCommand())
+            {
+                tags.CommandText = """
+                    INSERT OR IGNORE INTO movie_tags(movie_id,tag) SELECT $keep,tag FROM movie_tags WHERE movie_id=$dup;
+                    DELETE FROM movie_tags WHERE movie_id=$dup;
+                    """;
+                tags.Parameters.AddWithValue("$keep", keeper.Id);
+                tags.Parameters.AddWithValue("$dup", duplicate.Id);
+                tags.ExecuteNonQuery();
+            }
+
+            var atts = new List<(int Id, string Path)>();
+            using (var ac = conn.CreateCommand())
+            {
+                ac.CommandText = "SELECT id,path FROM attachments WHERE movie_id=$id";
+                ac.Parameters.AddWithValue("$id", duplicate.Id);
+                using var ar = ac.ExecuteReader();
+                while (ar.Read()) atts.Add((ar.GetInt32(0), ar.GetString(1)));
+            }
+            foreach (var a in atts)
+            {
+                var np = MoveMovieFile(postersDir, duplicate.Id, keeper.Id, a.Path);
+                using var au = conn.CreateCommand();
+                au.CommandText = "UPDATE attachments SET movie_id=$keep,path=$p WHERE id=$id";
+                au.Parameters.AddWithValue("$keep", keeper.Id);
+                au.Parameters.AddWithValue("$p", np);
+                au.Parameters.AddWithValue("$id", a.Id);
+                au.ExecuteNonQuery();
+            }
+
+            using (var del = conn.CreateCommand())
+            {
+                del.CommandText = "DELETE FROM movies WHERE id=$id";
+                del.Parameters.AddWithValue("$id", duplicate.Id);
+                del.ExecuteNonQuery();
+            }
+            try
+            {
+                var dupDir = Path.Combine(postersDir, duplicate.Id.ToString());
+                if (Directory.Exists(dupDir) && !Directory.EnumerateFileSystemEntries(dupDir).Any())
+                    Directory.Delete(dupDir);
+            }
+            catch { }
+            Log.Info($"番号 {code}：影片 #{duplicate.Id} 已合并到 #{keeper.Id}《{keeper.Title}》");
+        }
+
+        using var up = conn.CreateCommand();
+        up.CommandText = """
+            UPDATE movies SET title=$title, year=$year, director=$director, cast=$cast, company=$company,
+                series=$series, original_title=$original_title, label=$label, source=$source, code=$code,
+                release_date=$release_date, duration=$duration, rating=$rating, review=$review,
+                comment=$comment, poster=$poster, thumb=$thumb, crop_x=$cx, crop_w=$cw WHERE id=$id
+            """;
+        up.Parameters.AddWithValue("$title", keeper.Title);
+        up.Parameters.AddWithValue("$year", (object?)keeper.Year ?? DBNull.Value);
+        up.Parameters.AddWithValue("$director", keeper.Director);
+        up.Parameters.AddWithValue("$cast", keeper.Cast);
+        up.Parameters.AddWithValue("$company", keeper.Company);
+        up.Parameters.AddWithValue("$series", keeper.Series);
+        up.Parameters.AddWithValue("$original_title", keeper.OriginalTitle);
+        up.Parameters.AddWithValue("$label", keeper.Label);
+        up.Parameters.AddWithValue("$source", keeper.Source);
+        up.Parameters.AddWithValue("$code", code);
+        up.Parameters.AddWithValue("$release_date", keeper.ReleaseDate);
+        up.Parameters.AddWithValue("$duration", keeper.Duration);
+        up.Parameters.AddWithValue("$rating", keeper.Rating);
+        up.Parameters.AddWithValue("$review", keeper.Review);
+        up.Parameters.AddWithValue("$comment", keeper.Comment);
+        up.Parameters.AddWithValue("$poster", keeper.Poster);
+        up.Parameters.AddWithValue("$thumb", keeper.Thumb);
+        up.Parameters.AddWithValue("$cx", keeper.CropX is null ? DBNull.Value : keeper.CropX);
+        up.Parameters.AddWithValue("$cw", keeper.CropW is null ? DBNull.Value : keeper.CropW);
+        up.Parameters.AddWithValue("$id", keeper.Id);
+        up.ExecuteNonQuery();
+        return rows.Count - 1;
+    }
+
+    private static string MoveMovieFile(string postersDir, int fromId, int toId, string url)
+    {
+        var rel = RelativeUrl(url);
+        if (rel.Length == 0 || !rel.StartsWith(fromId + "/", StringComparison.Ordinal)) return url;
+        var src = Path.Combine(postersDir, rel.Replace('/', Path.DirectorySeparatorChar));
+        if (!File.Exists(src)) return url;
+        var dir = Path.Combine(postersDir, toId.ToString());
+        try
+        {
+            Directory.CreateDirectory(dir);
+            var name = Path.GetFileName(src);
+            var dest = Path.Combine(dir, name);
+            if (File.Exists(dest))
+            {
+                var stem = Path.GetFileNameWithoutExtension(name);
+                var ext = Path.GetExtension(name);
+                var n = 1;
+                do { dest = Path.Combine(dir, $"{stem}_dup{fromId}_{n++}{ext}"); } while (File.Exists(dest));
+            }
+            File.Move(src, dest);
+            return $"/posters/{toId}/{Path.GetFileName(dest)}";
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"合并影片 #{fromId} -> #{toId} 时文件迁移失败：{rel}", ex);
+            return url;
+        }
+    }
+
+    public static bool MigrateToMovieFolders(Db db, string postersDir)
+    {
+        var movedAny = false;
         using var conn = db.Open();
         using var tx = conn.BeginTransaction();
         var movies = new List<(int Id, string Poster, string Thumb)>();
@@ -2578,6 +3114,7 @@ public static class Api
             var p = MoveIntoMovieFolder(postersDir, m.Id, m.Poster);
             var t = MoveIntoMovieFolder(postersDir, m.Id, m.Thumb);
             if (p is null && t is null) continue;
+            movedAny = true;
             using var cmd = conn.CreateCommand();
             cmd.CommandText = "UPDATE movies SET poster=$p, thumb=$t WHERE id=$id";
             cmd.Parameters.AddWithValue("$p", p ?? m.Poster);
@@ -2596,6 +3133,7 @@ public static class Api
         {
             var np = MoveIntoMovieFolder(postersDir, a.MovieId, a.Path);
             if (np is null) continue;
+            movedAny = true;
             using var cmd = conn.CreateCommand();
             cmd.CommandText = "UPDATE attachments SET path=$p WHERE id=$id";
             cmd.Parameters.AddWithValue("$p", np);
@@ -2603,6 +3141,7 @@ public static class Api
             cmd.ExecuteNonQuery();
         }
         tx.Commit();
+        return movedAny;
     }
 
     private static void BindInput(SqliteCommand cmd, MovieInput input)
@@ -2680,12 +3219,16 @@ public static class Api
 
     internal static Dictionary<string, (string[] Members, int Level)> LoadComposites(SqliteConnection conn)
     {
-        var d = new Dictionary<string, (string[], int)>();
+        var d = new Dictionary<string, (string[], int)>(StringComparer.OrdinalIgnoreCase);
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "SELECT name, members, level FROM tag_composites ORDER BY name";
         using var r = cmd.ExecuteReader();
         while (r.Read())
-            d[r.GetString(0)] = (JsonSerializer.Deserialize<string[]>(r.GetString(1)) ?? [], r.GetInt32(2));
+        {
+            var members = (JsonSerializer.Deserialize<string[]>(r.GetString(1)) ?? [])
+                .Select(NormTag).Where(m => m.Length > 0).Distinct().ToArray();
+            d[NormTag(r.GetString(0))] = (members, r.GetInt32(2));
+        }
         return d;
     }
 
@@ -2696,20 +3239,21 @@ public static class Api
         var seen = new HashSet<string>();
         void Walk(string name, HashSet<string> path)
         {
+            name = NormTag(name);
             if (name.Length == 0 || !path.Add(name)) return;
             if (comps.TryGetValue(name, out var c))
                 foreach (var m in c.Members) Walk(m, path);
             else if (seen.Add(name)) leaves.Add(name);
             path.Remove(name);
         }
-        foreach (var n in names) Walk((n ?? "").Trim(), new HashSet<string>());
+        foreach (var n in names) Walk(n ?? "", new HashSet<string>());
         return leaves;
     }
 
     internal static bool BaseTagExists(SqliteConnection conn, string name)
     {
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT 1 FROM tags WHERE name=$n UNION SELECT 1 FROM movie_tags WHERE tag=$n LIMIT 1";
+        cmd.CommandText = "SELECT 1 FROM tags WHERE name=$n COLLATE NOCASE UNION SELECT 1 FROM movie_tags WHERE tag=$n COLLATE NOCASE LIMIT 1";
         cmd.Parameters.AddWithValue("$n", name);
         return cmd.ExecuteScalar() is not null;
     }
@@ -2720,7 +3264,7 @@ public static class Api
         var empty = new List<string>();
         foreach (var (name, c) in comps)
         {
-            var nm = c.Members.Select(m => map.TryGetValue(m, out var t) ? t : m).Distinct().ToArray();
+            var nm = c.Members.Select(m => map.TryGetValue(m, out var t) ? t : m).Select(NormTag).Distinct().ToArray();
             if (nm.SequenceEqual(c.Members)) continue;
             if (nm.Length == 0) { empty.Add(name); continue; }
             using var up = conn.CreateCommand();
@@ -2734,7 +3278,7 @@ public static class Api
 
     internal static void PruneComposites(SqliteConnection conn, List<string> removed)
     {
-        var gone = new HashSet<string>(removed);
+        var gone = new HashSet<string>(removed.Select(NormTag), StringComparer.OrdinalIgnoreCase);
         while (true)
         {
             var comps = LoadComposites(conn);
@@ -2765,7 +3309,7 @@ public static class Api
 
     private static (string WhereSql, List<SqliteParameter> Pars) BuildMovieFilter(SqliteConnection conn, string? q, string?[] tag, string? series, string? cast, string? label, double? minRate, int? year)
     {
-        var where = new List<string>();
+        var where = new List<string> { "m.deleted_at IS NULL" };
         var pars = new List<SqliteParameter>();
         void Add(string cond, string name, object? value)
         {
@@ -2798,12 +3342,12 @@ public static class Api
 
     internal static IEnumerable<string> NormalizeTags(SqliteConnection conn, string[] tags)
     {
-        var rules = new Dictionary<string, string>();
+        var rules = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "SELECT source, target FROM tag_rules";
         using (var r = cmd.ExecuteReader())
-            while (r.Read()) rules[r.GetString(0)] = r.GetString(1);
-        return tags.Select(t => t.Trim().ToUpperInvariant())
+            while (r.Read()) rules[NormTag(r.GetString(0))] = NormTag(r.GetString(1));
+        return tags.Select(NormTag)
             .Select(t => rules.TryGetValue(t, out var tgt) ? tgt : t)
             .Where(t => t.Length > 0)
             .Distinct();
@@ -2812,37 +3356,38 @@ public static class Api
     internal static int ApplyTagRules(SqliteConnection conn, string[] sources, string target)
     {
         var n = 0;
+        var t = NormTag(target);
         foreach (var raw in sources)
         {
-            var s = raw.Trim();
-            if (s.Length == 0 || s == target) continue;
+            var s = NormTag(raw);
+            if (s.Length == 0 || s == t) continue;
             using var mv = conn.CreateCommand();
-            mv.CommandText = "UPDATE OR IGNORE movie_tags SET tag=$t WHERE tag=$s";
-            mv.Parameters.AddWithValue("$t", target);
+            mv.CommandText = "UPDATE OR IGNORE movie_tags SET tag=$t WHERE tag=$s COLLATE NOCASE";
+            mv.Parameters.AddWithValue("$t", t);
             mv.Parameters.AddWithValue("$s", s);
             n += mv.ExecuteNonQuery();
             using var del = conn.CreateCommand();
-            del.CommandText = "DELETE FROM movie_tags WHERE tag=$s";
+            del.CommandText = "DELETE FROM movie_tags WHERE tag=$s COLLATE NOCASE";
             del.Parameters.AddWithValue("$s", s);
             del.ExecuteNonQuery();
             using var mvGrp = conn.CreateCommand();
-            mvGrp.CommandText = "INSERT OR IGNORE INTO tag_group(tag,grp) SELECT $t,grp FROM tag_group WHERE tag=$s; DELETE FROM tag_group WHERE tag=$s";
-            mvGrp.Parameters.AddWithValue("$t", target);
+            mvGrp.CommandText = "INSERT OR IGNORE INTO tag_group(tag,grp) SELECT $t,grp FROM tag_group WHERE tag=$s COLLATE NOCASE; DELETE FROM tag_group WHERE tag=$s COLLATE NOCASE";
+            mvGrp.Parameters.AddWithValue("$t", t);
             mvGrp.Parameters.AddWithValue("$s", s);
             mvGrp.ExecuteNonQuery();
             using var mvReg = conn.CreateCommand();
-            mvReg.CommandText = "INSERT OR IGNORE INTO tags(name) SELECT $t FROM tags WHERE name=$s; DELETE FROM tags WHERE name=$s";
-            mvReg.Parameters.AddWithValue("$t", target);
+            mvReg.CommandText = "INSERT OR IGNORE INTO tags(name) SELECT $t FROM tags WHERE name=$s COLLATE NOCASE; DELETE FROM tags WHERE name=$s COLLATE NOCASE";
+            mvReg.Parameters.AddWithValue("$t", t);
             mvReg.Parameters.AddWithValue("$s", s);
             mvReg.ExecuteNonQuery();
             using var rule = conn.CreateCommand();
             rule.CommandText = "INSERT OR REPLACE INTO tag_rules(source,target) VALUES($s,$t)";
-            rule.Parameters.AddWithValue("$t", target);
+            rule.Parameters.AddWithValue("$t", t);
             rule.Parameters.AddWithValue("$s", s);
             rule.ExecuteNonQuery();
             using var rechain = conn.CreateCommand();
-            rechain.CommandText = "UPDATE tag_rules SET target=$t WHERE target=$s AND source<>$s";
-            rechain.Parameters.AddWithValue("$t", target);
+            rechain.CommandText = "UPDATE tag_rules SET target=$t WHERE target=$s COLLATE NOCASE AND source<>$s";
+            rechain.Parameters.AddWithValue("$t", t);
             rechain.Parameters.AddWithValue("$s", s);
             rechain.ExecuteNonQuery();
         }
@@ -2935,7 +3480,7 @@ public static class Api
     private static MovieDto? GetMovie(SqliteConnection conn, int id)
     {
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT m.* FROM movies m WHERE m.id=$id";
+        cmd.CommandText = "SELECT m.* FROM movies m WHERE m.id=$id AND m.deleted_at IS NULL";
         cmd.Parameters.AddWithValue("$id", id);
         return ReadMovies(conn, cmd).FirstOrDefault();
     }

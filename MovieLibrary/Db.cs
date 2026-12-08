@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 
 namespace MovieLibrary;
@@ -37,11 +38,12 @@ public sealed class Db
                 comment TEXT NOT NULL DEFAULT '',
                 poster TEXT NOT NULL DEFAULT '',
                 thumb TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+                deleted_at TEXT
             );
             CREATE TABLE IF NOT EXISTS movie_tags(
                 movie_id INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
-                tag TEXT NOT NULL,
+                tag TEXT NOT NULL COLLATE NOCASE,
                 PRIMARY KEY(movie_id, tag)
             );
             CREATE TABLE IF NOT EXISTS attachments(
@@ -58,18 +60,18 @@ public sealed class Db
                 value TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS tag_rules(
-                source TEXT PRIMARY KEY,
+                source TEXT PRIMARY KEY COLLATE NOCASE,
                 target TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS tag_group(
-                tag TEXT PRIMARY KEY,
+                tag TEXT PRIMARY KEY COLLATE NOCASE,
                 grp TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS tags(
-                name TEXT PRIMARY KEY
+                name TEXT PRIMARY KEY COLLATE NOCASE
             );
             CREATE TABLE IF NOT EXISTS tag_composites(
-                name TEXT PRIMARY KEY,
+                name TEXT PRIMARY KEY COLLATE NOCASE,
                 members TEXT NOT NULL,
                 level INTEGER NOT NULL
             );
@@ -138,21 +140,50 @@ public sealed class Db
         backfill.CommandText = "INSERT OR IGNORE INTO tags(name) SELECT DISTINCT tag FROM movie_tags";
         backfill.ExecuteNonQuery();
         using var upperCode = conn.CreateCommand();
-        upperCode.CommandText = "UPDATE movies SET code = UPPER(code) WHERE code <> '' AND code <> UPPER(code)";
+        upperCode.CommandText = "UPDATE movies SET code = UPPER(TRIM(code)) WHERE code <> UPPER(TRIM(code))";
         upperCode.ExecuteNonQuery();
         using var upperTag = conn.CreateCommand();
+        // 先去重（按 UPPER(TRIM(...)) 分组保留最早一行），再统一大写；列上的 NOCASE 排序规则会让
+        // 直接比较/UPDATE OR IGNORE 忽略大小写差异，因此比较处显式使用 BINARY。
         upperTag.CommandText = """
-            UPDATE OR IGNORE movie_tags SET tag = UPPER(tag) WHERE tag <> UPPER(tag);
-            DELETE FROM movie_tags WHERE tag <> UPPER(tag);
-            UPDATE OR IGNORE tags SET name = UPPER(name) WHERE name <> UPPER(name);
-            DELETE FROM tags WHERE name <> UPPER(name);
-            UPDATE OR IGNORE tag_group SET tag = UPPER(tag) WHERE tag <> UPPER(tag);
-            DELETE FROM tag_group WHERE tag <> UPPER(tag);
-            UPDATE OR IGNORE tag_rules SET source = UPPER(source) WHERE source <> UPPER(source);
-            DELETE FROM tag_rules WHERE source <> UPPER(source);
-            UPDATE tag_rules SET target = UPPER(target) WHERE target <> '' AND target <> UPPER(target);
+            DELETE FROM movie_tags WHERE rowid NOT IN (
+                SELECT MIN(rowid) FROM movie_tags GROUP BY movie_id, UPPER(TRIM(tag)));
+            UPDATE movie_tags SET tag = UPPER(TRIM(tag))
+                WHERE tag <> UPPER(TRIM(tag)) COLLATE BINARY;
+            DELETE FROM movie_tags WHERE tag <> UPPER(TRIM(tag)) COLLATE BINARY OR TRIM(tag) = '';
+
+            DELETE FROM tags WHERE rowid NOT IN (
+                SELECT MIN(rowid) FROM tags GROUP BY UPPER(TRIM(name)));
+            UPDATE tags SET name = UPPER(TRIM(name))
+                WHERE name <> UPPER(TRIM(name)) COLLATE BINARY;
+            DELETE FROM tags WHERE name <> UPPER(TRIM(name)) COLLATE BINARY OR TRIM(name) = '';
+
+            DELETE FROM tag_group WHERE rowid NOT IN (
+                SELECT MIN(rowid) FROM tag_group GROUP BY UPPER(TRIM(tag)));
+            UPDATE tag_group SET tag = UPPER(TRIM(tag))
+                WHERE tag <> UPPER(TRIM(tag)) COLLATE BINARY;
+            DELETE FROM tag_group WHERE tag <> UPPER(TRIM(tag)) COLLATE BINARY OR TRIM(tag) = '';
+
+            DELETE FROM tag_rules WHERE rowid NOT IN (
+                SELECT MIN(rowid) FROM tag_rules GROUP BY UPPER(TRIM(source)));
+            UPDATE tag_rules SET source = UPPER(TRIM(source))
+                WHERE source <> UPPER(TRIM(source)) COLLATE BINARY;
+            DELETE FROM tag_rules WHERE source <> UPPER(TRIM(source)) COLLATE BINARY OR TRIM(source) = '';
+            UPDATE tag_rules SET target = UPPER(TRIM(target))
+                WHERE target <> '' AND target <> UPPER(TRIM(target)) COLLATE BINARY;
             """;
         upperTag.ExecuteNonQuery();
+        NormalizeCompositeTags(conn);
+        using var tagIndexes = conn.CreateCommand();
+        tagIndexes.CommandText = """
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_movie_tags_movie_tag ON movie_tags(movie_id, tag COLLATE NOCASE);
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_tags_name ON tags(name COLLATE NOCASE);
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_tag_group_tag ON tag_group(tag COLLATE NOCASE);
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_tag_rules_source ON tag_rules(source COLLATE NOCASE);
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_tag_composites_name ON tag_composites(name COLLATE NOCASE);
+            """;
+        try { tagIndexes.ExecuteNonQuery(); }
+        catch (SqliteException ex) { Log.Error("创建标签唯一索引失败，将在下次启动重试", ex); }
         using var info = conn.CreateCommand();
         info.CommandText = "PRAGMA table_info(movies)";
         var cols = new HashSet<string>();
@@ -170,6 +201,18 @@ public sealed class Db
             using var alter = conn.CreateCommand();
             alter.CommandText = "ALTER TABLE movies ADD COLUMN duration INTEGER NOT NULL DEFAULT 0";
             alter.ExecuteNonQuery();
+        }
+        if (!cols.Contains("deleted_at"))
+        {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE movies ADD COLUMN deleted_at TEXT";
+            alter.ExecuteNonQuery();
+        }
+        // 旧库在 ALTER 之前没有 deleted_at 列，索引必须放在补列之后创建
+        using (var delIdx = conn.CreateCommand())
+        {
+            delIdx.CommandText = "CREATE INDEX IF NOT EXISTS idx_movies_deleted_at ON movies(deleted_at)";
+            delIdx.ExecuteNonQuery();
         }
         foreach (var name in new[] { "crop_x", "crop_w" })
             if (!cols.Contains(name))
@@ -207,6 +250,65 @@ public sealed class Db
             alter.CommandText = "ALTER TABLE actor_info ADD COLUMN amane_id INTEGER";
             alter.ExecuteNonQuery();
         }
+        // 唯一索引由 Api.MergeDuplicateMovieCodes 在清理存量重复后创建；这里先尝试，已有重复时静默跳过
+        try
+        {
+            using var codeIndex = conn.CreateCommand();
+            codeIndex.CommandText = """
+                CREATE UNIQUE INDEX IF NOT EXISTS ux_movies_code_active
+                ON movies(code COLLATE NOCASE) WHERE code <> '' AND deleted_at IS NULL;
+                """;
+            codeIndex.ExecuteNonQuery();
+        }
+        catch (SqliteException ex) { Log.Warn("番号唯一索引暂未创建（存在重复番号），将在启动迁移中合并后重试：" + ex.Message); }
+    }
+
+    private static void NormalizeCompositeTags(SqliteConnection conn)
+    {
+        var merged = new Dictionary<string, (List<string> Members, int Level)>(StringComparer.Ordinal);
+        var changed = false;
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT name, members, level FROM tag_composites ORDER BY name";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var rawName = r.GetString(0);
+                var name = (rawName ?? "").Trim().ToUpperInvariant();
+                if (name.Length == 0) { changed = true; continue; }
+                string[] members;
+                try { members = JsonSerializer.Deserialize<string[]>(r.GetString(1)) ?? []; }
+                catch { members = []; }
+                members = members.Select(m => (m ?? "").Trim().ToUpperInvariant())
+                    .Where(m => m.Length > 0).Distinct().ToArray();
+                if (name != rawName || members.Length == 0) changed = true;
+                if (merged.TryGetValue(name, out var old))
+                {
+                    merged[name] = (old.Members.Concat(members).Distinct().ToList(), Math.Max(old.Level, r.GetInt32(2)));
+                    changed = true;
+                }
+                else merged[name] = (members.ToList(), r.GetInt32(2));
+            }
+        }
+        if (!changed) return;
+        using var tx = conn.BeginTransaction();
+        using (var del = conn.CreateCommand())
+        {
+            del.CommandText = "DELETE FROM tag_composites";
+            del.ExecuteNonQuery();
+        }
+        foreach (var (name, c) in merged)
+        {
+            if (c.Members.Count == 0) continue;
+            using var ins = conn.CreateCommand();
+            ins.CommandText = "INSERT OR REPLACE INTO tag_composites(name,members,level) VALUES($n,$m,$l)";
+            ins.Parameters.AddWithValue("$n", name);
+            ins.Parameters.AddWithValue("$m", JsonSerializer.Serialize(c.Members));
+            ins.Parameters.AddWithValue("$l", c.Level);
+            ins.ExecuteNonQuery();
+        }
+        tx.Commit();
+        Log.Info($"标签迁移：已规范化复合标签 {merged.Count} 个");
     }
 
     public SqliteConnection Open()
