@@ -260,6 +260,20 @@ const app = createApp({
       for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360;
       return `linear-gradient(150deg, hsl(${h},42%,34%), hsl(${(h + 40) % 360},48%,20%))`;
     },
+    labelPhClass(name) {
+      const n = (name || '').length;
+      if (n <= 12) return 'lp-s';
+      return /\s/.test(name) ? 'lp-h' : 'lp-m';
+    },
+    labelWords(name) {
+      return (name || '').split(/\s+/);
+    },
+    labelPhColor(name) {
+      const s = name || '';
+      let h = 0;
+      for (let i = s.length - 1; i >= 0; i--) h = (h * 37 + s.charCodeAt(i)) % 360;
+      return { background: `linear-gradient(150deg, hsl(${h},42%,34%), hsl(${(h + 40) % 360},48%,20%))` };
+    },
     async loadMeta() {
       try {
         this.meta = await api('/api/meta');

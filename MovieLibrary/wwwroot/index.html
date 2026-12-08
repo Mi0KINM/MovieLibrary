@@ -296,7 +296,10 @@
       <div v-if="section==='companies'" class="actor-grid">
         <button class="actor-card" :class="{focus: facetFocus===f.name}" v-for="f in companyFiltered" :key="f.name" @click="pickLabelFacet(f.name)" title="点击按此厂牌筛选片库">
           <div class="actor-cover">
-            <div class="poster-ph">{{ f.name.charAt(0) }}</div>
+            <div class="poster-ph actor-ph" :class="labelPhClass(f.name)" :style="labelPhColor(f.name)">
+              <span v-if="labelPhClass(f.name)==='lp-h'" v-for="(w,i) in labelWords(f.name)" :key="i" :class="{off: i%2===1}">{{ w }}</span>
+              <template v-else>{{ f.name }}</template>
+            </div>
             <span class="actor-count">{{ f.count }} 部</span>
           </div>
           <div class="actor-name">{{ f.name }}</div>

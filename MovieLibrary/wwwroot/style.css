@@ -582,6 +582,10 @@ input, select, textarea { font-family: inherit; }
 .actor-cover img { width: 100%; height: 100%; object-fit: cover; object-position: center center; display: block; }
 .actor-cover .poster-ph { font-size: 40px; }
 .actor-cover .actor-ph, .ad-avatar .actor-ph { font-size: 16px; padding: 12px 6px; background: linear-gradient(135deg, #c3aed6, #b490c4); writing-mode: vertical-rl; text-orientation: upright; letter-spacing: 4px; font-weight: 600; }
+.actor-cover .actor-ph.lp-m { font-size: 11px; letter-spacing: 2px; }
+.actor-cover .actor-ph.lp-h { writing-mode: horizontal-tb; display: flex; flex-direction: row; justify-content: center; align-items: flex-start; gap: 10px; padding: 16px 8px; font-size: 13px; letter-spacing: 3px; }
+.actor-cover .actor-ph.lp-h span { writing-mode: vertical-rl; text-orientation: upright; }
+.actor-cover .actor-ph.lp-h span.off { margin-top: 28px; }
 .actor-count {
   position: absolute; right: 8px; bottom: 8px;
   background: rgba(10, 12, 18, 0.78); backdrop-filter: blur(4px);
