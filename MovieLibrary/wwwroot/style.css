@@ -202,11 +202,11 @@ input, select, textarea { font-family: inherit; }
 }
 .minitag:hover { color: var(--accent-deep); background: color-mix(in srgb, var(--accent) 14%, var(--surface2)); }
 .minitag.series {
-  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
-  color: var(--accent-deep); border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  background: #fbeaf3;
+  color: #91215f; border: 1px solid #e0a0c4;
   font-weight: 600;
 }
-.minitag.series:hover { background: color-mix(in srgb, var(--accent) 20%, var(--panel)); }
+.minitag.series:hover { background: #f7dcea; border-color: #d177a8; }
 
 /* 星级显示 */
 .stars { position: relative; display: inline-block; line-height: 1; color: var(--star-empty); letter-spacing: 1.5px; white-space: nowrap; }
@@ -667,8 +667,21 @@ input, select, textarea { font-family: inherit; }
 .tag-chip i { font-style: normal; font-size: 11px; color: var(--faint); background: var(--surface2); padding: 0 7px; border-radius: 999px; line-height: 16px; }
 .tag-chip.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--panel)); font-weight: 600; }
 .tag-chip.on i { background: color-mix(in srgb, var(--accent) 22%, var(--surface2)); }
-.tag-chip.comp { border: 2px solid color-mix(in srgb, var(--accent) 60%, var(--border)); background: color-mix(in srgb, var(--accent) 7%, var(--panel)); }
-.tag-chip.comp.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, var(--panel)); }
+.tag-chip.comp2 { border: 2px solid #8fc9c9; background: #eaf6f6; color: #14686b; }
+.tag-chip.comp2:hover { border-color: #5fb3b3; background: #dcf0f0; }
+.tag-chip.comp2 i { background: #d3ecec; color: #14686b; }
+.tag-chip.comp2.on { border-color: transparent; background: linear-gradient(135deg, #35b0b0, #1c7272); color: #fff; box-shadow: 0 2px 10px rgba(28,114,114,.28); }
+.tag-chip.comp2.on i { background: rgba(255,255,255,.22); color: #fff; }
+.tag-chip.comp3 { border: 2px solid #a998e0; background: #efecfa; color: #4a3a86; }
+.tag-chip.comp3:hover { border-color: #8471cf; background: #e4def7; }
+.tag-chip.comp3 i { background: #ddd6f3; color: #4a3a86; }
+.tag-chip.comp3.on { border-color: transparent; background: linear-gradient(135deg, #7d64d4, #4c3a94); color: #fff; box-shadow: 0 2px 10px rgba(76,58,148,.28); }
+.tag-chip.comp3.on i { background: rgba(255,255,255,.22); color: #fff; }
+.tag-chip.series { border: 2px solid #e0a0c4; background: #fbeaf3; color: #91215f; }
+.tag-chip.series:hover { border-color: #d177a8; background: #f7dcea; }
+.tag-chip.series i { background: #f3d5e6; color: #91215f; }
+.tag-chip.series.on { border-color: transparent; background: linear-gradient(135deg, #e0559f, #a02770); color: #fff; box-shadow: 0 2px 10px rgba(160,39,112,.28); }
+.tag-chip.series.on i { background: rgba(255,255,255,.22); color: #fff; }
 .facet-tabs { display: flex; justify-content: center; gap: 12px; margin: 2px 0 18px; }
 .facet-tabs button { font-size: 18px; font-weight: 700; padding: 7px 32px; border-radius: 999px; border: 1px solid transparent; background: none; color: var(--muted); cursor: pointer; transition: color .15s, background .15s, box-shadow .15s; }
 .facet-tabs button:hover { color: var(--accent-deep); }

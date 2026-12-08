@@ -464,7 +464,7 @@
           <div class="tag-group" v-for="g in groupedTags" :key="g.name">
             <div class="tag-group-name">{{ g.name }}</div>
             <div class="tag-chips">
-              <button class="tag-chip" :class="{on: filters.tags.includes(f.name), comp: f.comp}" v-for="f in g.tags" :key="f.name" @click="pickTagView(f.name)" :title="f.comp ? '复合标签（' + f.level + ' 级）＝ ' + compLeaves(f.name).join(' + ') : '点击筛选该标签，可多选'">
+              <button class="tag-chip" :class="{on: filters.tags.includes(f.name), comp2: f.comp && f.level===2, comp3: f.comp && f.level===3}" v-for="f in g.tags" :key="f.name" @click="pickTagView(f.name)" :title="f.comp ? '复合标签（' + f.level + ' 级）＝ ' + compLeaves(f.name).join(' + ') : '点击筛选该标签，可多选'">
                 {{ f.name }}<i>{{ f.count }}</i>
               </button>
             </div>
@@ -474,7 +474,7 @@
         <div v-show="facetTab==='series'">
           <div class="facet-tools"><button class="btn ghost small" @click="openTagMgr" title="改名/删除系列，仅作用于存量影片">管理</button></div>
           <div class="tag-chips">
-            <button class="tag-chip" :class="{on: filters.series===f.name}" v-for="f in meta.seriesFacets" :key="f.name" @click="pickSeriesView(f.name)" title="点击按此系列筛选片库">
+            <button class="tag-chip series" :class="{on: filters.series===f.name}" v-for="f in meta.seriesFacets" :key="f.name" @click="pickSeriesView(f.name)" title="点击按此系列筛选片库">
               {{ f.name }}<i>{{ f.count }}</i>
             </button>
             <p v-if="!meta.seriesFacets.length" class="facet-empty">暂无数据</p>
