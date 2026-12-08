@@ -645,53 +645,11 @@ public static class Api
 
         app.MapPost("/api/actors/{name}/scrape", async (string name, ActorScrapeInput input) =>
         {
-            var baseU = AmaneBase(db);
-            var token = AmaneToken(db);
-            var notReady = await EnsureAmaneRunningAsync(db);
-            if (notReady is not null) return Results.Ok(new { ok = false, message = notReady });
-
-            int actorId;
-            if (input.AmaneId is > 0)
-            {
-                actorId = input.AmaneId.Value;
-            }
-            else
-            {
-                var (items, err) = await AmaneActorSearch(baseU, token, name);
-                if (err is not null) return Results.Ok(new { ok = false, message = err });
-                if (items.Count == 0)
-                    return Results.Ok(new { ok = false, message = "Amane 未找到该演员。请先用 Amane 刮削其任一影片，使演员进入 Amane 库后再试。" });
-                if (items.Count > 1)
-                {
-                    var candidates = items.Select(e => new
-                    {
-                        id = e.TryGetProperty("id", out var i) && i.ValueKind == JsonValueKind.Number ? i.GetInt32() : 0,
-                        name = GetStr(e, "name") ?? "",
-                        count = e.TryGetProperty("count", out var c) && c.ValueKind == JsonValueKind.Number ? c.GetInt32() : 0,
-                        birthday = GetStr(e, "birthday") ?? "",
-                        height = GetStr(e, "height") ?? "",
-                        cup = GetStr(e, "cup") ?? "",
-                        birthplace = GetStr(e, "birthplace") ?? "",
-                        imageUrl = AmaneStrings(e, "image_urls").FirstOrDefault(s => s.Length > 0) ?? ""
-                    }).Where(c => c.id > 0).ToList();
-                    return Results.Ok(new { ok = false, needChoice = true, candidates, message = $"Amane 找到 {candidates.Count} 位同名演员，请选择" });
-                }
-                actorId = items[0].TryGetProperty("id", out var id0) && id0.ValueKind == JsonValueKind.Number ? id0.GetInt32() : 0;
-                if (actorId == 0) return Results.Ok(new { ok = false, message = "Amane 候选缺少 id" });
-            }
-
-            var scrapeErr = await AmaneActorScrapeAndWait(baseU, token, actorId);
-            if (scrapeErr is not null) return Results.Ok(new { ok = false, message = scrapeErr });
-            var (actor, detailErr) = await AmaneActorDetail(baseU, token, actorId);
-            if (detailErr is not null) return Results.Ok(new { ok = false, message = detailErr });
-
-            byte[]? avatarBytes = null; var avatarExt = ".jpg";
-            var imgUrls = AmaneStrings(actor, "image_urls");
-            if (imgUrls.Length > 0) (avatarBytes, avatarExt) = await AmaneActorAvatarBytes(baseU, token, imgUrls[0]);
-
-            var (updated, lockedSkipped, avatarUrl) = ApplyAmaneActor(db, name, actor, avatarBytes, avatarExt);
-            var msg = $"已刮削，更新 {updated.Count} 个字段" + (lockedSkipped.Count > 0 ? $"；{lockedSkipped.Count} 个已锁字段保留原值" : "");
-            return Results.Ok(new { ok = true, amaneId = actorId, updated, lockedSkipped, avatar = avatarUrl, message = msg });
+            var r = await ScrapeActorByNameAsync(db, name, autoMode: false, input.AmaneId);
+            if (r.NeedChoice)
+                return Results.Ok(new { ok = false, needChoice = true, candidates = r.Candidates, message = r.Message });
+            if (!r.Ok) return Results.Ok(new { ok = false, message = r.Message });
+            return Results.Ok(new { ok = true, amaneId = r.AmaneId, updated = r.Updated, lockedSkipped = r.LockedSkipped, avatar = r.Avatar, message = r.Message });
         });
 
         app.MapPost("/api/movies/{id:int}/poster", async (int id, HttpRequest request) =>
@@ -1388,6 +1346,7 @@ public static class Api
             }
             var samples = await AddSamplesAsync(conn, id, lk.SampleUrls ?? [], AmaneBase(db), AmaneToken(db));
             BumpMeta();
+            KickActorAutoScrape(db, lk.Cast);
             return new ScrapeAutoResult(true, q, lk.Title, updated ? "已更新同番号条目" : "已入库", samples, covers, updated, id);
         }
         catch (Exception ex)
@@ -2451,6 +2410,103 @@ public static class Api
         cmd.Parameters.AddWithValue("$ai", (object?)amaneId ?? DBNull.Value);
         cmd.ExecuteNonQuery();
         return (updated, skipped, avatarUrl);
+    }
+
+    private sealed record ActorScrapeResult(
+        bool Ok, string Message, int? AmaneId, List<string> Updated, List<string> LockedSkipped,
+        string Avatar, bool NeedChoice, object? Candidates);
+
+    // 演员刮削共用逻辑：手动端点(autoMode=false)保留多候选时的 needChoice 交互；
+    // 后台自动补刮(autoMode=true)遇到搜不到/多候选/失败一律静默跳过，不阻塞不报错。
+    private static async Task<ActorScrapeResult> ScrapeActorByNameAsync(Db db, string name, bool autoMode, int? amaneIdHint = null)
+    {
+        var baseU = AmaneBase(db);
+        var token = AmaneToken(db);
+        var notReady = await EnsureAmaneRunningAsync(db);
+        if (notReady is not null) return new ActorScrapeResult(false, notReady, null, [], [], "", false, null);
+
+        int actorId;
+        if (amaneIdHint is > 0)
+        {
+            actorId = amaneIdHint.Value;
+        }
+        else
+        {
+            var (items, err) = await AmaneActorSearch(baseU, token, name);
+            if (err is not null) return new ActorScrapeResult(false, autoMode ? "" : err, null, [], [], "", false, null);
+            if (items.Count == 0)
+            {
+                if (autoMode) return new ActorScrapeResult(false, "", null, [], [], "", false, null);
+                return new ActorScrapeResult(false, "Amane 未找到该演员。请先用 Amane 刮削其任一影片，使演员进入 Amane 库后再试。", null, [], [], "", false, null);
+            }
+            if (items.Count > 1)
+            {
+                if (autoMode) return new ActorScrapeResult(false, "", null, [], [], "", false, null);
+                var candidates = items.Select(e => new
+                {
+                    id = e.TryGetProperty("id", out var i) && i.ValueKind == JsonValueKind.Number ? i.GetInt32() : 0,
+                    name = GetStr(e, "name") ?? "",
+                    count = e.TryGetProperty("count", out var c) && c.ValueKind == JsonValueKind.Number ? c.GetInt32() : 0,
+                    birthday = GetStr(e, "birthday") ?? "",
+                    height = GetStr(e, "height") ?? "",
+                    cup = GetStr(e, "cup") ?? "",
+                    birthplace = GetStr(e, "birthplace") ?? "",
+                    imageUrl = AmaneStrings(e, "image_urls").FirstOrDefault(s => s.Length > 0) ?? ""
+                }).Where(c => c.id > 0).ToList();
+                return new ActorScrapeResult(false, $"Amane 找到 {candidates.Count} 位同名演员，请选择", null, [], [], "", true, candidates);
+            }
+            actorId = items[0].TryGetProperty("id", out var id0) && id0.ValueKind == JsonValueKind.Number ? id0.GetInt32() : 0;
+            if (actorId == 0) return new ActorScrapeResult(false, autoMode ? "" : "Amane 候选缺少 id", null, [], [], "", false, null);
+        }
+
+        var scrapeErr = await AmaneActorScrapeAndWait(baseU, token, actorId);
+        if (scrapeErr is not null) return new ActorScrapeResult(false, autoMode ? "" : scrapeErr, null, [], [], "", false, null);
+        var (actor, detailErr) = await AmaneActorDetail(baseU, token, actorId);
+        if (detailErr is not null) return new ActorScrapeResult(false, autoMode ? "" : detailErr, null, [], [], "", false, null);
+
+        byte[]? avatarBytes = null; var avatarExt = ".jpg";
+        var imgUrls = AmaneStrings(actor, "image_urls");
+        if (imgUrls.Length > 0) (avatarBytes, avatarExt) = await AmaneActorAvatarBytes(baseU, token, imgUrls[0]);
+
+        var (updated, lockedSkipped, avatarUrl) = ApplyAmaneActor(db, name, actor, avatarBytes, avatarExt);
+        var msg = $"已刮削，更新 {updated.Count} 个字段" + (lockedSkipped.Count > 0 ? $"；{lockedSkipped.Count} 个已锁字段保留原值" : "");
+        return new ActorScrapeResult(true, msg, actorId, updated, lockedSkipped, avatarUrl, false, null);
+    }
+
+    // 判定演员是否"无资料"：无记录，或有记录但从未被 Amane 刮过（amane_id 为空且核心字段全空）
+    private static bool ActorNeedsAutoScrape(Db db, string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        using var conn = db.Open();
+        var row = ReadActorInfoRow(conn, name);
+        if (!row.Exists) return true;
+        if (row.AmaneId is > 0) return false;
+        return row.Birthday.Length == 0 && row.Height.Length == 0 && row.Bust.Length == 0
+            && row.Waist.Length == 0 && row.Hip.Length == 0 && row.Cup.Length == 0
+            && row.Gender.Length == 0 && row.Birthplace.Length == 0 && row.Overview.Length == 0;
+    }
+
+    // 影片刮削完成后自动补刮 cast 里尚无资料的演员：后台执行、去重、失败静默，不阻塞影片刮削响应
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _actorAutoScrapeInFlight = new(StringComparer.OrdinalIgnoreCase);
+
+    private static void KickActorAutoScrape(Db db, string castStr)
+    {
+        if (string.IsNullOrWhiteSpace(castStr)) return;
+        foreach (var name in SplitActors(castStr))
+        {
+            if (!ActorNeedsAutoScrape(db, name)) continue;
+            if (!_actorAutoScrapeInFlight.TryAdd(name, 0)) continue;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var r = await ScrapeActorByNameAsync(db, name, autoMode: true);
+                    if (r.Ok) BumpMeta();
+                }
+                catch { }
+                finally { _actorAutoScrapeInFlight.TryRemove(name, out _); }
+            });
+        }
     }
 
     private static string GuessMime(byte[] b) => ExtFromBytes(b) switch
