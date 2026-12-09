@@ -100,7 +100,9 @@ public sealed class Db
                 provider_ids TEXT NOT NULL DEFAULT '',
                 source_urls TEXT NOT NULL DEFAULT '',
                 amane_id INTEGER,
-                locked_fields TEXT NOT NULL DEFAULT ''
+                locked_fields TEXT NOT NULL DEFAULT '',
+                scraped_at TEXT NOT NULL DEFAULT '',
+                fail_count INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS scrape_jobs(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -276,7 +278,7 @@ public sealed class Db
         var aiCols = new HashSet<string>();
         using (var r = aiInfo.ExecuteReader())
             while (r.Read()) aiCols.Add(r.GetString(1));
-        foreach (var name in new[] { "review", "aliases", "avatar", "gender", "birthplace", "overview", "provider_ids", "source_urls", "locked_fields" })
+        foreach (var name in new[] { "review", "aliases", "avatar", "gender", "birthplace", "overview", "provider_ids", "source_urls", "locked_fields", "scraped_at" })
             if (!aiCols.Contains(name))
             {
                 using var alter = conn.CreateCommand();
@@ -287,6 +289,13 @@ public sealed class Db
         {
             using var alter = conn.CreateCommand();
             alter.CommandText = "ALTER TABLE actor_info ADD COLUMN amane_id INTEGER";
+            alter.ExecuteNonQuery();
+        }
+        // 演员补刮退避：失败计数达上限后不再自动重试死号（手动刮削仍会重置）
+        if (!aiCols.Contains("fail_count"))
+        {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE actor_info ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0";
             alter.ExecuteNonQuery();
         }
         // 唯一索引由 Api.MergeDuplicateMovieCodes 在清理存量重复后创建；这里先尝试，已有重复时静默跳过

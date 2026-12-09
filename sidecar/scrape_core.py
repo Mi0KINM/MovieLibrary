@@ -409,29 +409,35 @@ async def scrape_actor(name: str, proxy: str | None = None, sites: list[str] | N
         site_list = sites or actor_registry.sites()
         metas: dict[str, dict] = {}
         report: dict[str, dict] = {}
-        for s in sorted(site_list, key=lambda x: ACTOR_SITE_PRIORITY.index(x) if x in ACTOR_SITE_PRIORITY else 99):
+        ordered_sites = sorted(site_list, key=lambda x: ACTOR_SITE_PRIORITY.index(x) if x in ACTOR_SITE_PRIORITY else 99)
+
+        # 各站并发抓取(旧实现是串行 for, N 站累加 N×单站耗时): 合并顺序只由 ACTOR_SITE_PRIORITY 决定,
+        # 与完成先后无关, 故并发不改变输出; 限流走进程级 LIMITERS, 并发对同站仍受 2.0 req/s 约束.
+        async def fetch_one(s: str) -> tuple[str, dict | None, dict]:
             c = await factory.get_actor(s)
             if c is None:
-                report[s] = {"status": "unregistered", "ms": 0,
-                             "reason": FailureReason.CRAWLER_UNAVAILABLE.value}
-                continue
+                return s, None, {"status": "unregistered", "ms": 0,
+                                 "reason": FailureReason.CRAWLER_UNAVAILABLE.value}
             t0 = time.perf_counter()
             try:
                 meta = await asyncio.wait_for(c.fetch(query_name), SITE_TIMEOUT)
                 ms = round((time.perf_counter() - t0) * 1000)
                 if meta is None:
-                    report[s] = {"status": "empty", "ms": ms, "reason": FailureReason.NO_USABLE_METADATA.value}
-                else:
-                    metas[s] = meta.model_dump(mode="json")
-                    report[s] = {"status": "ok", "ms": ms, "reason": None}
+                    return s, None, {"status": "empty", "ms": ms, "reason": FailureReason.NO_USABLE_METADATA.value}
+                return s, meta.model_dump(mode="json"), {"status": "ok", "ms": ms, "reason": None}
             except TimeoutError:
-                report[s] = {"status": "error", "ms": round((time.perf_counter() - t0) * 1000),
-                             "reason": FailureReason.TIMEOUT.value,
-                             "err": f"单站超过 {SITE_TIMEOUT:.0f}s 未返回, 已放弃"}
+                return s, None, {"status": "error", "ms": round((time.perf_counter() - t0) * 1000),
+                                 "reason": FailureReason.TIMEOUT.value,
+                                 "err": f"单站超过 {SITE_TIMEOUT:.0f}s 未返回, 已放弃"}
             except Exception as exc:  # noqa: BLE001
-                report[s] = {"status": "error", "ms": round((time.perf_counter() - t0) * 1000),
-                             "reason": _reason_of(exc),
-                             "err": f"{type(exc).__name__}: {str(exc)[:200]}"}
+                return s, None, {"status": "error", "ms": round((time.perf_counter() - t0) * 1000),
+                                 "reason": _reason_of(exc),
+                                 "err": f"{type(exc).__name__}: {str(exc)[:200]}"}
+
+        for s, meta, rep in await asyncio.gather(*(fetch_one(x) for x in ordered_sites)):
+            report[s] = rep
+            if meta is not None:
+                metas[s] = meta
 
         merged: dict[str, Any] = {}
         order = sites and [s for s in site_list] or ACTOR_SITE_PRIORITY

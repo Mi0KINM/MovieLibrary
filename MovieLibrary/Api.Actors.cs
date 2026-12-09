@@ -403,16 +403,49 @@ public static partial class Api
     }
 
     // 判定演员是否"无资料"：无记录，或有记录但从未被 Amane 刮过（amane_id 为空且核心字段全空）
+    private const int ActorAutoScrapeMaxFail = 3;
     private static bool ActorNeedsAutoScrape(Db db, string name)
     {
         if (string.IsNullOrWhiteSpace(name)) return false;
         using var conn = db.Open();
         var row = ReadActorInfoRow(conn, name);
+        // 退避：自动补刮连续失败达上限的死号不再重试（手动刮削成功会重置 fail_count），
+        // 避免万级片库批量刮削时同一批查无此人的演员被反复入队、白打刮削后端
+        if (row.Exists)
+        {
+            using var fc = conn.CreateCommand();
+            fc.CommandText = "SELECT fail_count FROM actor_info WHERE name=$n";
+            fc.Parameters.AddWithValue("$n", name);
+            var v = fc.ExecuteScalar();
+            if (v is not null && v is not DBNull && Convert.ToInt32(v) >= ActorAutoScrapeMaxFail) return false;
+        }
         if (!row.Exists) return true;
         if (row.AmaneId is > 0) return false;
         return row.Birthday.Length == 0 && row.Height.Length == 0 && row.Bust.Length == 0
             && row.Waist.Length == 0 && row.Hip.Length == 0 && row.Cup.Length == 0
             && row.Gender.Length == 0 && row.Birthplace.Length == 0 && row.Overview.Length == 0;
+    }
+
+    // 记录一次自动补刮结果：成功清零 fail_count，失败累加；scraped_at 留观测痕迹。
+    // 仅自动补刮路径调用（手动刮削由 ApplyAmaneActor 写资料，且用户显式请求不应被退避拦截）。
+    private static void RecordActorAutoScrapeAttempt(Db db, string name, bool ok)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return;
+        try
+        {
+            using var conn = db.Open();
+            using var ins = conn.CreateCommand();
+            ins.CommandText = "INSERT OR IGNORE INTO actor_info(name) VALUES($n)";
+            ins.Parameters.AddWithValue("$n", name);
+            ins.ExecuteNonQuery();
+            using var upd = conn.CreateCommand();
+            upd.CommandText = ok
+                ? "UPDATE actor_info SET scraped_at=datetime('now','localtime'), fail_count=0 WHERE name=$n"
+                : "UPDATE actor_info SET scraped_at=datetime('now','localtime'), fail_count=fail_count+1 WHERE name=$n";
+            upd.Parameters.AddWithValue("$n", name);
+            upd.ExecuteNonQuery();
+        }
+        catch (Exception ex) { Log.Info($"记录演员补刮退避失败（{name}）：" + RootMsg(ex)); }
     }
 
     // 影片刮削完成后自动补刮 cast 里尚无资料的演员：后台执行、去重、失败静默，不阻塞影片刮削响应。
@@ -483,6 +516,7 @@ public static partial class Api
                 try
                 {
                     var r = await ScrapeActorByNameAsync(db, name, autoMode: true);
+                    RecordActorAutoScrapeAttempt(db, name, r.Ok);
                     if (r.Ok) BumpMeta();
                 }
                 catch { }

@@ -53,6 +53,8 @@ cd MovieLibrary
 - amane 内核升级流程（规范化，勿手改）：`cd <实例>/sidecar && bash update-amane.sh 0.33.0`——下载 tag 包校验 sha256 → 只留 `src/`+`pyproject.toml`+`CHANGELOG.md` 的精简树（约 7M，完整上游 21M）→ 打印依赖差异（不自动改 requirements.txt）→ 整目录替换 → venv 安装 → `check_api.py` 契约冒烟（21 硬 + 3 软）→ 写 `amane-lock.json` 与 `version.json`；硬契约不过自动回滚。对上游坚持零修改源码，升级只换整目录。
 - 契约自检 `check_api.py`：字段闭包用 `_field_names()` 兼容 pydantic / dataclass（`AggregatedMetadata` 两个版本都是 dataclass）。新增依赖只加进 `requirements.txt` 并写清导入链原因（如 0.33.0 起 `aggregate/engine.py` → `db.facet_rules` → `db/__init__` → `db.engine` → `sqlite_migrate` → `alembic`）。
 - 已知上游行为：0.29.0 的 DMM 爬虫把 `deliveryStartDate`（UTC 瞬时值）当日历日直取，JST 午夜会少一天；0.33.0 用 `_dmm_release_date()` 转 JST 修复。影片演员的括号别名上游只在 minnano 与 db 层剥离，sidecar 绕过 db 层，故在 `scrape_core._actor_dict` / `scrape_actor` 出口用 `amane.parsing.split_actor_aliases` 自行剥离（规范名进 `name`，别名进 `aliases`）。
+- **演员多站并发抓取**：`scrape_actor` 各站走 `asyncio.gather`（旧实现串行 for，N 站累加 N×单站耗时）；合并顺序只由 `ACTOR_SITE_PRIORITY` 决定、与完成先后无关，故并发不改变输出（实测同一演员两次 `actor` 哈希一致），限流仍走进程级 `LIMITERS`。实测三上悠亜 wall 6.2s vs 各站耗时之和 ~19s。`/v1/health` 的 `features.actor_concurrent` 回显。
+- **演员补刮退避**：`actor_info` 加 `scraped_at`/`fail_count`（建表+迁移）。`RecordActorAutoScrapeAttempt` 只在**自动补刮**路径记账（成功清零、失败 +1，异常不计以免后端抖动误伤），`ActorNeedsAutoScrape` 见 `fail_count >= 3` 即跳过——万级片库批量刮削时查无此人的死号演员不再被反复入队白打后端；手动刮削不受退避拦截且成功会重置。
 
 ## 环境坑（本机实测）
 - curl 必须 `--noproxy '*'`，否则被环境代理拦截报 exit 7。

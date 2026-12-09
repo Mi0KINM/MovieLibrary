@@ -70,6 +70,7 @@ FEATURES = {
     "content_type": True,
     "per_site_reason": True,
     "actor_sites": True,
+    "actor_concurrent": True,
     "shared_rate_limit": True,
     "site_timeout": SITE_TIMEOUT,
     "rate_per_host": DEFAULT_RATE,

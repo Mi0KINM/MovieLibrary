@@ -1,5 +1,10 @@
 # 更新日志
 
+## 2026-12-10（sidecar 批量刮削加固 P3：演员多站并发 + 补刮退避）
+
+- 演员多站并发抓取：`scrape_actor` 各站由串行 for 改为 `asyncio.gather`（N 站不再累加 N×单站耗时），合并顺序只由 `ACTOR_SITE_PRIORITY` 决定、与完成先后无关，故输出不变；限流仍走进程级 `LIMITERS`，并发对同站仍受 2.0 req/s 约束。实测三上悠亜：wall 6.2s vs 各站耗时之和 ~19s（约 3×），连跑两次 `actor` 合并结果 sha256 一致（`2343d910cf192518`），六站 avbase/javdb/minnano/wikipedia/gfriends ok、theporndb empty。`/v1/health` 的 `features.actor_concurrent` 回显。
+- 演员补刮退避：`actor_info` 加 `scraped_at`/`fail_count`（建表 + 启动迁移）。新增 `RecordActorAutoScrapeAttempt`，仅在自动补刮路径记账（成功清零、失败 +1，异常不计以免后端抖动误伤死号判定）；`ActorNeedsAutoScrape` 见 `fail_count >= 3` 即跳过。万级片库批量刮削时查无此人的演员不再被反复入队白打后端；手动刮削不受退避拦截且成功会重置计数。dev 实例迁移确认两列已建。
+
 ## 2026-12-10（sidecar 批量刮削加固 P2：字段来源钉死 + 溯源落库 + 失败分类重试）
 
 - 发行日按 `FIELD_PREFER` 钉死来源：`scrape_core.FIELD_PREFER`（默认 `{"release": ["dmm","official","javdb"]}`）经 `compile_priority(route, prefer, exclude)` 前置到字段链首，`_resolve_scalars` 取第一个非空值，发行日恒取 dmm，消除各站返回快慢导致的 dmm/official/javdb 间漂移（零额外请求）。请求级 `field_priority`（逐字段替换）/`field_blacklist`（剔除，胜过 prefer）经 GET query（JSON）或 POST body 传入；`/v1/health` 的 `features.field_priority`/`field_blacklist` 翻为 True 并回显 `field_prefer_default`；响应加 `field_priority`/`field_blacklist` 实际生效链。单元验证：release 链恒为 `[dmm, official, javdb, ...]`，title 等未钉字段保持 route 默认序，override/blacklist/非法输入均正确。
