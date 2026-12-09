@@ -322,6 +322,11 @@ input, select, textarea { font-family: inherit; }
 .icon-btn.pull { color: #6a4f9d; border-color: color-mix(in srgb, #9a7bc8 45%, transparent); background: color-mix(in srgb, #9a7bc8 8%, var(--surface)); }
 .icon-btn.pull:hover { background: color-mix(in srgb, #9a7bc8 18%, var(--surface)); }
 .icon-btn.pull.busy { opacity: .55; cursor: default; }
+.icon-btn.rescrape { color: #2e8b6a; border-color: color-mix(in srgb, #4fbf95 45%, transparent); background: color-mix(in srgb, #4fbf95 8%, var(--surface)); }
+.icon-btn.rescrape:hover { background: color-mix(in srgb, #4fbf95 18%, var(--surface)); }
+.icon-btn.rescrape.busy { opacity: .55; cursor: default; }
+.icon-btn.rescrape.busy svg { animation: rescrape-spin 1s linear infinite; }
+@keyframes rescrape-spin { to { transform: rotate(360deg); } }
 
 .modal {
   width: min(520px, 94vw); max-height: 90vh; overflow-y: auto;

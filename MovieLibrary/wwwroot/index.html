@@ -708,6 +708,9 @@
           </div>
           <div class="drawer-rows">
             <h2>{{ detail.code || detail.title }}<span class="dacts">
+              <button v-if="detail.code" class="icon-btn rescrape" :class="{ busy: detailScrape.active && detailScrape.code === detail.code }" :title="detailScrape.active && detailScrape.code === detail.code ? '刮削中…' : '重新刮削'" @click="rescrapeDetail">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+              </button>
               <button class="icon-btn edit" title="编辑" @click="openEdit(detail)">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h4L19.5 8.5a2.1 2.1 0 0 0-3-3L5 17v3z"/><path d="M13.5 6.5l3 3"/></svg>
               </button>

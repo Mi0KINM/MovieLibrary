@@ -107,6 +107,7 @@ const app = createApp({
       scrapeJobs: [], jobCounts: { running: 0, queued: 0, hold: 0, done: 0, fail: 0 }, jobTotal: 0,
       jobsPaused: false, jobsBusy: false,
       jobAdd: '', jobsTimer: null, jobsIdle: 0,
+      detailScrape: { active: false, code: '' }, detailScrapeTimer: null,
       metaDirty: false, metaFlushTimer: null,
       lightbox: { open: false, index: 0 },
       dragIndex: null, dropIndex: null, hlBusy: false,
@@ -1800,6 +1801,56 @@ const app = createApp({
         this.showToast(r.added ? `已加入 ${r.added} 个刮削任务` : '番号均已在进行中');
         this.loadJobs();
       } catch (e) { this.showToast(e.message); }
+    },
+    async rescrapeDetail() {
+      const m = this.detail;
+      if (!m || !m.code) return;
+      if (this.detailScrape.active && this.detailScrape.code === m.code) return;
+      this.stopDetailScrape();
+      const code = m.code;
+      let baseId = 0;
+      try { const d0 = await api('/api/scrape/jobs'); baseId = (d0.items || []).reduce((a, x) => Math.max(a, x.id), 0); } catch (e) { }
+      this.detailScrape = { active: true, code };
+      try {
+        const r = await api('/api/scrape/jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ codes: [code] }) });
+        this.showToast(r.added ? '重新刮削已排队：' + code : code + ' 已在刮削队列中');
+      } catch (e) {
+        this.stopDetailScrape();
+        this.showToast(e.message);
+        return;
+      }
+      this.pollDetailScrape(code, baseId);
+    },
+    pollDetailScrape(code, baseId) {
+      clearInterval(this.detailScrapeTimer);
+      let trackId = 0;
+      this.detailScrapeTimer = setInterval(async () => {
+        let items;
+        try { items = (await api('/api/scrape/jobs')).items || []; } catch (e) { return; }
+        const cand = items.filter(x => x.code === code);
+        let j = trackId ? cand.find(x => x.id === trackId) : null;
+        if (!j) {
+          j = cand.find(x => x.id > baseId)
+            || cand.find(x => x.status === 'running' || x.status === 'queued' || x.status === 'hold')
+            || cand.reduce((a, x) => (!a || x.id > a.id ? x : a), null);
+          if (j) trackId = j.id;
+        }
+        // 记录被清空视为结束，避免空转
+        if (!j) { this.stopDetailScrape(); return; }
+        if (j.status === 'running' || j.status === 'queued' || j.status === 'hold') return;
+        this.stopDetailScrape();
+        if (this.detail && this.detail.code === code) {
+          try { this.detail = await api('/api/movies/' + this.detail.id); } catch (e) { }
+        }
+        this.metaDirty = true;
+        this.flushMeta();
+        this.showToast(j.status === 'done' ? '重新刮削完成：' + code : '刮削失败：' + (j.message || code));
+      }, 2000);
+    },
+    stopDetailScrape() {
+      clearInterval(this.detailScrapeTimer);
+      this.detailScrapeTimer = null;
+      this.detailScrape = { active: false, code: '' };
     },
     async importTxt(ev) {
       const f = ev.target.files && ev.target.files[0];
