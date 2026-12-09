@@ -41,6 +41,12 @@ cd MovieLibrary
 - 子进程入 Windows Job Object（`KILL_ON_JOB_CLOSE`）：主程序被 `taskkill /F` 或崩溃时，sidecar 整棵树（含 venv stub 转发出的真实解释器）一起回收，不会留下占着 18999 却不再应答的僵尸。
 - 日志不走管道：`SIDECAR_LOG` 让 sidecar 自己追加写 `<实例>/sidecar/sidecar.log`（server.py 内限制 512KB），主程序按需读尾部 12 行进状态接口。父进程消失导致管道读端关闭、请求线程写日志卡死——这是僵尸的成因，别再改回重定向。
 - 启动前先 `ReclaimStaleListener`：查端口占用者（PowerShell CIM 取 pid + 命令行），命令行或可执行文件路径落在本实例 `sidecar/` 下才回收，别的程序占端口只报错不乱杀。
+- 刮削调优 env（都可不设，写在 `scrape_core.py` 顶部）：`SIDECAR_RATE` 每 host req/s（默认 2.0，对齐 amane `SiteConfig.rate_limit`）、`SIDECAR_SITE_TIMEOUT` 单站上限秒（默认 25）、`SIDECAR_HTTP_TIMEOUT`（默认 20）、`SIDECAR_HTTP_RETRIES`（默认 1）。改完重启 sidecar 生效，`sidecar.log` 首行会回显。
+- **限流必须进程级共享**：`build_http` 用模块级 `SharedRateLimiters`（自实现 `_HostBucket`，`threading.Lock` + `time.monotonic()` 预约时间片）。别改回每请求新建 `RateLimiters`——sidecar 每请求一个独立事件循环，N 个并发请求就是 N 套互不知情的限流器，对同站实际速率 N×rate，灌万级片库必被封。也不能直接共享 aiolimiter 实例：它的等待 Future 绑事件循环，跨循环会炸。
+- **路由按内容类型走 amane 原生推断**：`content_type_for_code` 用 `infer_content_type`（FC2 前缀先兜一道），六类各走自己的默认路由；单站爬虫对不属于自己的前缀是零网络短路，所以 13 站的 uncensored 路由实际只发 4-6 个请求。`infer_content_type` 对认不出的形态一律兜底 WESTERN（欧美路由没有 dmm），故只在番号带 `YY.MM.DD` 日期尾时才认 WESTERN，否则退回 CENSORED——一个错字不该把最好的源丢掉。
+- **`aggregate` 必须传 `deferred_sites`**：声明 `SourceTrait.NEEDS_PARTIAL` 的来源（目前是 official）要排第二段才拿得到 `partial_result.studio`；不传就只能靠番号前缀命中，按厂牌别名解析官网域名那条路永久失效。
+- `per_site` 是 `{site, route_index, status, ms, reason, err}` 且按路由顺序稳定返回（旧实现是完成顺序，每次不一样）；`reason` 取 amane 的 `FailureReason`（timeout / rate_limited / not_found / no_usable_metadata / crawler_unavailable / unexpected…），这是失败分类重试的数据源。响应另有 `content_type`/`route`/`default_route`/`deferred_sites`/`has_title`/`has_any`/`warnings`；`found` 语义不变（仍按 title 判），只补图补剧情没有 title 的看 `has_any`。
+- `/v1/health` 回显 `features` 能力开关，前端按它开合 UI 而不是发请求吃 422；`/v1/actor` 也支持 `sites=`。日志行里 `/v1/image` 的 query 一律砍成 `?<redacted>`（可能带签名/token），其余请求行保留番号便于排查。
 - 首次部署实例需 `sidecar/setup.bat`（`py -3.15 -m venv .venv` + `pip install -r requirements.txt`），再 `bash update-amane.sh <version>` 装内核。
 - amane 内核升级流程（规范化，勿手改）：`cd <实例>/sidecar && bash update-amane.sh 0.33.0`——下载 tag 包校验 sha256 → 只留 `src/`+`pyproject.toml`+`CHANGELOG.md` 的精简树（约 7M，完整上游 21M）→ 打印依赖差异（不自动改 requirements.txt）→ 整目录替换 → venv 安装 → `check_api.py` 契约冒烟（21 硬 + 3 软）→ 写 `amane-lock.json` 与 `version.json`；硬契约不过自动回滚。对上游坚持零修改源码，升级只换整目录。
 - 契约自检 `check_api.py`：字段闭包用 `_field_names()` 兼容 pydantic / dataclass（`AggregatedMetadata` 两个版本都是 dataclass）。新增依赖只加进 `requirements.txt` 并写清导入链原因（如 0.33.0 起 `aggregate/engine.py` → `db.facet_rules` → `db/__init__` → `db.engine` → `sqlite_migrate` → `alembic`）。

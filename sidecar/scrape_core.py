@@ -1,12 +1,22 @@
-"""amane scrape-only sidecar 核心管线 (v0.29.0 薄封装, 零修改 amane 源码).
+"""amane scrape-only sidecar 核心管线 (amane 薄封装, 零修改 amane 源码).
 
 以 sys.path 源码方式加载 sidecar/amane/src, 只用 crawlers/aggregate/net/parsing/config 默认路由;
 绕开 db/api/handlers/llm. 输出 JSON 键与 MovieLibrary 现有 Amane 解析器对齐
 (AmaneMapResult / ApplyAmaneActor), 便于后端切换时复用映射逻辑.
+
+调优环境变量(都可不设):
+  SIDECAR_RATE          每 host 每秒请求数上限, 默认 2.0(对齐 amane SiteConfig.rate_limit 默认值)
+  SIDECAR_SITE_TIMEOUT  单站抓取上限秒, 默认 25; 超时按 reason=timeout 记账并当作该站无结果
+  SIDECAR_HTTP_TIMEOUT  单次 HTTP 请求超时秒, 默认 20(amane 默认 30)
+  SIDECAR_HTTP_RETRIES  单次 HTTP 重试次数, 默认 1(amane 默认 2)
 """
 from __future__ import annotations
 
+import asyncio
+import os
+import re
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -21,8 +31,16 @@ from amane.crawlers.actor import actor_registry  # noqa: E402
 from amane.crawlers.factory import CrawlerFactory  # noqa: E402
 from amane.crawlers.http import HttpClient  # noqa: E402
 from amane.crawlers.models import SearchQuery  # noqa: E402
+from amane.net.errors import FailureReason  # noqa: E402
 from amane.net.http import RateLimiters, WebClient  # noqa: E402
-from amane.parsing import ContentType, split_actor_aliases  # noqa: E402
+from amane.parsing import ContentType, infer_content_type, split_actor_aliases  # noqa: E402
+from amane.plugins.models import SourceTrait  # noqa: E402
+
+# 批量刮削下这两项决定"会不会被站点封": 并发请求各带一套限流器等于没限流, 慢站会拖住整批
+DEFAULT_RATE = float(os.environ.get("SIDECAR_RATE", "2.0"))
+SITE_TIMEOUT = float(os.environ.get("SIDECAR_SITE_TIMEOUT", "25"))
+HTTP_TIMEOUT = float(os.environ.get("SIDECAR_HTTP_TIMEOUT", "20"))
+HTTP_RETRIES = int(os.environ.get("SIDECAR_HTTP_RETRIES", "1"))
 
 # 图片防盗链 Referer 表: sidecar /v1/image 代理按宿主注入, 客户端无感知
 HOST_REFERERS: dict[str, str] = {
@@ -58,38 +76,170 @@ def default_referer(url: str) -> str | None:
     return None
 
 
-class TimedCrawler:
-    """包一层爬虫, 记录每源成功/空/异常与耗时."""
+class _HostBucket:
+    """按 host 的严格平滑令牌桶(桶容量 1, 无突发), 语义对齐 amane 的 AsyncLimiter(1, 1/rate).
 
-    def __init__(self, name: str, inner: Any, report: list[dict]) -> None:
+    不用 aiolimiter: 它的等待 Future 绑事件循环, 而 sidecar 每个请求一个独立事件循环
+    (ThreadingHTTPServer + asyncio.run), 跨循环共享会炸. 这里只用 threading.Lock +
+    time.monotonic() 预约时间片, 再各自 await sleep, 天然跨线程跨循环.
+    """
+
+    __slots__ = ("interval", "_next_at", "_lock")
+
+    def __init__(self, rate: float) -> None:
+        self.interval = 1.0 / rate if rate > 0 else 0.0
+        self._next_at = 0.0
+        self._lock = threading.Lock()
+
+    async def acquire(self, amount: float = 1) -> None:
+        if self.interval <= 0:
+            return
+        with self._lock:
+            now = time.monotonic()
+            slot = self._next_at if self._next_at > now else now
+            self._next_at = slot + self.interval
+            delay = slot - now
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+
+class SharedRateLimiters(RateLimiters):
+    """进程级共享限流器.
+
+    原先 build_http 每次请求都新建一个 RateLimiters, 于是 MovieLibrary 批量并发 N
+    就有 N 套互不知情的限流器, 对同一站点实际速率是 N × default_rate(默认还是 5.0,
+    而 amane 自己的 SiteConfig.rate_limit 默认 2.0). 灌万级片库时这是封 IP 的头号原因.
+    WebClient 只经 limiters.get(host).acquire() 用限流器, 所以子类化替换即可, 不动 amane.
+    """
+
+    def __init__(self, default_rate: float = DEFAULT_RATE) -> None:
+        super().__init__(default_rate=default_rate)
+        self._buckets: dict[str, _HostBucket] = {}
+        self._buckets_lock = threading.Lock()
+
+    def get(self, host: str, *, rate: float | None = None) -> Any:
+        with self._buckets_lock:
+            bucket = self._buckets.get(host)
+            if bucket is None:
+                bucket = _HostBucket(rate or self._default_rate)
+                self._buckets[host] = bucket
+            return bucket
+
+    def set_rate(self, host: str, rate: float) -> None:
+        with self._buckets_lock:
+            self._buckets[host] = _HostBucket(rate)
+
+
+LIMITERS = SharedRateLimiters()
+
+
+def _reason_of(exc: BaseException) -> str:
+    """异常 → amane 的 FailureReason 值, 让调用方能按"超时/限流/未找到/解析失败"分类重试."""
+    reason = getattr(exc, "reason", None)
+    if reason is not None:
+        return str(getattr(reason, "value", reason))
+    if isinstance(exc, TimeoutError):
+        return FailureReason.TIMEOUT.value
+    return FailureReason.UNEXPECTED.value
+
+
+class TimedCrawler:
+    """包一层爬虫: 记每源成功/空/异常、耗时与失败原因, 并给单站加上限.
+
+    amane 引擎没有站点级 deadline(只有单次 HTTP 请求的 timeout), 而 aggregate 用
+    asyncio.gather 等全部节点 —— 一个慢站能把整次刮削拖到客户端超时(200s). 这里在
+    外层 wait_for, 超时按 reason=timeout 记账, 该站当作无结果, 其余站照常用于取值.
+    """
+
+    def __init__(self, name: str, inner: Any, report: dict[str, dict], route_index: int,
+                 timeout: float = SITE_TIMEOUT) -> None:
         self.name = name
         self.inner = inner
         self.report = report
+        self.route_index = route_index
+        self.timeout = timeout
+
+    def _record(self, status: str, ms: int, reason: str | None, err: str | None) -> None:
+        self.report[self.name] = {"site": self.name, "route_index": self.route_index,
+                                  "status": status, "ms": ms, "reason": reason, "err": err}
 
     async def fetch(self, query, options=None):
         t0 = time.perf_counter()
-        status, err = "ok", None
         try:
-            r = await self.inner.fetch(query, options)
-            if r is None:
-                status = "empty"
+            r = await asyncio.wait_for(self.inner.fetch(query, options), self.timeout)
+        except TimeoutError:
+            self._record("error", round((time.perf_counter() - t0) * 1000),
+                         FailureReason.TIMEOUT.value, f"单站超过 {self.timeout:.0f}s 未返回, 已放弃")
+            return None
         except Exception as exc:  # noqa: BLE001
-            status, err = "error", f"{type(exc).__name__}: {str(exc)[:200]}"
-            r = None
-        self.report.append(
-            {"site": self.name, "status": status, "ms": round((time.perf_counter() - t0) * 1000), "err": err}
-        )
+            self._record("error", round((time.perf_counter() - t0) * 1000),
+                         _reason_of(exc), f"{type(exc).__name__}: {str(exc)[:200]}")
+            return None
+        ms = round((time.perf_counter() - t0) * 1000)
+        if r is None:
+            self._record("empty", ms, FailureReason.NO_USABLE_METADATA.value, None)
+        else:
+            self._record("ok", ms, None, None)
         return r
 
 
 def build_http(proxy: str | None = None) -> tuple[HttpClient, WebClient]:
-    web = WebClient(proxy=proxy, limiters=RateLimiters(default_rate=5.0))
+    """每请求新建 WebClient(各自的事件循环与会话), 但限流器全进程共享一份."""
+    web = WebClient(proxy=proxy, timeout=HTTP_TIMEOUT, max_retries=HTTP_RETRIES, limiters=LIMITERS)
     return HttpClient(web), web
 
 
-def route_for_code(code: str) -> list[str]:
-    ct = ContentType.FC2 if code.upper().startswith("FC2") else ContentType.CENSORED
+# 欧美番号的惯用形态是带日期尾(Vixen.23.01.15); 没有日期尾的"认不出"更可能是写法不规范的有码番号
+_WESTERN_DATE = re.compile(r"\d{2}[-._]\d{2}[-._]\d{2}")
+
+
+def content_type_for_code(code: str) -> ContentType:
+    """番号 → 内容类型, 决定走哪条默认路由.
+
+    旧实现只分 FC2 与 CENSORED, HEYZO/300MIUM/MD0165 等一律走有码路由, 漏掉类型专属源.
+    改用 amane 原生 infer_content_type, 但要对它的兜底设一道闸: 认不出的形态它一律判
+    WESTERN(欧美路由只有 theporndb/javdb/freejavbt, 没有 dmm), 而片库里更常见的是错字
+    或不规范写法的有码番号 —— 一个错字就把最好的源丢掉不划算, 所以只在番号确实带欧美
+    日期尾时才认 WESTERN, 否则退回 CENSORED(与旧行为一致).
+    """
+    upper = (code or "").upper()
+    if upper.startswith("FC2"):
+        return ContentType.FC2
+    try:
+        ct = infer_content_type(code or "")
+    except Exception:  # noqa: BLE001
+        return ContentType.CENSORED
+    if ct is ContentType.WESTERN and not _WESTERN_DATE.search(code or ""):
+        return ContentType.CENSORED
+    return ct
+
+
+def parse_content_type(raw: str | None) -> ContentType | None:
+    """请求级 content_type 覆盖; 非法取值返回 None 由调用方记 warning."""
+    if not raw or not raw.strip():
+        return None
+    try:
+        return ContentType(raw.strip().lower())
+    except ValueError:
+        return None
+
+
+def route_for_code(code: str, content_type: str | None = None) -> list[str]:
+    """番号(+可选覆盖) → 默认有序路由."""
+    ct = parse_content_type(content_type) or content_type_for_code(code)
     return [str(s) for s in _DEFAULT_CONTENT_ROUTES[ct]]
+
+
+def _needs_partial(crawler: Any) -> bool:
+    """该来源是否声明 NEEDS_PARTIAL(需要前序聚合结果), 要排到第二段执行.
+
+    sidecar 原先不给 aggregate 传 deferred_sites, official 在第一段就跑, 拿不到
+    partial_result.studio, 只能靠番号前缀命中, "按厂牌别名解析官网域名"那条路永久失效.
+    """
+    try:
+        return SourceTrait.NEEDS_PARTIAL in (crawler.profile().traits or frozenset())
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _actor_dict(a: Any) -> dict:
@@ -140,33 +290,62 @@ def metadata_to_dict(md: Any, number: str) -> dict:
     }
 
 
-async def scrape_code(code: str, proxy: str | None = None, sites: list[str] | None = None) -> dict:
+async def scrape_code(code: str, proxy: str | None = None, sites: list[str] | None = None,
+                      content_type: str | None = None) -> dict:
     http, web = build_http(proxy)
     try:
         factory = CrawlerFactory(http)
-        route = sites or route_for_code(code)
-        report: list[dict] = []
+        warnings: list[str] = []
+        ct = parse_content_type(content_type)
+        if content_type and ct is None:
+            warnings.append(f"content_type={content_type!r} 不是合法类型, 已按番号推断")
+        ct = ct or content_type_for_code(code)
+        default_route = [str(s) for s in _DEFAULT_CONTENT_ROUTES[ct]]
+        route = [s.strip() for s in sites if s and s.strip()] if sites else default_route
+        if sites:
+            outside = [s for s in route if s not in default_route]
+            if outside:
+                warnings.append(f"指定源 {','.join(outside)} 不在 {ct.value} 默认路由内")
+
+        # report 以站名为键, 最后按 route 顺序还原 —— TimedCrawler 是完成时写入,
+        # 直接用列表会让 per_site 顺序随网络快慢每次不同, UI 无法对照
+        report: dict[str, dict] = {}
         crawlers: dict[str, TimedCrawler] = {}
-        for name in route:
+        deferred: set[str] = set()
+        for idx, name in enumerate(route):
             c = await factory.get(name)
             if c is None:
-                report.append({"site": name, "status": "unregistered", "ms": 0, "err": None})
+                report[name] = {"site": name, "route_index": idx, "status": "unregistered", "ms": 0,
+                                "reason": FailureReason.CRAWLER_UNAVAILABLE.value, "err": None}
                 continue
-            crawlers[name] = TimedCrawler(name, c, report)
+            crawlers[name] = TimedCrawler(name, c, report, idx)
+            if _needs_partial(c):
+                deferred.add(name)
         priority = compile_priority(route, {})
         t0 = time.perf_counter()
-        result = await aggregate(SearchQuery(number=code), crawlers, priority)
+        result = await aggregate(SearchQuery(number=code), crawlers, priority,
+                                 deferred_sites=frozenset(deferred))
         total_ms = round((time.perf_counter() - t0) * 1000)
         md = metadata_to_dict(result.metadata, code)
-        found = bool(md["title"])
+        has_title = bool(md["title"])
+        # 只补图/剧情而没有 title 的源不该被当成"完全没刮到", 但 found 语义保持不变(C# 侧按 title 判成败)
+        has_any = has_title or any((md["plot"], md["actors"], md["studio"], md["release"],
+                                    md["series"], md["poster_urls"], md["thumb_urls"], md["extrafanart"]))
         return {
-            "found": found,
+            "found": has_title,
+            "has_title": has_title,
+            "has_any": has_any,
             "code": code,
+            "content_type": ct.value,
+            "route": route,
+            "default_route": default_route,
+            "deferred_sites": sorted(deferred),
             "total_ms": total_ms,
             "metadata": md,
             "sites_queried": list(result.sites_queried),
             "failed_sites": list(result.failed_sites),
-            "per_site": report,
+            "per_site": [report[n] for n in route if n in report],
+            "warnings": warnings,
         }
     finally:
         await web.close()
@@ -192,19 +371,25 @@ async def scrape_actor(name: str, proxy: str | None = None, sites: list[str] | N
         for s in sorted(site_list, key=lambda x: ACTOR_SITE_PRIORITY.index(x) if x in ACTOR_SITE_PRIORITY else 99):
             c = await factory.get_actor(s)
             if c is None:
-                report[s] = {"status": "unregistered", "ms": 0}
+                report[s] = {"status": "unregistered", "ms": 0,
+                             "reason": FailureReason.CRAWLER_UNAVAILABLE.value}
                 continue
             t0 = time.perf_counter()
             try:
-                meta = await c.fetch(query_name)
+                meta = await asyncio.wait_for(c.fetch(query_name), SITE_TIMEOUT)
                 ms = round((time.perf_counter() - t0) * 1000)
                 if meta is None:
-                    report[s] = {"status": "empty", "ms": ms}
+                    report[s] = {"status": "empty", "ms": ms, "reason": FailureReason.NO_USABLE_METADATA.value}
                 else:
                     metas[s] = meta.model_dump(mode="json")
-                    report[s] = {"status": "ok", "ms": ms}
+                    report[s] = {"status": "ok", "ms": ms, "reason": None}
+            except TimeoutError:
+                report[s] = {"status": "error", "ms": round((time.perf_counter() - t0) * 1000),
+                             "reason": FailureReason.TIMEOUT.value,
+                             "err": f"单站超过 {SITE_TIMEOUT:.0f}s 未返回, 已放弃"}
             except Exception as exc:  # noqa: BLE001
                 report[s] = {"status": "error", "ms": round((time.perf_counter() - t0) * 1000),
+                             "reason": _reason_of(exc),
                              "err": f"{type(exc).__name__}: {str(exc)[:200]}"}
 
         merged: dict[str, Any] = {}

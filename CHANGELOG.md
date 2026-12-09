@@ -1,5 +1,14 @@
 # 更新日志
 
+## 2026-12-10（sidecar 批量刮削加固 P1）
+
+- 限流改进程级共享：新增 `SharedRateLimiters`/`_HostBucket`（`threading.Lock` + `time.monotonic()` 预约时间片，跨线程跨事件循环安全），默认 2.0 req/s/host 对齐 amane `SiteConfig.rate_limit`；原先每请求新建 `RateLimiters(default_rate=5.0)`，批量并发 N 等于对同站 N×5 req/s。实测 4 线程各自事件循环共 8 次 acquire 耗时 3.50s（=7×0.5s），符合预期。
+- 路由改按内容类型：`route_for_code` 用 amane 原生 `infer_content_type`，HEYZO/1pon/300MIUM/MD0165/Vixen 等不再一律走有码路由；对 `infer_content_type` 的 WESTERN 兜底加闸（只在番号带 YY.MM.DD 日期尾时才认欧美），认不出的形态退回 CENSORED 保住 dmm。15 个番号形态实测分类正确。
+- 单站超时：`TimedCrawler` 外层 `asyncio.wait_for(25s)`，`WebClient` 收 `timeout=20 / max_retries=1`，慢站不再拖住整次 `asyncio.gather`（原先最坏 30s×3 次重试）。
+- `aggregate` 传 `deferred_sites`：按 crawler profile 的 `SourceTrait.NEEDS_PARTIAL` 算出第二段站点，official 终于能拿到 `partial_result.studio` 走厂牌别名解析（SNOS-063 实测 official 由 empty 转 ok）。
+- 可观测性：`per_site` 加 `route_index`/`reason`（取 amane `FailureReason`）并按路由顺序稳定返回；响应加 `content_type`/`route`/`default_route`/`deferred_sites`/`has_title`/`has_any`/`warnings`；`/v1/health` 加 `features` 能力开关；`/v1/actor` 支持 `sites=`；`/v1/image` 的日志 query 脱敏。
+- 版本收口：sidecar `3.0.0-alpha.1` → `1.0.0`，启动日志回显限流与超时配置。契约自检 21 硬 + 3 软全绿；真实网络冒烟 ABP-340（4.1s，release 2017-11-02 来自 dmm）、SNOS-063（4.4s，release 2026-01-09 来自 dmm）、不存在番号四站全 `empty/no_usable_metadata` 且 `found=false has_any=false`。
+
 ## 2026-12-09（sidecar 转正）
 - sidecar 内置插件化：主程序按需自动拉起/回收 sidecar（`Api.Plugin.cs`，`/api/plugin/sidecar` 状态/启停/跟随主程序），免 bat 直接运行 exe；只回收自己拉起的进程。
 - 设置面板新增“刮削后端”分段切换（sidecar / Amane）与 sidecar 插件区块（状态、版本、端口、pid、启停/重启、日志尾、版本漂移提示）。

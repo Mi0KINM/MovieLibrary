@@ -1,5 +1,5 @@
 {
-  "version": "3.0.0-alpha.1",
+  "version": "1.0.0",
   "amane": "0.33.0",
   "api": [
     "/v1/health",
@@ -7,5 +7,5 @@
     "/v1/actor",
     "/v1/image"
   ],
-  "notes": "sidecar 独立版本; amane 内核版本由 update-amane.sh 写入(实例内的 version.json 才是运行事实源)"
+  "notes": "sidecar 独立版本(1.0.0 = 免 bat 插件化转正); amane 内核版本由 update-amane.sh 写入(实例内的 version.json 才是运行事实源); 能力开关见 /v1/health 的 features"
 }
