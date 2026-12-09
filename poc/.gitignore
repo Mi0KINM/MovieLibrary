@@ -1,0 +1,9 @@
+sidecar/amane/
+sidecar/.venv/
+sidecar/__pycache__/
+*.pyc
+out_*.json
+log_*.txt
+log_server.txt
+run_*.log
+mism_http.json
