@@ -235,26 +235,8 @@ public static partial class Api
         // 不再先做一轮探测（同一批 URL 少付一次往返，失败图从两轮变一轮）
         var sampleUrls = samples.Select(u => $"{baseU}/api/resources/proxy?url={Uri.EscapeDataString(u)}").Distinct().ToArray();
 
-        // 封面：物化资源直接本地拉取；外链候选走 Amane proxy 逐个回退
-        var coverDataUrl = "";
-        var poster = GetStr(meta, "poster_url") ?? "";
-        if (poster.StartsWith("/"))
-        {
-            var bytes = await AmaneGetBytesAsync(baseU + poster, token);
-            if (bytes.Length > 0) coverDataUrl = $"data:{GuessMime(bytes)};base64,{Convert.ToBase64String(bytes)}";
-        }
-        if (coverDataUrl.Length == 0)
-        {
-            var candidates = new List<string>();
-            if (poster.StartsWith("http")) candidates.Add(poster);
-            candidates.AddRange(AmaneStrings(meta, "poster_urls"));
-            candidates.AddRange(AmaneStrings(meta, "thumb_urls"));
-            foreach (var c in candidates.Where(c => c.StartsWith("http")).Distinct())
-            {
-                var bytes = await AmaneGetBytesAsync($"{baseU}/api/resources/proxy?url={Uri.EscapeDataString(c)}", token);
-                if (bytes.Length > 0) { coverDataUrl = $"data:{GuessMime(bytes)};base64,{Convert.ToBase64String(bytes)}"; break; }
-            }
-        }
+        var coverBytes = await PickCoverBytesAsync(baseU, token, meta);
+        var coverDataUrl = coverBytes.Length > 0 ? $"data:{GuessMime(coverBytes)};base64,{Convert.ToBase64String(coverBytes)}" : "";
 
         return new ScrapeLookupResult(true, "",
             Code: GetStr(meta, "number") ?? "",
@@ -274,6 +256,50 @@ public static partial class Api
             CoverDataUrl: coverDataUrl,
             SampleUrls: sampleUrls,
             SourceUrl: sourceUrl);
+    }
+
+    // Amane 用词与直觉相反：thumb 是未裁切的全幅封套（约 800x538），poster 是右侧正面裁切图。
+    // 详情页大 cover 要存全幅，小 cover 由 MakeThumbnail 按裁切规则现算，故 thumb 优先、poster 兜底。
+    internal static List<string> AmaneCoverCandidates(JsonElement meta)
+    {
+        var list = new List<string>();
+        void Add(string u)
+        {
+            if (u.Length > 0 && !list.Contains(u, StringComparer.Ordinal)) list.Add(u);
+        }
+        Add(GetStr(meta, "thumb_url") ?? "");
+        foreach (var u in AmaneStrings(meta, "thumb_urls")) Add(u);
+        Add(GetStr(meta, "poster_url") ?? "");
+        foreach (var u in AmaneStrings(meta, "poster_urls")) Add(u);
+        return list;
+    }
+
+    private const int MaxCoverTries = 6;
+
+    // 物化资源（"/" 开头）直连 Amane，外链走 proxy；试到横版全幅为止，竖版仅兜底
+    private static async Task<byte[]> PickCoverBytesAsync(string baseU, string token, JsonElement meta)
+    {
+        var portrait = Array.Empty<byte>();
+        foreach (var u in AmaneCoverCandidates(meta).Take(MaxCoverTries))
+        {
+            var url = u.StartsWith('/') ? baseU + u : $"{baseU}/api/resources/proxy?url={Uri.EscapeDataString(u)}";
+            var bytes = await AmaneGetBytesAsync(url, token);
+            if (bytes.Length == 0) continue;
+            if (IsFullCover(bytes)) return bytes;
+            if (portrait.Length == 0) portrait = bytes;
+        }
+        return portrait;
+    }
+
+    // 横竖判定与 MakeThumbnail 的裁切启发式同阈值，避免存进来的全幅又被当成裁切图不裁
+    private static bool IsFullCover(byte[] bytes)
+    {
+        try
+        {
+            var info = SixLabors.ImageSharp.Image.Identify(bytes);
+            return info is not null && (long)info.Width * 5 >= (long)info.Height * 6;
+        }
+        catch { return false; }
     }
 
     private static string[] AmaneStrings(JsonElement e, string name)

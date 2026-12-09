@@ -112,4 +112,31 @@ public class ThumbnailTests : IDisposable
         AssertCloseColor(t[184, 5], new Rgba32(255, 255, 255, 255));
         AssertCloseColor(t[184, 268], Red);
     }
+
+    [Fact]
+    public void 裁切重生成从标准名推进到首个修订号()
+    {
+        Assert.Equal("thumb_cover_r2.jpg", Api.ReserveThumbName(_dir.Path, "thumb_cover.jpg"));
+    }
+
+    [Fact]
+    public void 修订号单调递增不复用旧名()
+    {
+        Assert.Equal("thumb_cover_r3.jpg", Api.ReserveThumbName(_dir.Path, "thumb_cover_r2.jpg"));
+        Assert.Equal("thumb_cover_r7.jpg", Api.ReserveThumbName(_dir.Path, "thumb_cover_r6.jpg"));
+    }
+
+    [Fact]
+    public void 修订名已被占用时继续向后找()
+    {
+        File.WriteAllText(System.IO.Path.Combine(_dir.Path, "thumb_cover_r2.jpg"), "x");
+        Assert.Equal("thumb_cover_r3.jpg", Api.ReserveThumbName(_dir.Path, "thumb_cover.jpg"));
+    }
+
+    [Fact]
+    public void 时间戳后缀不误判为修订号()
+    {
+        Assert.Equal("thumb_poster_1795591245291_r2.jpg",
+            Api.ReserveThumbName(_dir.Path, "thumb_poster_1795591245291.jpg"));
+    }
 }

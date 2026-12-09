@@ -29,7 +29,7 @@
     <button class="side-item" :class="{on: section==='scrape'}" @click="setSection('scrape')" title="刮削">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.88 18.09A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.29"/><path d="M8 17l4 4 4-4M12 12v9"/></svg>
       <span>刮削</span>
-      <i class="side-badge" v-if="jobsActive.length">{{ jobsActive.length }}</i>
+      <i class="side-badge" v-if="jobCounts.running + jobCounts.queued">{{ jobCounts.running + jobCounts.queued }}</i>
     </button>
     <button class="side-item" @click="openScrapeConfig" title="设置">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-2.7 1.1V21a2 2 0 1 1-4 0v-.1A1.6 1.6 0 0 0 7 19.4a1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.6 1.6 0 0 0 3 15H3a2 2 0 1 1 0-4h.1A1.6 1.6 0 0 0 4.6 9a1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.6 1.6 0 0 0 9 4.6V4a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 2.7 1.1l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.6 1.6 0 0 0 19.4 9H21a2 2 0 1 1 0 4z"/></svg>
@@ -597,12 +597,12 @@
         </template>
       </template>
     </div>
-    <div v-show="section==='scrape'" class="sj-page">
+    <div v-if="section==='scrape'" class="sj-page">
       <div class="sj-top">
         <span class="sj-title">批量刮削</span>
         <button class="btn ghost small" @click="$refs.txtFile.click()" title="每行一个番号，也可空格 / 逗号分隔">导入 txt 名单</button>
         <input type="file" ref="txtFile" accept=".txt,text/plain" style="display:none" @change="importTxt">
-        <span class="tm-stats">{{ scrapeJobs.length }} 条记录 · 进行中 {{ jobsRunning.length }} · 排队 {{ jobsQueued.length }}</span>
+        <span class="tm-stats">{{ jobTotal }} 条记录 · 进行中 {{ jobCounts.running }} · 排队 {{ jobCounts.queued }}</span>
       </div>
       <div class="sj-paste">
         <textarea class="sj-ta" rows="3" v-model="jobAdd" placeholder="输入番号，每行一个或空格 / 逗号分隔，如 SSNI-111 ABP-440" @keydown.ctrl.enter="addJobInput"></textarea>
@@ -610,7 +610,7 @@
       </div>
         <div class="sj-grid">
           <div class="sj-col">
-            <div class="sj-head run"><span>进行中</span><i>{{ jobsActive.length }}</i></div>
+            <div class="sj-head run"><span>进行中</span><i>{{ jobCounts.running + jobCounts.queued }}</i></div>
             <div class="sj-list">
               <div class="sj-row" v-for="j in jobsActive" :key="j.id">
                 <span class="sj-dot" :class="{wait: j.status === 'queued'}"></span>
@@ -621,8 +621,8 @@
             </div>
           </div>
           <div class="sj-col">
-            <div class="sj-head done"><span>已完成</span><i>{{ jobsDone.length }}</i>
-              <button class="btn ghost small" v-if="jobsDone.length" @click="clearJobs('done')">清空</button>
+            <div class="sj-head done"><span>已完成</span><i>{{ jobCounts.done }}</i><em v-if="jobsDone.length && jobsDone.length < jobCounts.done" class="sj-cap">（最近 {{ jobsDone.length }} 条）</em>
+              <button class="btn ghost small" v-if="jobCounts.done" @click="clearJobs('done')">清空</button>
             </div>
             <div class="sj-list">
               <div class="sj-row" v-for="j in jobsDone" :key="j.id">
@@ -635,8 +635,8 @@
             </div>
           </div>
           <div class="sj-col">
-            <div class="sj-head fail"><span>失败</span><i>{{ jobsFail.length }}</i>
-              <button class="btn ghost small" v-if="jobsFail.length" @click="clearJobs('fail')">清空</button>
+            <div class="sj-head fail"><span>失败</span><i>{{ jobCounts.fail }}</i><em v-if="jobsFail.length && jobsFail.length < jobCounts.fail" class="sj-cap">（最近 {{ jobsFail.length }} 条）</em>
+              <button class="btn ghost small" v-if="jobCounts.fail" @click="clearJobs('fail')">清空</button>
             </div>
             <div class="sj-list">
               <div class="sj-row" v-for="j in jobsFail" :key="j.id">

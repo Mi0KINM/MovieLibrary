@@ -259,6 +259,53 @@ public static partial class Api
         await cmd.ExecuteNonQueryAsync();
     }
 
+    // 前端每 2 秒轮询一次，载荷必须与队列长度解耦：活动与失败优先返回，已完成只给最近若干条，
+    // 总数与各态计数走一次 GROUP BY，避免批量跑时把整张任务表搬给浏览器。
+    internal const int JobsListLimit = 300;
+
+    internal static object BuildJobsPayload(SqliteConnection conn)
+    {
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT status, COUNT(*) FROM scrape_jobs GROUP BY status";
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) counts[r.GetString(0)] = r.GetInt32(1);
+        }
+        var items = new List<object>();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT id, code, status, covers, stills, title, message, updated, movie_id, created_at, finished_at
+                FROM scrape_jobs
+                ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'fail' THEN 2 ELSE 3 END, id DESC
+                LIMIT $lim
+                """;
+            cmd.Parameters.AddWithValue("$lim", JobsListLimit);
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+                items.Add(new
+                {
+                    id = r.GetInt32(0),
+                    code = r.GetString(1),
+                    status = r.GetString(2),
+                    covers = r.GetInt32(3),
+                    stills = r.GetInt32(4),
+                    title = r.GetString(5),
+                    message = r.GetString(6),
+                    updated = r.GetInt32(7) == 1,
+                    movieId = r.IsDBNull(8) ? (int?)null : r.GetInt32(8),
+                    createdAt = r.GetString(9),
+                    finishedAt = r.GetString(10)
+                });
+        }
+        var running = counts.GetValueOrDefault("running");
+        var queued = counts.GetValueOrDefault("queued");
+        var done = counts.GetValueOrDefault("done");
+        var fail = counts.GetValueOrDefault("fail");
+        return new { items, counts = new { running, queued, done, fail }, total = counts.Values.Sum() };
+    }
+
     private static string PostersDirStatic = "";
 
     private static int _importRunner;

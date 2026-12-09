@@ -38,11 +38,18 @@ public static partial class Api
 
         var embedded = new EmbeddedFileProvider(Assembly.GetExecutingAssembly(), "MovieLibrary.wwwroot");
         app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = embedded });
-        app.UseStaticFiles(new StaticFileOptions { FileProvider = embedded });
+        // 前端资源打进 dll 且 URL 固定，不回源校验会让部署后的旧 app.js 继续被 WebView2 复用
+        app.UseStaticFiles(new StaticFileOptions
+        {
+            FileProvider = embedded,
+            OnPrepareResponse = ctx => ctx.Context.Response.Headers["Cache-Control"] = "no-cache"
+        });
+        // 图片文件名都带落盘时间戳，裁切重生成走 _rN 修订号，URL 即版本，可长期缓存
         app.UseStaticFiles(new StaticFileOptions
         {
             FileProvider = new PhysicalFileProvider(postersDir),
-            RequestPath = "/posters"
+            RequestPath = "/posters",
+            OnPrepareResponse = ctx => ctx.Context.Response.Headers["Cache-Control"] = "public, max-age=31536000, immutable"
         });
 
         // 本机回环白名单：拒绝非回环 Host（DNS rebinding）与跨站 Origin（恶意网页 CSRF），前端零改动
@@ -199,13 +206,12 @@ public static partial class Api
             using var conn = db.Open();
             var movie = GetMovie(conn, id);
             if (movie is null) return Results.NotFound();
-            var recycle = SoftDeleteMovie(conn, postersDir, id);
-            if (recycle is null) return Results.NotFound();
-            Log.Info($"已删除影片 #{id}《{movie.Title}》，文件移至回收站 {Path.GetFileName(recycle)}");
-            return Results.Ok(movie);
+            if (!HardDeleteMovie(conn, postersDir, id)) return Results.NotFound();
+            Log.Info($"已删除影片 #{id}《{movie.Title}》，记录与封面文件一并清除");
+            return Results.Ok(new { ok = true, id });
         });
 
-        // 批量删除走与单片相同的软删除出口，逐条独立提交，部分成功如实回报
+        // 批量删除与单片走同一真删出口，逐条独立提交，重复 id 与不存在的记录计入 skipped
         app.MapPost("/api/movies/batch-delete", (MovieIdsInput input) =>
         {
             using var conn = db.Open();
@@ -215,17 +221,12 @@ public static partial class Api
             foreach (var id in input.Ids ?? [])
             {
                 if (id <= 0 || !seen.Add(id)) { skipped++; continue; }
-                var recycle = SoftDeleteMovie(conn, postersDir, id);
-                if (recycle is null) { skipped++; continue; }
+                if (!HardDeleteMovie(conn, postersDir, id)) { skipped++; continue; }
                 deleted++;
-                Log.Info($"批量删除影片 #{id}，文件移至回收站 {Path.GetFileName(recycle)}");
+                Log.Info($"批量删除影片 #{id}，记录与封面文件一并清除");
             }
             return Results.Ok(new { ok = true, deleted, skipped });
         });
-
-        app.MapPost("/api/movies/{id:int}/restore", (int id) => RestoreMovie(db, postersDir, id, null));
-
-        app.MapPost("/api/movies/restore", (MovieDto movie) => RestoreMovie(db, postersDir, movie.Id, movie));
 
         app.MapGet("/api/meta", () =>
         {
@@ -1097,18 +1098,38 @@ public static partial class Api
                 cmd.Parameters.AddWithValue("$id", id);
                 cmd.ExecuteNonQuery();
             }
+            var thumbUrl = movie.Thumb;
             if (movie.Poster.Length > 0 && movie.Thumb.Length > 0)
             {
                 var src = PosterPathFromUrl(movie.Poster);
-                var dest = PosterPathFromUrl(movie.Thumb);
-                if (src is not null && dest is not null && File.Exists(src)
-                    && !string.Equals(Path.GetFullPath(src), Path.GetFullPath(dest), StringComparison.OrdinalIgnoreCase))
+                var old = PosterPathFromUrl(movie.Thumb);
+                if (src is not null && old is not null && File.Exists(src)
+                    && !string.Equals(Path.GetFullPath(src), Path.GetFullPath(old), StringComparison.OrdinalIgnoreCase))
                 {
                     var ec = EffectiveCrop(x, w, db, movie.Code);
-                    try { MakeThumbnail(src, dest, ec?.X, ec?.W); } catch { }
+                    // 长缓存下同名覆盖不会反映到前端，重生成一律落新文件名并回写 thumb
+                    var dir = Path.GetDirectoryName(old)!;
+                    var newName = ReserveThumbName(dir, Path.GetFileName(old));
+                    try
+                    {
+                        MakeThumbnail(src, Path.Combine(dir, newName), ec?.X, ec?.W);
+                        thumbUrl = $"/posters/{id}/{newName}";
+                        using (var upd = conn.CreateCommand())
+                        {
+                            upd.CommandText = "UPDATE movies SET thumb=$t WHERE id=$id";
+                            upd.Parameters.AddWithValue("$t", thumbUrl);
+                            upd.Parameters.AddWithValue("$id", id);
+                            upd.ExecuteNonQuery();
+                        }
+                        var oldName = Path.GetFileName(old);
+                        if (!oldName.Equals(newName, StringComparison.OrdinalIgnoreCase)
+                            && oldName.StartsWith("thumb_", StringComparison.OrdinalIgnoreCase))
+                        { try { File.Delete(old); } catch { } }
+                    }
+                    catch { thumbUrl = movie.Thumb; }
                 }
             }
-            return Results.Ok(new { ok = true, cropX = x, cropW = w, thumb = movie.Thumb });
+            return Results.Ok(new { ok = true, cropX = x, cropW = w, thumb = thumbUrl });
         });
 
         app.MapGet("/api/scrape/lookup", async (string? code) =>
@@ -1128,27 +1149,8 @@ public static partial class Api
         app.MapGet("/api/scrape/jobs", () =>
         {
             KickJobsRunner(db);
-            var list = new List<object>();
             using var conn = db.Open();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT id, code, status, covers, stills, title, message, updated, movie_id, created_at, finished_at FROM scrape_jobs ORDER BY id DESC";
-            using var r = cmd.ExecuteReader();
-            while (r.Read())
-                list.Add(new
-                {
-                    id = r.GetInt32(0),
-                    code = r.GetString(1),
-                    status = r.GetString(2),
-                    covers = r.GetInt32(3),
-                    stills = r.GetInt32(4),
-                    title = r.GetString(5),
-                    message = r.GetString(6),
-                    updated = r.GetInt32(7) == 1,
-                    movieId = r.IsDBNull(8) ? (int?)null : r.GetInt32(8),
-                    createdAt = r.GetString(9),
-                    finishedAt = r.GetString(10)
-                });
-            return Results.Ok(list);
+            return Results.Ok(BuildJobsPayload(conn));
         });
 
         app.MapPost("/api/scrape/jobs", (ScrapeJobsInput input) =>

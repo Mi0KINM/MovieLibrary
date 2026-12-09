@@ -437,6 +437,27 @@ public static partial class Api
     internal static string ThumbNameFor(string posterFileName) =>
         "thumb_" + Path.ChangeExtension(posterFileName, ".jpg");
 
+    // 图片带一年强缓存，裁切重生成必须落在浏览器从未见过的文件名上：
+    // 标准名只用一次，之后 _rN 单调递增，不复用可能已被缓存的旧名。
+    internal static string ReserveThumbName(string dir, string currentThumbFileName)
+    {
+        var stem = Path.GetFileNameWithoutExtension(currentThumbFileName);
+        var tail = stem.Length;
+        var head = tail;
+        while (head > 0 && char.IsDigit(stem[head - 1])) head--;
+        var rev = 1;
+        if (head < tail && head >= 2 && stem[head - 1] == 'r' && stem[head - 2] == '_'
+            && int.TryParse(stem.AsSpan(head, tail - head), out var parsed)) { rev = parsed; head -= 2; }
+        else head = tail;
+        var baseStem = stem[..head];
+        for (var n = rev + 1; n <= rev + 100; n++)
+        {
+            var cand = baseStem + "_r" + n + ".jpg";
+            if (!File.Exists(Path.Combine(dir, cand))) return cand;
+        }
+        return currentThumbFileName;
+    }
+
     internal static void MakeThumbnail(string source, string dest, double? cropX = null, double? cropW = null)
     {
         // 先只读头部拿尺寸做上限校验，再解码像素（ImageSharp 支持 webp，GDI+ 不支持）

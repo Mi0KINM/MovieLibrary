@@ -30,7 +30,6 @@ internal static class Program
         {
             Api.PurgeOrphanFiles(db, postersDir);
         }
-        Api.CleanupRecycleBin(db, postersDir);
         Api.RepairMissingActorAvatars(db, postersDir);
 
         // 固定回环端口保持 origin 稳定，使主题/视图偏好在重启后仍可读取；被占用时退回随机端口
@@ -45,17 +44,6 @@ internal static class Program
             app.Start();
         }
         var url = app.Urls.First();
-
-        // 回收站保留 7 天：启动时清理一次，运行期间每 6 小时再清理一次
-        _ = Task.Run(async () =>
-        {
-            using var timer = new PeriodicTimer(TimeSpan.FromHours(6));
-            while (await timer.WaitForNextTickAsync())
-            {
-                try { Api.CleanupRecycleBin(db, postersDir); }
-                catch (Exception ex) { Log.Error("回收站定时清理失败", ex); }
-            }
-        });
 
         Application.Run(new MainForm(url, dataDir));
 

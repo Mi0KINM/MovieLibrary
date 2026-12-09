@@ -44,8 +44,10 @@ cd MovieLibrary
 - thumb 输出：宽固定 368；内容等比高不足 536 时画布补足 368x536、垂直居中、上下填白（防卡片 object-fit cover 错误放大，FC2 横版封面场景）。
 - x=窗口左缘占比，w=窗口宽占比，x 默认 1-w（右对齐）。
 - cover_crop 规则序列化**必须带 CamelCase**（`PropertyNamingPolicy = JsonNamingPolicy.CamelCase`），LoadCropRules 按小写属性名解析。
-- 前端 thumbVer=启动时间戳，图片 URL 经 `tsrc(u)` 加 `?v=` 破缓存；regen 或保存裁切后 `thumbVer=Date.now()`。
+- 图片缓存：`/posters` 带 `Cache-Control: public, max-age=31536000, immutable`（文件名带落盘时间戳即版本），embedded 前端资源带 `no-cache` 回 304。前端 `tsrc(u)` 只在 `thumbVer>0` 时加 `?v=`，`thumbVer` 存 localStorage（`mlThumbVer`），仅全局 `cover-crop/regen` 会 bump；单片裁切重生成走 `ReserveThumbName` 换新文件名（标准名只用一次，之后 `_rN` 递增，不复用已缓存过的旧名）并回写 `movies.thumb`。
 - 卡片容器 aspect 368/536；详情页大 cover 盒 aspect 800/539 + img height:100%。
+- **大 cover 必须是未裁切原图**：Amane 元数据用词反直觉——`thumb_url`/`thumb_urls` 是全幅封套（约 800x538），`poster_url`/`poster_urls` 才是右侧正面裁切图。`AmaneCoverCandidates` 按 thumb 优先排候选，`PickCoverBytesAsync` 逐个下载取第一张横版（最多 6 次，横竖阈值同 `MakeThumbnail`），竖版只兜底。存进来的若是裁切图，裁切启发式永不触发，详情页大 cover 就等于小 cover。
+- **片库删除 = 直接删除**：`HardDeleteMovie` 删 `movies` 行 + 清 `movie_tags`/`attachments` + 整目录删 `posters/{id}`，无回收站、无撤销（2026-12-09 起，旧的软删除与 `recycle/` 那套已移除）。`deleted_at` 列与各读出口的过滤保留，但不再写入。
 
 ## 授权与工作纪律
 - **方案先行**：新功能、架构调整等开放性改动，先给出实施方案（改动点、影响面、验证方式），经用户确认后再动手；执行时列出步骤清单，逐项完成逐项同步进度。指令本身已明确具体的（如附截图的修改清单、既定授权操作）无需再出方案，直接执行。

@@ -1,5 +1,9 @@
 const { createApp, nextTick } = Vue;
 
+// 图片走一年强缓存，只有「原地覆盖同名文件」的全局重生成需要破缓存，版本号持久化以免每次启动全量重下
+function loadThumbVer() { try { return Number(localStorage.getItem('mlThumbVer')) || 0; } catch (e) { return 0; } }
+function saveThumbVer(v) { try { localStorage.setItem('mlThumbVer', String(v)); } catch (e) { } }
+
 const StarDisplay = {
   props: { rating: { type: Number, default: 0 }, size: { type: Number, default: 13 } },
   computed: {
@@ -97,8 +101,10 @@ const app = createApp({
       scrapeCfg: { open: false, amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', concurrency: 4, busy: false, ok: null, msg: '' },
       cropCfg: { rules: [], busy: false, ok: null, msg: '' },
       cropEd: { open: false, scope: 'movie', movieId: 0, code: '', prefix: '', samples: [], sampleIdx: 0, x0: 0.54, x1: 1, imgW: 0, imgH: 0, busy: false, ok: null, msg: '' },
-      thumbVer: Date.now(),
-      scrapeJobs: [], jobAdd: '', jobsTimer: null, jobsIdle: 0,
+      thumbVer: loadThumbVer(),
+      scrapeJobs: [], jobCounts: { running: 0, queued: 0, done: 0, fail: 0 }, jobTotal: 0,
+      jobAdd: '', jobsTimer: null, jobsIdle: 0,
+      metaDirty: false, metaFlushTimer: null,
       lightbox: { open: false, index: 0 },
       dragIndex: null, dropIndex: null, hlBusy: false,
       imp: { open: false, busy: false, root: '', items: [], scanned: false, msg: '', job: null }, impTimer: null,
@@ -194,8 +200,6 @@ const app = createApp({
       (this.meta.seriesFacets || []).forEach(s => { m[s.name] = s.count; });
       return this.seriesMgr.qDelete.reduce((s, n) => s + (m[n] || 0), 0);
     },
-    jobsRunning() { return this.scrapeJobs.filter(j => j.status === 'running'); },
-    jobsQueued() { return this.scrapeJobs.filter(j => j.status === 'queued'); },
     jobsActive() { return this.scrapeJobs.filter(j => j.status === 'running' || j.status === 'queued'); },
     jobsDone() { return this.scrapeJobs.filter(j => j.status === 'done'); },
     jobsFail() { return this.scrapeJobs.filter(j => j.status === 'fail'); },
@@ -271,6 +275,7 @@ const app = createApp({
   beforeUnmount() {
     window.removeEventListener('keydown', this.onKey);
     clearInterval(this.jobsTimer);
+    clearTimeout(this.metaFlushTimer);
     clearInterval(this.impTimer);
   },
   methods: {
@@ -313,6 +318,9 @@ const app = createApp({
       return { background: `linear-gradient(150deg, hsl(${h},42%,34%), hsl(${(h + 40) % 360},48%,20%))` };
     },
     async loadMeta() {
+      this.metaDirty = false;
+      clearTimeout(this.metaFlushTimer);
+      this.metaFlushTimer = null;
       try {
         this.meta = await api('/api/meta');
         this.groupOrder = (this.meta.tagGroupOrder || []).slice();
@@ -462,7 +470,6 @@ const app = createApp({
           this.actorScrape.msg = r.message || '';
         } else if (r.ok) {
           this.actorScrape.msg = r.message || '刮削完成';
-          this.thumbVer = Date.now();
           await this.openActor(this.actorDetail.name);
           await this.loadMeta();
         } else {
@@ -482,14 +489,13 @@ const app = createApp({
         fd.append('file', f);
         const r = await api('/api/actors/' + encodeURIComponent(this.actorDetail.name) + '/avatar', { method: 'POST', body: fd });
         if (r && r.lockedFields) this.actorDetail.lockedFields = r.lockedFields;
-        this.thumbVer = Date.now();
         await this.openActor(this.actorDetail.name);
         await this.loadMeta();
         this.showToast('头像已上传');
       } catch (e) { this.showToast(e.message); }
       this.actorAvatarUploading = false;
     },
-    reload() { this.loadMovies(true); },
+    reload() { this.flushMeta(false); this.loadMovies(true); },
     onSearch() {
       if (this.section === 'actors' || this.section === 'companies') { this.actorPage = 1; return; }
       if (this.section !== 'library') this.section = 'library';
@@ -502,7 +508,7 @@ const app = createApp({
       this.actorPage = 1;
       if (this.section === 'library') this.reload();
     },
-    setSection(s) { this.section = s; if (s === 'tags') this.facetTab = 'tags'; if (s === 'actors') { this.actorPage = 1; this.actorDetail = null; this.actorInfoEdit = null; } if (s === 'library') this.reload(); },
+    setSection(s) { this.flushMeta(false); this.section = s; if (s === 'tags') this.facetTab = 'tags'; if (s === 'actors') { this.actorPage = 1; this.actorDetail = null; this.actorInfoEdit = null; } if (s === 'library') this.reload(); },
     pickFacet(name) {
       this.filters.cast = name;
       this.section = 'library';
@@ -572,6 +578,7 @@ const app = createApp({
       this.tagMgr.busy = false;
     },
     openTagMgr() {
+      this.flushMeta(false);
       this.tagsView = 'manage';
       this.tagMgr.tab = 'tags';
       this.tagMgr.sel = [];
@@ -1202,31 +1209,27 @@ const app = createApp({
     async batchDelete() {
       const ids = this.batch.sel.slice();
       if (!ids.length || this.batch.busy) return;
-      if (!confirm('将选中的 ' + ids.length + ' 部影片移入回收站？保留 7 天，可在回收站恢复。')) return false;
+      if (!confirm('将选中的 ' + ids.length + ' 部影片彻底删除？记录与封面、剧照文件一并清除，不可恢复。')) return false;
       this.batch.busy = true;
       try {
         const r = await api('/api/movies/batch-delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids }) });
         this.batch.sel = [];
         await Promise.all([this.loadMovies(true), this.loadMeta()]);
-        this.showToast('已删除 ' + r.deleted + ' 部，可在回收站恢复' + (r.skipped ? '（跳过 ' + r.skipped + ' 部）' : ''));
+        this.showToast('已删除 ' + r.deleted + ' 部' + (r.skipped ? '（跳过 ' + r.skipped + ' 部）' : ''));
         return true;
       } catch (e) { this.showToast(e.message); return false; }
       finally { this.batch.busy = false; }
     },
     async removeMovie(m) {
+      if (!confirm('彻底删除《' + (m.title || m.code || '未命名') + '》？记录与封面、剧照文件一并清除，不可恢复。')) return;
       try {
         await api('/api/movies/' + m.id, { method: 'DELETE' });
         this.movies = this.movies.filter(x => x.id !== m.id);
         this.total = Math.max(0, this.total - 1);
         if (this.detail?.id === m.id) this.detail = null;
+        this.batch.sel = this.batch.sel.filter(id => id !== m.id);
         this.loadMeta();
-        this.showToast(`已删除《${m.title}》`, '撤销', async () => {
-          try {
-            await api('/api/movies/' + m.id + '/restore', { method: 'POST' });
-            this.showToast(`已恢复《${m.title}》`);
-            await Promise.all([this.reload(), this.loadMeta()]);
-          } catch (e) { this.showToast(e.message); }
-        }, 6000);
+        this.showToast(`已删除《${m.title}》`);
       } catch (e) {
         this.showToast(e.message);
       }
@@ -1458,7 +1461,7 @@ const app = createApp({
         await api('/api/cover-crop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rules }) });
         const rg = await api('/api/cover-crop/regen', { method: 'POST' }, 600000);
         this.cropCfg.rules = Object.entries(rules).map(([prefix, s]) => ({ prefix, w: s.w, x: s.x })).sort((a, b) => a.prefix.localeCompare(b.prefix));
-        this.thumbVer = Date.now();
+        this.thumbVer = Date.now(); saveThumbVer(this.thumbVer);
         this.cropCfg.ok = true;
         this.cropCfg.msg = `已保存，重新生成 ${rg.count} 张小 cover`;
       } catch (e) {
@@ -1611,9 +1614,9 @@ const app = createApp({
           if (!s) { ed.ok = false; ed.msg = '没有目标影片'; ed.busy = false; return; }
           const r = await api(`/api/movies/${s.id}/crop`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ x, w }) });
           const m = this.movies.find(mm => mm.id === s.id);
-          if (m) { m.cropX = r.cropX; m.cropW = r.cropW; }
-          if (this.detail && this.detail.id === s.id) { this.detail.cropX = r.cropX; this.detail.cropW = r.cropW; }
-          this.thumbVer = Date.now();
+          // 后端换了新缩略图文件名，就地替换即可，不必再动全局 thumbVer
+          if (m) { m.cropX = r.cropX; m.cropW = r.cropW; if (r.thumb) m.thumb = r.thumb; }
+          if (this.detail && this.detail.id === s.id) { this.detail.cropX = r.cropX; this.detail.cropW = r.cropW; if (r.thumb) this.detail.thumb = r.thumb; }
           ed.ok = true;
           ed.msg = '已保存本片裁切并重生成';
         } else {
@@ -1622,7 +1625,7 @@ const app = createApp({
           cur[ed.prefix] = { w, x };
           await api('/api/cover-crop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rules: cur }) });
           const rg = await api('/api/cover-crop/regen', { method: 'POST' }, 600000);
-          this.thumbVer = Date.now();
+          this.thumbVer = Date.now(); saveThumbVer(this.thumbVer);
           this.cropCfg.rules = Object.entries(cur).map(([prefix, s]) => ({ prefix, w: s.w, x: s.x })).sort((a, b) => a.prefix.localeCompare(b.prefix));
           ed.ok = true;
           ed.msg = `已保存前缀规则，重新生成 ${rg.count} 张小 cover`;
@@ -1642,11 +1645,10 @@ const app = createApp({
       if (!s) return;
       ed.busy = true; ed.msg = '';
       try {
-        await api(`/api/movies/${s.id}/crop`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ x: null, w: null }) });
+        const r = await api(`/api/movies/${s.id}/crop`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ x: null, w: null }) });
         const m = this.movies.find(mm => mm.id === s.id);
-        if (m) { m.cropX = null; m.cropW = null; }
-        if (this.detail && this.detail.id === s.id) { this.detail.cropX = null; this.detail.cropW = null; }
-        this.thumbVer = Date.now();
+        if (m) { m.cropX = null; m.cropW = null; if (r.thumb) m.thumb = r.thumb; }
+        if (this.detail && this.detail.id === s.id) { this.detail.cropX = null; this.detail.cropW = null; if (r.thumb) this.detail.thumb = r.thumb; }
         ed.ok = true;
         ed.msg = '已清除单片自定义，回落到前缀/默认裁切';
         setTimeout(() => { this.cropEd.open = false; }, 700);
@@ -1677,12 +1679,36 @@ const app = createApp({
     },
     async loadJobs() {
       try {
-        const list = await api('/api/scrape/jobs');
-        const prevDone = this.scrapeJobs.filter(j => j.status === 'done').length;
-        this.scrapeJobs = list;
-        this.jobsIdle = list.some(j => j.status === 'running' || j.status === 'queued') ? 0 : this.jobsIdle + 1;
-        if (list.filter(j => j.status === 'done').length > prevDone) { this.loadMeta(); this.reload(); }
+        const data = await api('/api/scrape/jobs');
+        const prevDone = this.jobCounts.done;
+        const prevActive = this.jobCounts.running + this.jobCounts.queued;
+        this.scrapeJobs = data.items || [];
+        this.jobCounts = Object.assign({ running: 0, queued: 0, done: 0, fail: 0 }, data.counts || {});
+        this.jobTotal = data.total || 0;
+        const active = this.jobCounts.running + this.jobCounts.queued;
+        this.jobsIdle = active ? 0 : this.jobsIdle + 1;
+        // 每刮完一条就重拉全量 meta 与首页列表会让批量期间一直在重渲染，改成标脏去抖
+        if (this.jobCounts.done > prevDone) {
+          this.markMetaDirty();
+          if (!active) this.flushMeta();
+        } else if (prevActive > 0 && !active) {
+          this.flushMeta();
+        }
       } catch (e) { }
+    },
+    markMetaDirty() {
+      this.metaDirty = true;
+      clearTimeout(this.metaFlushTimer);
+      this.metaFlushTimer = setTimeout(() => this.flushMeta(), 10000);
+    },
+    flushMeta(withList = true) {
+      clearTimeout(this.metaFlushTimer);
+      this.metaFlushTimer = null;
+      if (!this.metaDirty) return;
+      this.metaDirty = false;
+      this.loadMeta();
+      // 调用方自己会重拉列表时不再重复请求，只保留页码不变的那次
+      if (withList) this.loadMovies(false);
     },
     async submitJobs(codes) {
       const list = [...new Set(codes.map(c => (c || '').trim().toUpperCase()).filter(c => c.length >= 2))];

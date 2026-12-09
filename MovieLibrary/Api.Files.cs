@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Net.Http;
 using System.Reflection;
 using System.Text;
@@ -86,250 +85,35 @@ public static partial class Api
         return r.Read() ? (r.GetInt64(0), r.GetString(1)) : null;
     }
 
-    // 软删除恢复：优先恢复仍标记为 deleted 的记录并把回收站文件移回；旧版客户端可继续 POST 完整 DTO
-    private static IResult RestoreMovie(Db db, string postersDir, int id, MovieDto? fallback)
+    // 删除即真删：记录连同封面目录、剧照文件、标签关联一并抹掉，不再经过回收站
+    private static bool HardDeleteMovie(SqliteConnection conn, string postersDir, int id)
     {
-        using var conn = db.Open();
-        long foundId = 0;
-        string code = "";
-        var deleted = false;
-        using (var q = conn.CreateCommand())
+        using (var cmd = conn.CreateCommand())
         {
-            q.CommandText = "SELECT id, code, deleted_at FROM movies WHERE id=$id";
-            q.Parameters.AddWithValue("$id", id);
-            using var r = q.ExecuteReader();
-            if (r.Read())
-            {
-                foundId = r.GetInt64(0);
-                code = r.GetString(1);
-                deleted = !r.IsDBNull(2);
-            }
+            cmd.CommandText = "DELETE FROM movies WHERE id=$id";
+            cmd.Parameters.AddWithValue("$id", id);
+            if (cmd.ExecuteNonQuery() == 0) return false;
         }
-
-        if (foundId != 0)
+        // 建表带 ON DELETE CASCADE，但连接未显式开 foreign_keys，子表仍显式清干净
+        using (var cmd = conn.CreateCommand())
         {
-            if (!deleted) return Results.Ok(GetMovie(conn, id));
-            if (code.Length > 0 && FindActiveMovieByCode(conn, code) is { } conflict && conflict.Id != id)
-                return Results.Conflict(new { message = $"同番号《{conflict.Title}》已存在，无法撤销", duplicateId = conflict.Id, title = conflict.Title });
-            var moved = RestoreMovieFolder(postersDir, id);
-            try
-            {
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = "UPDATE movies SET deleted_at=NULL WHERE id=$id AND deleted_at IS NOT NULL";
-                cmd.Parameters.AddWithValue("$id", id);
-                if (cmd.ExecuteNonQuery() == 0)
-                {
-                    if (moved) MoveMovieFolderToRecycle(postersDir, id);
-                    return Results.NotFound(new { message = "影片已不存在" });
-                }
-            }
-            catch (SqliteException ex) when (ex.SqliteErrorCode == 19)
-            {
-                if (moved) MoveMovieFolderToRecycle(postersDir, id);
-                return Results.Conflict(new { message = "同番号影片已存在，无法撤销" });
-            }
-            Log.Info($"已恢复影片 #{id}，回收站文件{(moved ? "已移回" : "不存在")}");
-            return Results.Ok(GetMovie(conn, id));
-        }
-
-        // 兼容旧版：记录已被硬删除时，用客户端携带的完整数据重建（文件通常已不存在）
-        if (fallback is null || fallback.Id != id)
-            return Results.NotFound(new { message = "影片不存在或已从回收站清理" });
-        var fallbackCode = NormCode(fallback.Code);
-        if (fallbackCode.Length > 0 && FindActiveMovieByCode(conn, fallbackCode) is { } dup)
-            return Results.Conflict(new { message = $"同番号《{dup.Title}》已存在，无法撤销", duplicateId = dup.Id, title = dup.Title });
-        try
-        {
-            using var tx = conn.BeginTransaction();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                INSERT INTO movies(id,title,year,director,cast,company,series,original_title,label,source,code,release_date,duration,rating,review,comment,poster,thumb,created_at,crop_x,crop_w)
-                VALUES($id,$title,$year,$director,$cast,$company,$series,$original_title,$label,$source,$code,$release_date,$duration,$rating,$review,$comment,$poster,$thumb,$created,$cx,$cw)
-                """;
-            cmd.Parameters.AddWithValue("$id", fallback.Id);
-            cmd.Parameters.AddWithValue("$title", fallback.Title);
-            cmd.Parameters.AddWithValue("$year", (object?)fallback.Year ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$director", fallback.Director);
-            cmd.Parameters.AddWithValue("$cast", fallback.Cast);
-            cmd.Parameters.AddWithValue("$company", fallback.Company);
-            cmd.Parameters.AddWithValue("$series", MapSeries(conn, fallback.Series));
-            cmd.Parameters.AddWithValue("$original_title", fallback.OriginalTitle);
-            cmd.Parameters.AddWithValue("$label", fallback.Label);
-            cmd.Parameters.AddWithValue("$source", fallback.Source);
-            cmd.Parameters.AddWithValue("$code", fallbackCode);
-            cmd.Parameters.AddWithValue("$release_date", fallback.ReleaseDate);
-            cmd.Parameters.AddWithValue("$duration", fallback.Duration);
-            cmd.Parameters.AddWithValue("$rating", fallback.Rating);
-            cmd.Parameters.AddWithValue("$review", fallback.Review);
-            cmd.Parameters.AddWithValue("$comment", fallback.Comment);
-            cmd.Parameters.AddWithValue("$poster", fallback.Poster);
-            cmd.Parameters.AddWithValue("$thumb", fallback.Thumb);
-            cmd.Parameters.AddWithValue("$created", string.IsNullOrWhiteSpace(fallback.CreatedAt)
-                ? DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") : fallback.CreatedAt);
-            cmd.Parameters.AddWithValue("$cx", fallback.CropX is null ? DBNull.Value : fallback.CropX);
-            cmd.Parameters.AddWithValue("$cw", fallback.CropW is null ? DBNull.Value : fallback.CropW);
+            cmd.CommandText = "DELETE FROM movie_tags WHERE movie_id=$id";
+            cmd.Parameters.AddWithValue("$id", id);
             cmd.ExecuteNonQuery();
-            ReplaceTags(conn, fallback.Id, fallback.Tags);
-            foreach (var a in fallback.Attachments)
-                InsertAttachmentRow(conn, a);
-            tx.Commit();
         }
-        catch (SqliteException ex) when (ex.SqliteErrorCode == 19)
+        using (var cmd = conn.CreateCommand())
         {
-            return Results.Conflict(new { message = "同番号影片已存在，无法撤销" });
+            cmd.CommandText = "DELETE FROM attachments WHERE movie_id=$id";
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.ExecuteNonQuery();
         }
-        return Results.Ok(GetMovie(conn, id));
-    }
-
-    private const int RecycleRetentionDays = 7;
-
-    private static string RecycleRoot(string postersDir)
-    {
-        var full = Path.GetFullPath(postersDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        return Path.Combine(Path.GetDirectoryName(full) ?? full, "recycle");
-    }
-
-    private static bool TryParseRecycleName(string name, out DateTime createdUtc, out int movieId)
-    {
-        createdUtc = default;
-        movieId = 0;
-        var idx = name.IndexOf('_');
-        if (idx != 17) return false;
-        if (!DateTime.TryParseExact(name[..idx], "yyyyMMddHHmmssfff", CultureInfo.InvariantCulture,
-                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out createdUtc)) return false;
-        return int.TryParse(name[(idx + 1)..], out movieId) && movieId > 0;
-    }
-
-    private static string MoveMovieFolderToRecycle(string postersDir, int id)
-    {
-        var root = RecycleRoot(postersDir);
-        Directory.CreateDirectory(root);
-        var stamp = DateTime.UtcNow;
-        string dest;
-        do
-        {
-            dest = Path.Combine(root, stamp.ToString("yyyyMMddHHmmssfff") + "_" + id);
-            stamp = stamp.AddMilliseconds(1);
-        } while (Directory.Exists(dest));
-        var src = Path.Combine(postersDir, id.ToString());
+        var dir = Path.Combine(postersDir, id.ToString());
         try
         {
-            if (Directory.Exists(src)) Directory.Move(src, dest);
-            else Directory.CreateDirectory(dest);
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
         }
-        catch (Exception ex)
-        {
-            Log.Error($"影片 #{id} 文件移入回收站失败，原文件保留", ex);
-            Directory.CreateDirectory(dest);
-        }
-        return dest;
-    }
-
-    // 软删除：标记 deleted_at 并把封面目录移入回收站；记录不存在或已删返 null
-    private static string? SoftDeleteMovie(SqliteConnection conn, string postersDir, int id)
-    {
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE movies SET deleted_at=datetime('now','localtime') WHERE id=$id AND deleted_at IS NULL";
-        cmd.Parameters.AddWithValue("$id", id);
-        return cmd.ExecuteNonQuery() == 0 ? null : MoveMovieFolderToRecycle(postersDir, id);
-    }
-
-    private static bool RestoreMovieFolder(string postersDir, int id)
-    {
-        var root = RecycleRoot(postersDir);
-        if (!Directory.Exists(root)) return false;
-        var entry = Directory.EnumerateDirectories(root)
-            .Where(d => TryParseRecycleName(Path.GetFileName(d), out _, out var mid) && mid == id)
-            .OrderByDescending(d => Path.GetFileName(d), StringComparer.Ordinal)
-            .FirstOrDefault();
-        if (entry is null) return false;
-        var dest = Path.Combine(postersDir, id.ToString());
-        try
-        {
-            if (!Directory.Exists(dest))
-            {
-                Directory.Move(entry, dest);
-                return true;
-            }
-            foreach (var file in Directory.EnumerateFiles(entry, "*", SearchOption.AllDirectories))
-            {
-                var rel = Path.GetRelativePath(entry, file);
-                var target = Path.Combine(dest, rel);
-                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                File.Move(file, target, true);
-            }
-            Directory.Delete(entry, true);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Log.Error($"影片 #{id} 回收站文件移回失败", ex);
-            return false;
-        }
-    }
-
-    // 清理超过保留期的回收站目录；对应记录仍是软删除状态才一并硬删除，已恢复的记录不碰
-    public static void CleanupRecycleBin(Db db, string postersDir)
-    {
-        var root = RecycleRoot(postersDir);
-        if (!Directory.Exists(root)) return;
-        var cutoff = DateTime.UtcNow.AddDays(-RecycleRetentionDays);
-        var removedDirs = 0;
-        var removedRows = 0;
-        using var conn = db.Open();
-        foreach (var dir in Directory.EnumerateDirectories(root))
-        {
-            var name = Path.GetFileName(dir);
-            if (!TryParseRecycleName(name, out var created, out var movieId))
-            {
-                Log.Warn("回收站存在无法识别的目录，已跳过：" + name);
-                continue;
-            }
-            if (created >= cutoff) continue;
-            string? deletedAt = null;
-            var rowExists = false;
-            using (var row = conn.CreateCommand())
-            {
-                row.CommandText = "SELECT deleted_at FROM movies WHERE id=$id";
-                row.Parameters.AddWithValue("$id", movieId);
-                using var r = row.ExecuteReader();
-                if (r.Read())
-                {
-                    rowExists = true;
-                    deletedAt = r.IsDBNull(0) ? null : r.GetString(0);
-                }
-            }
-            if (rowExists && deletedAt is null)
-            {
-                Log.Warn($"回收站目录 {name} 对应影片已恢复，跳过清理");
-                continue;
-            }
-            if (rowExists && DateTime.TryParseExact(deletedAt, "yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture,
-                    DateTimeStyles.None, out var deletedLocal) && deletedLocal >= cutoff.ToLocalTime())
-            {
-                // 旧目录未清理干净但影片又被重新删除：以最新一次删除时间为准，避免提前硬删除
-                continue;
-            }
-            if (rowExists)
-            {
-                using var del = conn.CreateCommand();
-                del.CommandText = "DELETE FROM movies WHERE id=$id AND deleted_at IS NOT NULL";
-                del.Parameters.AddWithValue("$id", movieId);
-                removedRows += del.ExecuteNonQuery();
-            }
-            try
-            {
-                Directory.Delete(dir, true);
-                removedDirs++;
-                Log.Info($"回收站清理：已删除 {name}");
-            }
-            catch (Exception ex) { Log.Error($"回收站目录删除失败：{name}", ex); }
-        }
-        if (removedDirs > 0 || removedRows > 0)
-        {
-            Log.Info($"回收站清理完成：目录 {removedDirs} 个，记录 {removedRows} 条");
-            BumpMeta();
-        }
+        catch (Exception ex) { Log.Error($"影片 #{id} 封面目录删除失败", ex); }
+        return true;
     }
 
     private const int PurgeMinMovies = 5;
