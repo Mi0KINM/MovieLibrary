@@ -244,8 +244,12 @@
                 <span class="actor-cat" :class="actorDetail.cat || 'active'" style="position:static;opacity:1">{{ {active:'活跃', retired:'引退', trans:'人妖'}[actorDetail.cat || 'active'] }}</span>
                 <span class="ad-sub link" @click="filterByActor(actorDetail.name)" title="在片库中按此演员筛选">共 {{ actorDetail.movies.length }} 部作品</span>
                 <span class="ad-actions" v-if="!actorInfoEdit">
-                  <button class="btn ghost small" @click="startEditInfo">编辑资料</button>
-                  <button class="btn small" @click="actorScrapeRun(null)" :disabled="actorScrape.busy">{{ actorScrape.busy ? '刮削中…' : '刮削资料' }}</button>
+                  <button class="icon-btn edit" @click="startEditInfo" title="编辑资料">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h4L19.5 8.5a2.1 2.1 0 0 0-3-3L5 17v3z"/><path d="M13.5 6.5l3 3"/></svg>
+                  </button>
+                  <button class="icon-btn pull" :class="{busy: actorScrape.busy}" :disabled="actorScrape.busy" @click="actorScrapeRun(null)" :title="actorScrape.busy ? '刮削中…' : '刮削演员资料'">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.88 18.09A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.29"/><path d="M8 17l4 4 4-4M12 12v9"/></svg>
+                  </button>
                 </span>
               </div>
               <div class="ad-scrape-msg" v-if="actorScrape.msg && !actorScrape.showCandidates">{{ actorScrape.msg }}</div>
@@ -269,10 +273,16 @@
                     <div class="ad-field" v-if="actorDetail.info.height"><span class="k">身高<i class="ad-lock" :class="{on:isLocked('height')}" @click="toggleLock('height')" title="点击切换锁定">锁</i></span><span class="v">{{ fmtHeight(actorDetail.info.height) }}</span></div>
                     <div class="ad-field" v-if="actorDetail.info.cup"><span class="k">罩杯<i class="ad-lock" :class="{on:isLocked('cup')}" @click="toggleLock('cup')" title="点击切换锁定">锁</i></span><span class="v">{{ actorDetail.info.cup }}</span></div>
                     <div class="ad-field" v-if="actorDetail.info.bust || actorDetail.info.waist || actorDetail.info.hip"><span class="k">胸围/腰围/臀围<i class="ad-lock" :class="{on:isLocked('bust')||isLocked('waist')||isLocked('hip')}" @click="toggleLock('bust');toggleLock('waist');toggleLock('hip')" title="点击切换锁定">锁</i></span><span class="v">{{ [actorDetail.info.bust, actorDetail.info.waist, actorDetail.info.hip].filter(Boolean).join(' / ') }}</span></div>
-                    <div class="ad-field" v-if="actorDetail.info.aliases && actorDetail.info.aliases.length"><span class="k">别名<i class="ad-lock" :class="{on:isLocked('aliases')}" @click="toggleLock('aliases')" title="点击切换锁定">锁</i></span><span class="v">{{ actorDetail.info.aliases.join('、') }}</span></div>
                   </div>
                 </div>
-                <div class="ad-review" v-if="actorDetail.info.review"><span class="k">点评</span><p>{{ actorDetail.info.review }}</p></div>
+                <div class="ad-right">
+                  <div class="ad-alias" v-if="actorDetail.info.aliases && actorDetail.info.aliases.length">
+                    <span class="k">曾用名<i class="ad-lock" :class="{on:isLocked('aliases')}" @click="toggleLock('aliases')" title="点击切换锁定">锁</i></span>
+                    <div class="ad-chips" :class="{clamp: !aliasOpen}" ref="aliasWrap"><span class="minitag" v-for="a in actorDetail.info.aliases" :key="a" :title="a">{{ a }}</span></div>
+                    <button class="ad-more" v-if="aliasHidden" @click="toggleAlias">{{ aliasOpen ? '收起' : '还有 ' + aliasHidden + ' 个' }}</button>
+                  </div>
+                  <div class="ad-review" v-if="actorDetail.info.review"><span class="k">点评</span><p :class="{clamp: !reviewOpen}" ref="reviewP">{{ actorDetail.info.review }}</p><button class="ad-more" v-if="reviewLong" @click="reviewOpen = !reviewOpen">{{ reviewOpen ? '收起' : '展开全文' }}</button></div>
+                </div>
               </div>
               <div class="ad-edit" v-if="actorInfoEdit">
                 <div class="ad-edit-grid">

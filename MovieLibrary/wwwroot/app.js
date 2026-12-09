@@ -75,6 +75,7 @@ const app = createApp({
       section: 'library',
       facetTab: 'tags',
       actorTab: 'active', actorPage: 1, actorPageSize: 30, avatarLoading: false, actorDetail: null, actorInfoEdit: null, actorReturn: null,
+      aliasOpen: false, aliasHidden: 0, reviewOpen: false, reviewLong: false,
       actorScrape: { busy: false, msg: '', candidates: [], showCandidates: false }, actorAvatarUploading: false,
       facetFocus: '',
       tagPicker: { open: false, q: '' },
@@ -404,12 +405,27 @@ const app = createApp({
       this.avatarLoading = false;
     },
     async openActor(name) {
+      this.resetAdClamps();
       try {
         const d = await api('/api/actors/' + encodeURIComponent(name));
         this.actorDetail = d;
         this.actorInfoEdit = null;
         this.actorScrape = { busy: false, msg: '', candidates: [], showCandidates: false };
+        await this.measureClamps();
       } catch (e) { this.showToast(e.message); }
+    },
+    resetAdClamps() { this.aliasOpen = false; this.aliasHidden = 0; this.reviewOpen = false; this.reviewLong = false; },
+    toggleAlias() { this.aliasOpen = !this.aliasOpen; this.measureClamps(); },
+    // 收容判据靠实测：折叠态下量出被裁掉的胶囊数与点评是否超行，展开后不再重算，否则「收起」按钮会自己消失
+    async measureClamps() {
+      await this.$nextTick();
+      const a = this.$refs.aliasWrap;
+      if (a && !this.aliasOpen) {
+        const box = a.getBoundingClientRect();
+        this.aliasHidden = [...a.children].filter(x => x.getBoundingClientRect().bottom > box.bottom + 1).length;
+      }
+      const p = this.$refs.reviewP;
+      if (p && !this.reviewOpen) this.reviewLong = p.scrollHeight > p.clientHeight + 2;
     },
     closeActorDetail() {
       this.actorDetail = null; this.actorInfoEdit = null; this.actorScrape = { busy: false, msg: '', candidates: [], showCandidates: false };
@@ -453,6 +469,8 @@ const app = createApp({
         this.actorDetail.info = { ...this.actorDetail.info, ...body, aliases: body.aliases };
         if (r && r.lockedFields) this.actorDetail.lockedFields = r.lockedFields;
         this.actorInfoEdit = null;
+        this.resetAdClamps();
+        await this.measureClamps();
         this.showToast('已保存（改动字段已自动加锁）');
       } catch (e) { this.showToast(e.message); }
     },
