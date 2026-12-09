@@ -27,4 +27,10 @@
     <InternalsVisibleTo Include="MovieLibrary.Tests" />
   </ItemGroup>
 
+  <!-- publish-* 目录内可能带第三方 C# 源码（如 v3 的 sidecar/amane），不得编入本程序 -->
+  <ItemGroup>
+    <Compile Remove="publish*/**" />
+    <None Remove="publish*/**" />
+  </ItemGroup>
+
 </Project>

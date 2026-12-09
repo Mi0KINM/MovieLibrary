@@ -1,0 +1,200 @@
+using System.Net.Http;
+using System.Text.Json;
+
+namespace MovieLibrary;
+
+// ── sidecar 刮削后端（amane scrape-only 薄封装，见仓库 sidecar/ 目录）──────────
+// 与 Amane 后端并存的可选路径：设置 scrape_backend=sidecar 且 sidecar 健康时启用；
+// sidecar 不可达时自动回落 Amane 路径（降级）。不读 token、不拉起 amane exe，图片走 /v1/image 代理。
+public static partial class Api
+{
+    private const string ScrapeBackendKey = "scrape_backend";
+    private const string SidecarBaseKey = "sidecar_base";
+    private const string SidecarDefaultBase = "http://127.0.0.1:18999";
+
+    // sidecar 同步刮削一部约 2-90s，比全局 60s 的 Http 放宽到 200s
+    private static readonly HttpClient SidecarHttp = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = true })
+    {
+        Timeout = TimeSpan.FromSeconds(200)
+    };
+
+    private static string BackendOf(Db db)
+    {
+        var v = db.GetSetting(ScrapeBackendKey, "").Trim().ToLowerInvariant();
+        if (v is "sidecar" or "amane") return v;
+        var env = (Environment.GetEnvironmentVariable("ML_SCRAPE_BACKEND") ?? "").Trim().ToLowerInvariant();
+        return env is "sidecar" or "amane" ? env : "amane";
+    }
+
+    private static string SidecarBase(Db db) =>
+        NormalizeBase(db.GetSetting(SidecarBaseKey, "")) is { Length: > 0 } b ? b : SidecarDefaultBase;
+
+    // 健康结果缓存 10s，避免队列 worker 每单都探测
+    private static DateTime _sidecarCheckedAt = DateTime.MinValue;
+    private static bool _sidecarHealthy;
+    private static DateTime _sidecarFallbackLoggedAt = DateTime.MinValue;
+
+    private static async Task<bool> SidecarHealthyAsync(Db db)
+    {
+        if (DateTime.UtcNow - _sidecarCheckedAt < TimeSpan.FromSeconds(10)) return _sidecarHealthy;
+        _sidecarHealthy = false;
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            using var resp = await SidecarHttp.GetAsync(SidecarBase(db) + "/v1/health", cts.Token);
+            _sidecarHealthy = resp.IsSuccessStatusCode;
+        }
+        catch { }
+        _sidecarCheckedAt = DateTime.UtcNow;
+        return _sidecarHealthy;
+    }
+
+    // 配置为 sidecar 但服务不可达时回落 amane，并发窗口内只 Warn 一次
+    private static async Task<bool> SidecarActiveAsync(Db db)
+    {
+        if (BackendOf(db) != "sidecar") return false;
+        if (await SidecarHealthyAsync(db)) return true;
+        if (DateTime.UtcNow - _sidecarFallbackLoggedAt > TimeSpan.FromMinutes(1))
+        {
+            _sidecarFallbackLoggedAt = DateTime.UtcNow;
+            Log.Warn("刮削后端配置为 sidecar，但服务不可达，本次回落 Amane");
+        }
+        return false;
+    }
+
+    private static async Task<byte[]> SidecarGetBytesAsync(string url)
+    {
+        try
+        {
+            using var resp = await SidecarHttp.GetAsync(url);
+            if (!resp.IsSuccessStatusCode) return [];
+            return await resp.Content.ReadAsByteArrayAsync();
+        }
+        catch { return []; }
+    }
+
+    // 后端无关的元数据解析：Amane 与 sidecar 共用，仅注入 URL 构造与下载函数
+    private static async Task<ScrapeLookupResult> MapMetaAsync(
+        JsonElement meta, Func<string, string> toDownloadUrl, Func<string, Task<byte[]>> download)
+    {
+        var title = GetStr(meta, "title") ?? "";
+        var release = GetStr(meta, "release") ?? "";
+        int? year = null;
+        if (release.Length >= 4 && int.TryParse(release[..4], out var yr) && yr > 0) year = yr;
+        int? duration = null;
+        if (int.TryParse(ExtractNumber(GetStr(meta, "runtime") ?? ""), out var di) && di > 0) duration = di;
+        var originalTitle = title.Any(c => c >= 0x3040 && c <= 0x30FF) ? title : "";
+        var source = "";
+        if (meta.TryGetProperty("field_sources", out var fs) && fs.ValueKind == JsonValueKind.Object)
+            source = GetStr(fs, "title") ?? "";
+        if (source.Length == 0) source = "amane";
+        var sourceUrl = "";
+        if (meta.TryGetProperty("source_urls", out var su))
+        {
+            if (su.ValueKind == JsonValueKind.Array) sourceUrl = su.EnumerateArray().Select(e => e.ValueKind == JsonValueKind.String ? e.GetString() : null).FirstOrDefault(s => !string.IsNullOrEmpty(s)) ?? "";
+            else if (su.ValueKind == JsonValueKind.Object) sourceUrl = su.EnumerateObject().Select(p => p.Value.ValueKind == JsonValueKind.String ? p.Value.GetString() : null).FirstOrDefault(s => !string.IsNullOrEmpty(s)) ?? "";
+        }
+
+        var samples = AmaneStrings(meta, "extrafanart");
+        if (samples.Length == 0 && meta.TryGetProperty("extrafanart_urls", out var ef) && ef.ValueKind == JsonValueKind.Object)
+            samples = ef.EnumerateObject().SelectMany(p => AmaneStrings(p.Value)).Where(u => u.StartsWith("http")).Distinct().ToArray();
+        var sampleUrls = samples.Select(toDownloadUrl).Distinct().ToArray();
+
+        // 封面候选与横竖判定与 Amane 路径同规则：thumb 系全幅优先，横版即取，竖版兜底
+        byte[] portrait = [];
+        foreach (var u in AmaneCoverCandidates(meta).Take(MaxCoverTries))
+        {
+            var bytes = await download(toDownloadUrl(u));
+            if (bytes.Length == 0) continue;
+            if (IsFullCover(bytes)) { portrait = bytes; break; }
+            if (portrait.Length == 0) portrait = bytes;
+        }
+        var coverBytes = portrait;
+        var coverDataUrl = coverBytes.Length > 0 ? $"data:{GuessMime(coverBytes)};base64,{Convert.ToBase64String(coverBytes)}" : "";
+
+        return new ScrapeLookupResult(true, "",
+            Code: GetStr(meta, "number") ?? "",
+            Title: title,
+            Year: year,
+            Director: string.Join(", ", AmaneStrings(meta, "directors")),
+            Cast: string.Join(", ", AmaneStrings(meta, "actors").SelectMany(SplitActors).Distinct()),
+            Company: GetStr(meta, "studio") ?? "",
+            Series: AmaneSeriesName(meta),
+            OriginalTitle: originalTitle,
+            Label: GetStr(meta, "publisher") ?? "",
+            Source: source,
+            ReleaseDate: release,
+            Duration: duration,
+            Review: GetStr(meta, "plot") ?? "",
+            Tags: AmaneStrings(meta, "tags"),
+            CoverDataUrl: coverDataUrl,
+            SampleUrls: sampleUrls,
+            SourceUrl: sourceUrl);
+    }
+
+    private static async Task<ScrapeLookupResult> SidecarLookupAsync(Db db, string q)
+    {
+        var baseU = SidecarBase(db);
+        JsonElement root;
+        try
+        {
+            using var resp = await SidecarHttp.GetAsync($"{baseU}/v1/metadata?code={Uri.EscapeDataString(q)}");
+            if (!resp.IsSuccessStatusCode) return new ScrapeLookupResult(false, $"sidecar 返回 {(int)resp.StatusCode}");
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            root = doc.RootElement.Clone();
+        }
+        catch (Exception ex)
+        {
+            _sidecarCheckedAt = DateTime.MinValue;
+            return new ScrapeLookupResult(false, "无法连接 sidecar：" + RootMsg(ex));
+        }
+        if (!root.TryGetProperty("metadata", out var meta) || meta.ValueKind != JsonValueKind.Object)
+            return new ScrapeLookupResult(false, "sidecar 未返回元数据");
+        var title = GetStr(meta, "title") ?? "";
+        if (title.Length == 0)
+        {
+            var fails = "";
+            if (root.TryGetProperty("per_site", out var ps) && ps.ValueKind == JsonValueKind.Array)
+                fails = string.Join(" ", ps.EnumerateArray()
+                    .Where(e => GetStr(e, "status") is "error" or "empty")
+                    .Select(e => $"{GetStr(e, "site")}:{GetStr(e, "status")}"));
+            return new ScrapeLookupResult(false, "sidecar 未刮到元数据" + (fails.Length > 0 ? $"（{fails}）" : ""));
+        }
+        return await MapMetaAsync(meta,
+            u => $"{baseU}/v1/image?url={Uri.EscapeDataString(u)}",
+            SidecarGetBytesAsync);
+    }
+
+    private static async Task<ActorScrapeResult> SidecarScrapeActorAsync(Db db, string name, bool autoMode)
+    {
+        var baseU = SidecarBase(db);
+        JsonElement root;
+        try
+        {
+            using var resp = await SidecarHttp.GetAsync($"{baseU}/v1/actor?name={Uri.EscapeDataString(name)}");
+            if (!resp.IsSuccessStatusCode) return new ActorScrapeResult(false, autoMode ? "" : $"sidecar 返回 {(int)resp.StatusCode}", null, [], [], "", false, null);
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            root = doc.RootElement.Clone();
+        }
+        catch (Exception ex)
+        {
+            return new ActorScrapeResult(false, autoMode ? "" : "无法连接 sidecar：" + RootMsg(ex), null, [], [], "", false, null);
+        }
+        var found = root.TryGetProperty("found", out var fEl) && fEl.ValueKind == JsonValueKind.True;
+        if (!found || !root.TryGetProperty("actor", out var actor) || actor.ValueKind != JsonValueKind.Object)
+            return new ActorScrapeResult(false, autoMode ? "" : "sidecar 未找到该演员", null, [], [], "", false, null);
+
+        byte[]? avatarBytes = null;
+        var avatarExt = ".jpg";
+        var imgUrls = AmaneStrings(actor, "image_urls");
+        if (imgUrls.Length > 0)
+        {
+            avatarBytes = await SidecarGetBytesAsync($"{baseU}/v1/image?url={Uri.EscapeDataString(imgUrls[0])}");
+            if (avatarBytes is not { Length: > 0 }) (avatarBytes, avatarExt) = await DownloadRemoteImage(imgUrls[0]);
+            else avatarExt = ExtFromBytes(avatarBytes);
+        }
+        var (updated, lockedSkipped, avatarUrl) = ApplyAmaneActor(db, name, actor, avatarBytes is { Length: > 0 } ? avatarBytes : null, avatarExt);
+        var msg = $"已刮削（sidecar），更新 {updated.Count} 个字段" + (lockedSkipped.Count > 0 ? $"；{lockedSkipped.Count} 个已锁字段保留原值" : "");
+        return new ActorScrapeResult(true, msg, null, updated, lockedSkipped, avatarUrl, false, null);
+    }
+}

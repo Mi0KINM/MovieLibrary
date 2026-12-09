@@ -7,3 +7,6 @@ log_*.txt
 log_server.txt
 run_*.log
 mism_http.json
+smoke_*.json
+smoke_*.jpg
+sidecar_v3.log

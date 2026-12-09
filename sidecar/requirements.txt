@@ -1,0 +1,16 @@
+# amane scrape-only sidecar 依赖 (Python >= 3.14)
+# 为 amane v0.29.0 刮削路径的最小闭包: 无 fastapi/uvicorn/pydantic-ai/onnxruntime/alembic
+aiofiles>=25.1.0
+aiolimiter>=1.2.1
+curl-cffi>=0.15.0
+parsel>=1.11.0
+pillow>=12.2.0
+pydantic>=2.11
+pydantic-settings>=2.14.1
+structlog>=25.0.0
+packaging>=26.3
+sqlalchemy[asyncio]>=2.0.51
+sqlmodel>=0.0.38
+feedparser>=6.0.14
+httpx2[socks]>=2.2.0
+tomli-w>=1.2.0

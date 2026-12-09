@@ -207,56 +207,11 @@ public static partial class Api
         return await AmaneMapResult(baseU, token, meta);
     }
 
-    private static async Task<ScrapeLookupResult> AmaneMapResult(string baseU, string token, JsonElement meta)
-    {
-        var title = GetStr(meta, "title") ?? "";
-        var release = GetStr(meta, "release") ?? "";
-        int? year = null;
-        if (release.Length >= 4 && int.TryParse(release[..4], out var yr) && yr > 0) year = yr;
-        int? duration = null;
-        if (int.TryParse(ExtractNumber(GetStr(meta, "runtime") ?? ""), out var di) && di > 0) duration = di;
-        var originalTitle = title.Any(c => c >= 0x3040 && c <= 0x30FF) ? title : "";
-        var source = "";
-        if (meta.TryGetProperty("field_sources", out var fs) && fs.ValueKind == JsonValueKind.Object)
-            source = GetStr(fs, "title") ?? "";
-        if (source.Length == 0) source = "amane";
-        var sourceUrl = "";
-        if (meta.TryGetProperty("source_urls", out var su))
-        {
-            if (su.ValueKind == JsonValueKind.Array) sourceUrl = su.EnumerateArray().Select(e => e.ValueKind == JsonValueKind.String ? e.GetString() : null).FirstOrDefault(s => !string.IsNullOrEmpty(s)) ?? "";
-            else if (su.ValueKind == JsonValueKind.Object) sourceUrl = su.EnumerateObject().Select(p => p.Value.ValueKind == JsonValueKind.String ? p.Value.GetString() : null).FirstOrDefault(s => !string.IsNullOrEmpty(s)) ?? "";
-        }
-
-        // 剧照：优先 Amane 择优的 extrafanart；为空时合并各站点分组
-        var samples = AmaneStrings(meta, "extrafanart");
-        if (samples.Length == 0 && meta.TryGetProperty("extrafanart_urls", out var ef) && ef.ValueKind == JsonValueKind.Object)
-            samples = ef.EnumerateObject().SelectMany(p => AmaneStrings(p.Value)).Where(u => u.StartsWith("http")).Distinct().ToArray();
-        // 剧照走 Amane proxy 直接下载：上游缺图时 proxy 返 404，AddSamplesAsync 按空字节跳过，
-        // 不再先做一轮探测（同一批 URL 少付一次往返，失败图从两轮变一轮）
-        var sampleUrls = samples.Select(u => $"{baseU}/api/resources/proxy?url={Uri.EscapeDataString(u)}").Distinct().ToArray();
-
-        var coverBytes = await PickCoverBytesAsync(baseU, token, meta);
-        var coverDataUrl = coverBytes.Length > 0 ? $"data:{GuessMime(coverBytes)};base64,{Convert.ToBase64String(coverBytes)}" : "";
-
-        return new ScrapeLookupResult(true, "",
-            Code: GetStr(meta, "number") ?? "",
-            Title: title,
-            Year: year,
-            Director: string.Join(", ", AmaneStrings(meta, "directors")),
-            Cast: string.Join(", ", AmaneStrings(meta, "actors").SelectMany(SplitActors).Distinct()),
-            Company: GetStr(meta, "studio") ?? "",
-            Series: AmaneSeriesName(meta),
-            OriginalTitle: originalTitle,
-            Label: GetStr(meta, "publisher") ?? "",
-            Source: source,
-            ReleaseDate: release,
-            Duration: duration,
-            Review: GetStr(meta, "plot") ?? "",
-            Tags: AmaneStrings(meta, "tags"),
-            CoverDataUrl: coverDataUrl,
-            SampleUrls: sampleUrls,
-            SourceUrl: sourceUrl);
-    }
+    // 解析逻辑与后端无关（MapMetaAsync）；此处只注入 Amane 的下载传输：物化资源直连、外链走 proxy、带 token
+    private static Task<ScrapeLookupResult> AmaneMapResult(string baseU, string token, JsonElement meta) =>
+        MapMetaAsync(meta,
+            u => u.StartsWith('/') ? baseU + u : $"{baseU}/api/resources/proxy?url={Uri.EscapeDataString(u)}",
+            u => AmaneGetBytesAsync(u, token));
 
     // Amane 用词与直觉相反：thumb 是未裁切的全幅封套（约 800x538），poster 是右侧正面裁切图。
     // 详情页大 cover 要存全幅，小 cover 由 MakeThumbnail 按裁切规则现算，故 thumb 优先、poster 兜底。

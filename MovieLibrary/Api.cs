@@ -1001,11 +1001,16 @@ public static partial class Api
                 amaneBaseUrl = db.GetSetting(AmaneBaseKey, AmaneDefaultBase),
                 amaneToken = db.GetSetting(AmaneTokenKey, ""),
                 amaneExe = db.GetSetting(AmaneExeKey, ""),
-                concurrency = JobsConcurrency(db)
+                concurrency = JobsConcurrency(db),
+                backend = BackendOf(db),
+                sidecarBaseUrl = SidecarBase(db)
             }));
 
         app.MapPut("/api/scrape/config", async (ScrapeConfigInput input) =>
         {
+            if (input.Backend is not null && input.Backend.Trim().ToLowerInvariant() is "amane" or "sidecar")
+                db.SetSetting(ScrapeBackendKey, input.Backend.Trim().ToLowerInvariant());
+            if (input.SidecarBaseUrl is not null) db.SetSetting(SidecarBaseKey, NormalizeBase(input.SidecarBaseUrl));
             if (input.AmaneBaseUrl is not null) db.SetSetting(AmaneBaseKey, NormalizeBase(input.AmaneBaseUrl) is { Length: > 0 } ab ? ab : AmaneDefaultBase);
             var amaneBase = db.GetSetting(AmaneBaseKey, AmaneDefaultBase);
             if (input.AmaneToken is not null) db.SetSetting(AmaneTokenKey, input.AmaneToken.Trim());
@@ -1013,6 +1018,20 @@ public static partial class Api
             if (input.Concurrency is int cq) db.SetSetting(JobsConcurrencyKey, Math.Clamp(cq, 1, MaxJobsConcurrency).ToString());
             var concurrency = JobsConcurrency(db);
             _amaneHealthyAt = DateTime.MinValue;
+            _sidecarCheckedAt = DateTime.MinValue;
+            if (BackendOf(db) == "sidecar")
+            {
+                var sb = SidecarBase(db);
+                var sidecarOk = await SidecarHealthyAsync(db);
+                return Results.Ok(new
+                {
+                    backend = "sidecar",
+                    sidecarBaseUrl = sb,
+                    concurrency,
+                    ok = sidecarOk,
+                    message = sidecarOk ? "sidecar 连接成功" : "sidecar 不可达，刮削将回落 Amane（请确认 sidecar 已启动）"
+                });
+            }
             try
             {
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));

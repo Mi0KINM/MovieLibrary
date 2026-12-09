@@ -1,0 +1,134 @@
+"""amane scrape-only sidecar HTTP 服务.
+
+端点 (仅监听 127.0.0.1):
+  GET  /v1/health                    探活与版本
+  GET|POST /v1/metadata?code=X       番号刮削 (可选 sites 覆盖路由, 逗号分隔)
+  GET  /v1/actor?name=X              演员资料聚合 (多站合并)
+  GET  /v1/image?url=...[&referer=]  图片代理 (自动注入防盗链 Referer)
+
+标准库 ThreadingHTTPServer, 每请求独立事件循环与会话; 无 FastAPI/uvicorn 依赖.
+env: SIDECAR_PORT(默认 18999) SIDECAR_PROXY(可选上游代理).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from scrape_core import fetch_image, scrape_actor, scrape_code  # noqa: E402
+
+PORT = int(os.environ.get("SIDECAR_PORT", "18999"))
+PROXY = os.environ.get("SIDECAR_PROXY") or None
+
+
+def load_version() -> dict:
+    try:
+        return json.loads((Path(__file__).resolve().parent / "version.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {"version": "unknown"}
+
+
+VERSION = load_version()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def _send_json(self, code: int, obj) -> None:
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_bytes(self, code: int, body: bytes, mime: str, extra: dict | None = None) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _query(self):
+        u = urlparse(self.path)
+        return u.path, parse_qs(u.query)
+
+    def do_GET(self) -> None:  # noqa: N802
+        path, q = self._query()
+        if path == "/v1/health":
+            self._send_json(200, {"ok": True, "service": "amane-scrape-sidecar", **VERSION})
+            return
+        if path == "/v1/image":
+            url = (q.get("url") or [""])[0].strip()
+            if not url:
+                self._send_json(400, {"error": "missing url"})
+                return
+            referer = (q.get("referer") or [""])[0].strip() or None
+            try:
+                b, mime, err = asyncio.run(fetch_image(url, referer=referer, proxy=PROXY))
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(502, {"error": f"{type(exc).__name__}: {str(exc)[:200]}"})
+                return
+            if err:
+                self._send_json(502, {"error": err})
+                return
+            self._send_bytes(200, b, mime, {"Cache-Control": "private, max-age=86400"})
+            return
+        if path in ("/v1/metadata", "/v1/actor"):
+            try:
+                if path == "/v1/metadata":
+                    code = (q.get("code") or [""])[0].strip()
+                    if not code:
+                        self._send_json(400, {"error": "missing code"})
+                        return
+                    sites = [s for s in ((q.get("sites") or [""])[0]).split(",") if s.strip()] or None
+                    res = asyncio.run(scrape_code(code, proxy=PROXY, sites=sites))
+                else:
+                    name = (q.get("name") or [""])[0].strip()
+                    if not name:
+                        self._send_json(400, {"error": "missing name"})
+                        return
+                    res = asyncio.run(scrape_actor(name, proxy=PROXY))
+                self._send_json(200, res)
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(500, {"error": f"{type(exc).__name__}: {str(exc)[:300]}"})
+            return
+        self._send_json(404, {"error": "not found"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        path, _ = self._query()
+        if path != "/v1/metadata":
+            self._send_json(404, {"error": "not found"})
+            return
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}")
+            code = str(body.get("code") or "").strip()
+            if not code:
+                self._send_json(400, {"error": "missing code"})
+                return
+            sites = body.get("sites") or None
+            self._send_json(200, asyncio.run(scrape_code(code, proxy=PROXY, sites=sites)))
+        except Exception as exc:  # noqa: BLE001
+            self._send_json(500, {"error": f"{type(exc).__name__}: {str(exc)[:300]}"})
+
+    def log_message(self, fmt: str, *args) -> None:
+        sys.stderr.write("[sidecar] %s\n" % (fmt % args))
+        sys.stderr.flush()
+
+
+def main() -> None:
+    print(f"amane scrape sidecar on http://127.0.0.1:{PORT} ({VERSION.get('version')})", flush=True)
+    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

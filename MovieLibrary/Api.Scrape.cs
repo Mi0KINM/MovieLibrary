@@ -31,7 +31,7 @@ public static partial class Api
     private const string AmaneExeKey = "amane_exe";
     private const string CoverCropKey = "cover_crop";
     private const string AmaneDefaultBase = "http://127.0.0.1:18000";
-    private record ScrapeConfigInput(string? AmaneBaseUrl, string? AmaneToken, string? AmaneExe, int? Concurrency);
+    private record ScrapeConfigInput(string? AmaneBaseUrl, string? AmaneToken, string? AmaneExe, int? Concurrency, string? Backend, string? SidecarBaseUrl);
     private record ScrapeSamplesInput(string[]? Urls);
 
     private static readonly HttpClient Http = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = true })
@@ -532,6 +532,7 @@ public static partial class Api
 
     private static async Task<ScrapeLookupResult> LookupAsync(Db db, string q)
     {
+        if (await SidecarActiveAsync(db)) return await SidecarLookupAsync(db, q);
         return await AmaneLookup(db, q);
     }
 
@@ -557,6 +558,9 @@ public static partial class Api
             {
                 if (u.StartsWith(amaneBase, StringComparison.OrdinalIgnoreCase))
                     return (u, bytes: (byte[]?)await AmaneGetBytesAsync(u, amaneToken));
+                // sidecar /v1/image 同为回环代理地址，无 token 直取；非回环外链维持不下载
+                if (Uri.TryCreate(u, UriKind.Absolute, out var uu) && IsLoopbackHost(uu.Host))
+                    return (u, bytes: (await DownloadRemoteImage(u)).bytes);
                 return (u, bytes: (byte[]?)[]);
             }
             catch { return (u, bytes: (byte[]?)null); }

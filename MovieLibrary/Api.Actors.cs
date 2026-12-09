@@ -348,6 +348,7 @@ public static partial class Api
     // 后台自动补刮(autoMode=true)遇到搜不到/多候选/失败一律静默跳过，不阻塞不报错。
     private static async Task<ActorScrapeResult> ScrapeActorByNameAsync(Db db, string name, bool autoMode, int? amaneIdHint = null)
     {
+        if (await SidecarActiveAsync(db)) return await SidecarScrapeActorAsync(db, name, autoMode);
         var baseU = AmaneBase(db);
         var token = AmaneToken(db);
         var notReady = await EnsureAmaneRunningAsync(db);
