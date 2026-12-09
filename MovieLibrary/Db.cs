@@ -6,9 +6,12 @@ namespace MovieLibrary;
 public sealed class Db
 {
     private readonly string _connString;
+    // movies.db 绝对路径：批前在线备份据此定位数据目录与目标文件
+    public string DbPath { get; }
 
     public Db(string path)
     {
+        DbPath = Path.GetFullPath(path);
         _connString = new SqliteConnectionStringBuilder
         {
             DataSource = path,

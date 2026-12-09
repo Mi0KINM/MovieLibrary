@@ -1053,6 +1053,7 @@ public static partial class Api
         });
 
         MapSidecarPlugin(app, db);
+        MapBatchEndpoints(app, db);
 
         app.MapGet("/api/cover-crop", () =>
         {
@@ -1189,6 +1190,8 @@ public static partial class Api
                 while (rr.Read()) pending.Add(rr.GetString(0));
                 codes = codes.Where(c => !pending.Contains(c)).ToList();
             }
+            // 批前在线备份：本批番号数达阈值（默认 20）且开关开启时，先快照 movies.db 再落任务
+            var backup = BackupBeforeBatch(db, codes.Count);
             foreach (var c in codes)
             {
                 using var cmd = conn.CreateCommand();
@@ -1197,7 +1200,7 @@ public static partial class Api
                 cmd.ExecuteNonQuery();
             }
             KickJobsRunner(db);
-            return Results.Ok(new { added = codes.Count });
+            return Results.Ok(new { added = codes.Count, backup });
         });
 
         app.MapPost("/api/scrape/jobs/{id:int}/retry", (int id) =>

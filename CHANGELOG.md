@@ -1,5 +1,12 @@
 # 更新日志
 
+## 2026-12-10（sidecar 批量刮削加固 P4：批前在线备份 + 批次度量报告）
+
+- 批前在线备份（新增 `Api.Backup.cs`）：POST `/api/scrape/jobs` 在插入任务前同步调 `BackupBeforeBatch`，用 SQLite online backup API（`SqliteConnection.BackupDatabase`，服务不停）把 `movies.db` 快照到 `<实例>/backups/batch-<时间戳>/movies.db`；产物经 `wal_checkpoint(TRUNCATE)` + `journal_mode=DELETE` + 末道删 `-wal/-shm/-journal` 收敛成**独立单文件库**（可直接 sqlite 直读，不残留半日志文件），随后 `PRAGMA integrity_check` 非 ok 即丢弃，随行 `manifest.txt` 记 backup_at/source/movies/batch_codes 便于对账。阈值与开关走 settings（`prebatch_backup` 默认开、`prebatch_backup_min` 默认 20），`_backupInFlight` 防并发，失败只 Warn 绝不阻断刮削。`Db` 暴露 `DbPath` 供定位实例目录。
+- 批次度量报告：新增 GET `/api/scrape/report`（`BuildScrapeReport`），聚合 scrape_jobs 与 `movies.scrape_report`，返回 `{totals,finished,hitRate,errorKinds,wallMs,scrapeMs,covers,stills,retryable,retryableCodes,failedItems(≤500)}`。`wallMs` 为入队→终态墙钟（含排队等待），`scrapeMs` 为单片纯刮削延迟（取 `scrape_report.totalMs`），两组都给 `{sample,avg,p50,p95,max}` 分位；`errorKinds` 按 P2 的 `scrape_jobs.error_kind` 分组；`retryable`/`retryableCodes` 排除 `not_found`，与「全部恢复」跳过死号同口径。Api.cs 注册 `MapBatchEndpoints`。
+- dev 实例验证：40 番号样本（含大量故意无效号）触发备份并核对——备份 integrity ok、journal_mode=delete、单文件、新列齐备、批前 7 片数保留；报告 `errorKinds {not_found:*}` 全部死号正确归类、`retryable 0`（not_found 不参与回灌）、`scrapeMs` P50≈4.2s / P95≈4.3s（真实单片刮削延迟，与历史 sidecar 计时一致）、`wallMs` 因 4 并发排队而偏大（符合预期）。清理验证期的临时备份。构建部署 sha256 三处一致（`a68547adfafd`）。
+- 说明：本轮验证用样本番号跑通"备份→刮削→分类→报告→回灌清单"整条流水线并确认指标口径，未对用户真实片库做 200-300 番号实跑（无当日清单、且属重活）；安全网与度量已就绪，可直接对接用户的每日真实批次。
+
 ## 2026-12-10（sidecar 批量刮削加固 P3：演员多站并发 + 补刮退避）
 
 - 演员多站并发抓取：`scrape_actor` 各站由串行 for 改为 `asyncio.gather`（N 站不再累加 N×单站耗时），合并顺序只由 `ACTOR_SITE_PRIORITY` 决定、与完成先后无关，故输出不变；限流仍走进程级 `LIMITERS`，并发对同站仍受 2.0 req/s 约束。实测三上悠亜：wall 6.2s vs 各站耗时之和 ~19s（约 3×），连跑两次 `actor` 合并结果 sha256 一致（`2343d910cf192518`），六站 avbase/javdb/minnano/wikipedia/gfriends ok、theporndb empty。`/v1/health` 的 `features.actor_concurrent` 回显。
