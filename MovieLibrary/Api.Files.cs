@@ -225,6 +225,15 @@ public static partial class Api
         return dest;
     }
 
+    // 软删除：标记 deleted_at 并把封面目录移入回收站；记录不存在或已删返 null
+    private static string? SoftDeleteMovie(SqliteConnection conn, string postersDir, int id)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE movies SET deleted_at=datetime('now','localtime') WHERE id=$id AND deleted_at IS NULL";
+        cmd.Parameters.AddWithValue("$id", id);
+        return cmd.ExecuteNonQuery() == 0 ? null : MoveMovieFolderToRecycle(postersDir, id);
+    }
+
     private static bool RestoreMovieFolder(string postersDir, int id)
     {
         var root = RecycleRoot(postersDir);

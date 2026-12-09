@@ -113,6 +113,20 @@ public static partial class Api
             return Results.Text(string.Join("\r\n", codes), "text/plain; charset=utf-8");
         });
 
+        // 批量选择的「全选」用：按当前筛选条件返回全部匹配 id（不分页）
+        app.MapGet("/api/movies/ids", (string? q, string?[] tag, string? series, string? cast, string? label, double? minRate, int? year) =>
+        {
+            using var conn = db.Open();
+            var (whereSql, pars) = BuildMovieFilter(conn, q, tag, series, cast, label, minRate, year);
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"SELECT m.id FROM movies m {whereSql} ORDER BY m.id";
+            foreach (var p in pars) cmd.Parameters.Add(new SqliteParameter(p.ParameterName, p.Value));
+            var ids = new List<int>();
+            using (var r = cmd.ExecuteReader())
+                while (r.Read()) ids.Add(r.GetInt32(0));
+            return Results.Ok(new { ids, total = ids.Count });
+        });
+
         app.MapGet("/api/movies/{id:int}", (int id) =>
         {
             using var conn = db.Open();
@@ -185,13 +199,28 @@ public static partial class Api
             using var conn = db.Open();
             var movie = GetMovie(conn, id);
             if (movie is null) return Results.NotFound();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "UPDATE movies SET deleted_at=datetime('now','localtime') WHERE id=$id AND deleted_at IS NULL";
-            cmd.Parameters.AddWithValue("$id", id);
-            if (cmd.ExecuteNonQuery() == 0) return Results.NotFound();
-            var recycle = MoveMovieFolderToRecycle(postersDir, id);
+            var recycle = SoftDeleteMovie(conn, postersDir, id);
+            if (recycle is null) return Results.NotFound();
             Log.Info($"已删除影片 #{id}《{movie.Title}》，文件移至回收站 {Path.GetFileName(recycle)}");
             return Results.Ok(movie);
+        });
+
+        // 批量删除走与单片相同的软删除出口，逐条独立提交，部分成功如实回报
+        app.MapPost("/api/movies/batch-delete", (MovieIdsInput input) =>
+        {
+            using var conn = db.Open();
+            var seen = new HashSet<int>();
+            var deleted = 0;
+            var skipped = 0;
+            foreach (var id in input.Ids ?? [])
+            {
+                if (id <= 0 || !seen.Add(id)) { skipped++; continue; }
+                var recycle = SoftDeleteMovie(conn, postersDir, id);
+                if (recycle is null) { skipped++; continue; }
+                deleted++;
+                Log.Info($"批量删除影片 #{id}，文件移至回收站 {Path.GetFileName(recycle)}");
+            }
+            return Results.Ok(new { ok = true, deleted, skipped });
         });
 
         app.MapPost("/api/movies/{id:int}/restore", (int id) => RestoreMovie(db, postersDir, id, null));

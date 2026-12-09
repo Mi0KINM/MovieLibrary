@@ -64,7 +64,8 @@ const app = createApp({
   components: { StarDisplay, StarInput },
   data() {
     return {
-      movies: [], total: 0, page: 1, pageSize: 25, loading: false,
+      movies: [], total: 0, page: 1, pageSize: 30, loading: false,
+      batch: { on: false, sel: [], busy: false },
       meta: { tags: [], years: [], series: [], seriesFacets: [], labelFacets: [], actors: [], tagRules: [], seriesRules: [], deletedTags: [], tagGroups: {}, composites: [], stats: { total: 0, avg: 0, thisYear: 0 } },
       filters: { q: '', tags: [], series: '', cast: '', label: '', minRate: 0, year: '', sort: 'added' },
       section: 'library',
@@ -226,6 +227,9 @@ const app = createApp({
     totalPages() {
       return Math.max(1, Math.ceil(this.total / this.pageSize));
     },
+    batchSelSet() {
+      return new Set(this.batch.sel);
+    },
     actorCounts() {
       const c = { active: 0, retired: 0, trans: 0 };
       for (const f of this.meta.actors) c[f.cat === 'retired' || f.cat === 'trans' ? f.cat : 'active']++;
@@ -284,6 +288,8 @@ const app = createApp({
     },
     setView(v) {
       this.view = v;
+      // 批量选择只作用于卡片网格，切到列表视图时一并退出，避免按钮亮着却无落区
+      if (v !== 'grid') { this.batch.on = false; this.batch.sel = []; }
       localStorage.setItem('mv-view', v);
     },
     phColor(m) {
@@ -1174,6 +1180,38 @@ const app = createApp({
       } finally {
         this.saving = false;
       }
+    },
+    toggleBatch() {
+      this.batch.on = !this.batch.on;
+      if (!this.batch.on) this.batch.sel = [];
+    },
+    batchToggle(id) {
+      const i = this.batch.sel.indexOf(id);
+      if (i >= 0) this.batch.sel.splice(i, 1); else this.batch.sel.push(id);
+    },
+    async batchSelectAll() {
+      this.batch.busy = true;
+      try {
+        const data = await api('/api/movies/ids?' + this.buildQuery());
+        this.batch.sel = data.ids;
+        this.showToast('已选中 ' + data.ids.length + ' 部（' + (this.hasFilter ? '当前筛选结果' : '片库全部') + '）');
+      } catch (e) { this.showToast(e.message); }
+      this.batch.busy = false;
+    },
+    batchClear() { this.batch.sel = []; },
+    async batchDelete() {
+      const ids = this.batch.sel.slice();
+      if (!ids.length || this.batch.busy) return;
+      if (!confirm('将选中的 ' + ids.length + ' 部影片移入回收站？保留 7 天，可在回收站恢复。')) return false;
+      this.batch.busy = true;
+      try {
+        const r = await api('/api/movies/batch-delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids }) });
+        this.batch.sel = [];
+        await Promise.all([this.loadMovies(true), this.loadMeta()]);
+        this.showToast('已删除 ' + r.deleted + ' 部，可在回收站恢复' + (r.skipped ? '（跳过 ' + r.skipped + ' 部）' : ''));
+        return true;
+      } catch (e) { this.showToast(e.message); return false; }
+      finally { this.batch.busy = false; }
     },
     async removeMovie(m) {
       try {

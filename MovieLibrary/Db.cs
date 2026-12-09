@@ -389,3 +389,5 @@ public record TagRuleDeleteInput(string? Source);
 public record TagGroupInput(string?[] Tags, string? Grp);
 
 public record TagGroupOrderInput(string[] Order);
+
+public record MovieIdsInput(int[]? Ids);

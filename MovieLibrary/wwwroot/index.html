@@ -100,6 +100,9 @@
         <option value="year">年份最新</option>
         <option value="code">A-Z</option>
       </select>
+      <button class="icon-btn" :class="{on: batch.on}" @click="toggleBatch" :title="batch.on ? '退出批量选择' : '批量选择（勾选后批量删除）'">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3.5 6.5h8M3.5 12h8M3.5 17.5h5"/><rect x="14.5" y="13" width="7" height="7" rx="1.8"/><path d="M16.2 16.5l1.5 1.5 2.7-3"/></svg>
+      </button>
       <div class="viewtoggle">
         <button :class="{on: view==='grid'}" @click="setView('grid')" title="卡片视图">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></svg>
@@ -133,12 +136,25 @@
       </template>
     </div>
 
-    <div v-if="view==='grid' && movies.length" class="grid">
-      <article class="card" v-for="(m,i) in movies" :key="m.id" :style="{'--delay': (i%pageSize)*30+'ms'}" @click="openDetail(m)">
+    <div v-if="batch.on && view==='grid'" class="batchbar">
+      <span class="bb-info">已选 <b>{{ batch.sel.length }}</b> 部</span>
+      <button class="btn ghost small" :disabled="batch.busy" @click="batchSelectAll">全选{{ hasFilter ? '筛选结果' : '全部' }}</button>
+      <button class="btn ghost small" :disabled="!batch.sel.length" @click="batchClear">清空</button>
+      <button class="btn danger small" :disabled="!batch.sel.length || batch.busy" @click="batchDelete">删除所选 <i>{{ batch.sel.length }}</i></button>
+      <button class="btn ghost small" @click="toggleBatch">退出</button>
+      <span class="bb-hint">批量模式下点卡片即勾选；全选按当前筛选结果，含未翻页的部分</span>
+    </div>
+
+    <div v-if="view==='grid' && movies.length" class="grid cols6">
+      <article class="card" v-for="(m,i) in movies" :key="m.id" :style="{'--delay': (i%pageSize)*30+'ms'}"
+        :class="{sel: batch.on && batchSelSet.has(m.id)}" @click="batch.on ? batchToggle(m.id) : openDetail(m)">
         <div class="poster">
           <img v-if="m.thumb || m.poster" :src="tsrc(m.thumb || m.poster)" loading="lazy" :alt="m.title">
           <div v-else class="poster-ph" :style="{background: phColor(m)}">{{ m.title.charAt(0) }}</div>
-          <button class="card-del" title="删除" @click.stop="removeMovie(m)">
+          <span v-if="batch.on" class="card-cbx" :class="{on: batchSelSet.has(m.id)}">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+          </span>
+          <button v-else class="card-del" title="删除" @click.stop="removeMovie(m)">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>
           </button>
           <div class="card-rate" v-if="m.rating>0">{{ m.rating.toFixed(1) }}</div>
@@ -651,7 +667,14 @@
             <button class="btn ghost crop-edit-btn" v-if="detail.poster" @click="openCropEditor({ movie: detail })">调整小 cover</button>
           </div>
           <div class="drawer-rows">
-            <h2>{{ detail.code || detail.title }}</h2>
+            <h2>{{ detail.code || detail.title }}<span class="dacts">
+              <button class="icon-btn edit" title="编辑" @click="openEdit(detail)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h4L19.5 8.5a2.1 2.1 0 0 0-3-3L5 17v3z"/><path d="M13.5 6.5l3 3"/></svg>
+              </button>
+              <button class="icon-btn del" title="删除" @click="removeMovie(detail)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>
+              </button>
+            </span></h2>
             <div class="dsub" v-if="detail.code">{{ detail.title }}</div>
             <div class="drow" v-if="detail.originalTitle && detail.originalTitle !== detail.title"><span class="k">原题</span><span class="v">{{ detail.originalTitle }}</span></div>
             <div class="dgrid">
@@ -707,14 +730,6 @@
         <div class="drawer-sec drawer-comment" v-if="detail.comment">
           <h4>我的点评</h4>
           <p>{{ detail.comment }}</p>
-        </div>
-        <div class="drawer-actions">
-          <button class="icon-btn edit" title="编辑" @click="openEdit(detail)">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h4L19.5 8.5a2.1 2.1 0 0 0-3-3L5 17v3z"/><path d="M13.5 6.5l3 3"/></svg>
-          </button>
-          <button class="icon-btn del" title="删除" @click="removeMovie(detail)">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>
-          </button>
         </div>
       </aside>
     </div>
