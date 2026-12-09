@@ -25,3 +25,7 @@ Desktop.ini
 gfriends-filetree.json
 
 publish-v3/
+
+# Python 缓存
+__pycache__/
+*.pyc
