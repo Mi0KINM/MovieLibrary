@@ -431,6 +431,23 @@ input, select, textarea { font-family: inherit; }
 .crop-row input.ratio { width: 84px; flex-shrink: 0; }
 .crop-row .btn { flex-shrink: 0; padding: 6px 10px; font-size: 12px; }
 .crop-add { margin-top: 2px; padding: 6px 12px; font-size: 12.5px; }
+/* 刮削后端切换（分段按钮）与 sidecar 插件区块 */
+.seg { display: inline-flex; gap: 0; border: 1px solid var(--border-soft); border-radius: 8px; overflow: hidden; }
+.seg-btn { padding: 6px 14px; font-size: 12.5px; background: var(--panel); color: var(--muted); border: 0; cursor: pointer; }
+.seg-btn + .seg-btn { border-left: 1px solid var(--border-soft); }
+.seg-btn.sel { background: var(--accent); color: #fff; font-weight: 600; }
+.cfg-plugin { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border-soft); }
+.cfg-plugin h4 { font-size: 14px; font-weight: 700; margin-bottom: 6px; }
+.plugin-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12.5px; }
+.plugin-row .btn { flex-shrink: 0; padding: 6px 10px; font-size: 12px; }
+.plugin-state { padding: 2px 9px; border-radius: 999px; font-weight: 700; font-size: 12px; }
+.plugin-state.live { background: rgba(46, 160, 67, .14); color: #1a7f37; }
+.plugin-state.idle { background: rgba(120, 128, 143, .16); color: var(--muted); }
+.plugin-meta { color: var(--muted); font-variant-numeric: tabular-nums; }
+.plugin-spacer { flex: 1; }
+.plugin-follow { display: flex; align-items: center; gap: 5px; margin-top: 8px; color: var(--muted); font-size: 12px; cursor: pointer; user-select: none; }
+.plugin-follow input { accent-color: var(--accent); cursor: pointer; }
+.plugin-log { margin-top: 8px; padding: 8px 10px; max-height: 120px; overflow: auto; background: rgba(0, 0, 0, .04); border: 1px solid var(--border-soft); border-radius: 8px; font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-all; color: var(--muted); }
 /* 裁切可视化编辑器 */
 .crop-modal { width: min(780px, 96vw); }
 .crop-ed-top { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; font-size: 13px; }

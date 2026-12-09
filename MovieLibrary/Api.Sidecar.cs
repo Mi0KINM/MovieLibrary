@@ -49,15 +49,17 @@ public static partial class Api
         return _sidecarHealthy;
     }
 
-    // 配置为 sidecar 但服务不可达时回落 amane，并发窗口内只 Warn 一次
+    // 配置为 sidecar 但服务不可达时：先尝试按插件方式拉起（EnsureSidecarRunningAsync，见 Api.Plugin.cs），
+    // 拉不起来才回落 amane，并发窗口内只 Warn 一次
     private static async Task<bool> SidecarActiveAsync(Db db)
     {
         if (BackendOf(db) != "sidecar") return false;
         if (await SidecarHealthyAsync(db)) return true;
+        if (await EnsureSidecarRunningAsync(db) is null) return true;
         if (DateTime.UtcNow - _sidecarFallbackLoggedAt > TimeSpan.FromMinutes(1))
         {
             _sidecarFallbackLoggedAt = DateTime.UtcNow;
-            Log.Warn("刮削后端配置为 sidecar，但服务不可达，本次回落 Amane");
+            Log.Warn("刮削后端配置为 sidecar，但服务不可达且自动启动失败，本次回落 Amane");
         }
         return false;
     }

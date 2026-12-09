@@ -990,7 +990,16 @@
     <div v-if="scrapeCfg.open" class="overlay" @click.self="scrapeCfg.open=false">
       <div class="modal cfg-modal">
         <h3>设置</h3>
-        <p class="imp-hint">打开 Amane 桌面应用（默认地址 http://127.0.0.1:18000）。Token 默认自动读取 Amane 本机数据目录，通常无需填写。保存时会自动测试连接。刮削时若发现 Amane 未运行，会自动启动本机的 Amane.exe 并等待就绪。Amane 已刮削过的番号会命中缓存，秒级返回。</p>
+        <div class="field">
+          <label>刮削后端</label>
+          <div class="seg">
+            <button type="button" class="seg-btn" :class="{ sel: scrapeCfg.backend==='sidecar' }" @click="scrapeCfg.backend='sidecar'">内置插件 sidecar</button>
+            <button type="button" class="seg-btn" :class="{ sel: scrapeCfg.backend==='amane' }" @click="scrapeCfg.backend='amane'">Amane 桌面应用</button>
+          </div>
+        </div>
+        <p class="imp-hint" v-if="scrapeCfg.backend==='sidecar'">刮削内核随程序目录分发，主程序按需自动拉起、退出时自动回收，不依赖 Amane 桌面应用。sidecar 不可用时本次刮削会自动回落 Amane。</p>
+        <p class="imp-hint" v-else>打开 Amane 桌面应用（默认地址 http://127.0.0.1:18000）。Token 默认自动读取 Amane 本机数据目录，通常无需填写。保存时会自动测试连接。刮削时若发现 Amane 未运行，会自动启动本机的 Amane.exe 并等待就绪。Amane 已刮削过的番号会命中缓存，秒级返回。</p>
+        <template v-if="scrapeCfg.backend==='amane'">
         <div class="field">
           <label>服务地址</label>
           <input v-model.trim="scrapeCfg.amaneBaseUrl" placeholder="http://127.0.0.1:18000" @keyup.enter="saveScrapeConfig">
@@ -1003,11 +1012,31 @@
           <label>程序路径（可选）</label>
           <input v-model.trim="scrapeCfg.amaneExe" placeholder="留空 = 自动在 Downloads / 常见安装目录探测 Amane.exe" @keyup.enter="saveScrapeConfig">
         </div>
+        </template>
         <div class="field">
           <label>批量并发数（1-8）</label>
           <input v-model.number="scrapeCfg.concurrency" type="number" min="1" max="8" step="1" @keyup.enter="saveScrapeConfig">
         </div>
-        <p class="imp-hint">并发数指同时刮削的番号条数，受 Amane 自身任务并发（默认 10）与上游站点限速约束，建议 4 起步再逐步上调；对正在排队的批次，改完并发在下一批任务开始时生效。</p>
+        <p class="imp-hint">并发数指同时刮削的番号条数，受刮削内核自身并发与上游站点限速约束，建议 4 起步再逐步上调；对正在排队的批次，改完并发在下一批任务开始时生效。</p>
+        <div class="cfg-plugin" v-if="scrapeCfg.backend==='sidecar'">
+          <h4>sidecar 插件</h4>
+          <div class="plugin-row">
+            <span class="plugin-state" :class="sidecar.running ? 'live' : 'idle'">{{ sidecar.running ? '运行中' : '未运行' }}</span>
+            <span class="plugin-meta" v-if="sidecar.version">sidecar {{ sidecar.version }} · amane {{ sidecar.amane }} · 端口 {{ sidecar.port }}<template v-if="sidecar.pid"> · pid {{ sidecar.pid }}</template></span>
+            <span class="plugin-meta" v-else-if="!sidecar.installed">未安装：缺少 {{ sidecar.dir }}\server.py</span>
+            <span class="plugin-meta" v-else-if="!sidecar.venvReady">缺运行环境：先运行 sidecar\setup.bat</span>
+            <span class="plugin-spacer"></span>
+            <button class="btn ghost" :disabled="sidecar.busy || sidecar.running || !sidecar.venvReady" @click="sidecarCtl('start')">{{ sidecar.busy ? '处理中…' : '启动' }}</button>
+            <button class="btn ghost" :disabled="sidecar.busy || !sidecar.ownedByApp"
+                    :title="sidecar.running && !sidecar.ownedByApp ? '外部启动的实例，请自行关闭' : '只回收由主程序拉起的进程'"
+                    @click="sidecarCtl('stop')">停止</button>
+            <button class="btn ghost" v-if="sidecar.ownedByApp" :disabled="sidecar.busy" title="停止后重新启动（升级 amane 内核后用它生效）" @click="sidecarRestart">重启</button>
+            <button class="btn ghost" @click="loadSidecar" title="重新探测">刷新</button>
+          </div>
+          <label class="plugin-follow"><input type="checkbox" v-model="sidecar.autoStart" @change="sidecarAutoStart"> 跟随主程序自动启动（刮削时若未运行则自动拉起，主程序退出时回收）</label>
+          <p class="imp-hint" v-if="sidecar.drift">运行中的内核是 amane {{ sidecar.runningAmane }}，目录里已是 {{ sidecar.amane }}：升级后旧进程还在跑，点“重启”生效。</p>
+          <pre class="plugin-log" v-if="sidecar.logTail">{{ sidecar.logTail }}</pre>
+        </div>
         <p class="cfg-msg" :class="scrapeCfg.ok===false ? 'err' : 'ok'" v-if="scrapeCfg.msg">{{ scrapeCfg.msg }}</p>
         <div class="modal-btns">
           <button class="btn ghost" @click="scrapeCfg.open=false">取消</button>

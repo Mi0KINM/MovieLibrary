@@ -1023,14 +1023,16 @@ public static partial class Api
             if (BackendOf(db) == "sidecar")
             {
                 var sb = SidecarBase(db);
-                var sidecarOk = await SidecarHealthyAsync(db);
+                // 切到 sidecar 时顺手按插件方式拉起，用户不必先去点“启动”
+                var startErr = await EnsureSidecarRunningAsync(db);
+                var sidecarOk = startErr is null;
                 return Results.Ok(new
                 {
                     backend = "sidecar",
                     sidecarBaseUrl = sb,
                     concurrency,
                     ok = sidecarOk,
-                    message = sidecarOk ? "sidecar 连接成功" : "sidecar 不可达，刮削将回落 Amane（请确认 sidecar 已启动）"
+                    message = sidecarOk ? "sidecar 连接成功" : startErr ?? "sidecar 不可达，刮削将回落 Amane"
                 });
             }
             try
@@ -1049,6 +1051,8 @@ public static partial class Api
                 return Results.Ok(new { amaneBaseUrl = amaneBase, concurrency, ok = false, message = "无法连接：" + RootMsg(ex) });
             }
         });
+
+        MapSidecarPlugin(app, db);
 
         app.MapGet("/api/cover-crop", () =>
         {

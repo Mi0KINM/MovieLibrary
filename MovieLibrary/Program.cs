@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.Hosting;
 
 namespace MovieLibrary;
@@ -37,24 +38,35 @@ internal static class Program
         }
         Api.RepairMissingActorAvatars(db, postersDir);
 
-        // 固定回环端口保持 origin 稳定，使主题/视图偏好在重启后仍可读取；被占用时退回随机端口
-        // ML_PORT 环境变量供 v3 等多实例部署改端口（默认 8931，现有部署行为不变）
-        var listenPort = int.TryParse(Environment.GetEnvironmentVariable("ML_PORT"), out var mp) && mp > 0 ? mp : 8931;
-        var app = Api.Build(db, postersDir, listenPort);
-        try
+        // 固定回环端口保持 origin 稳定，使主题/视图偏好在重启后仍可读取。
+        // 优先级：ML_PORT 环境变量（多实例并存用）> 设置项 listen_port > 默认 8931；
+        // 被占用时依次试 +1…+5（端口仍可预期），全占满才退回随机口。
+        var listenPort = int.TryParse(Environment.GetEnvironmentVariable("ML_PORT"), out var mp) && mp > 0
+            ? mp
+            : int.TryParse(db.GetSetting("listen_port", ""), out var sp) && sp > 0 ? sp : 8931;
+        WebApplication? app = null;
+        foreach (var candidate in Enumerable.Range(0, 6).Select(i => listenPort + i).Append(0))
         {
-            app.Start();
+            try
+            {
+                app = Api.Build(db, postersDir, candidate);
+                app.Start();
+                break;
+            }
+            catch
+            {
+                try { app?.StopAsync().GetAwaiter().GetResult(); } catch { }
+                try { (app as IDisposable)?.Dispose(); } catch { }
+                app = null;
+            }
         }
-        catch
-        {
-            app = Api.Build(db, postersDir, 0);
-            app.Start();
-        }
+        if (app is null) throw new InvalidOperationException("无法绑定任何回环端口");
         var url = app.Urls.First();
 
         Application.Run(new MainForm(url, dataDir));
 
         app.StopAsync().GetAwaiter().GetResult();
+        Api.StopOwnedSidecar();
         GC.KeepAlive(mutex);
     }
 }

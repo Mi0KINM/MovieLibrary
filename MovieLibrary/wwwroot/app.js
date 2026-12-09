@@ -99,7 +99,8 @@ const app = createApp({
       },
       tagInput: '', saving: false,
       scrape: { code: '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [] },
-      scrapeCfg: { open: false, amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', concurrency: 4, busy: false, ok: null, msg: '' },
+      scrapeCfg: { open: false, amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', concurrency: 4, backend: 'sidecar', busy: false, ok: null, msg: '' },
+      sidecar: { installed: false, venvReady: false, running: false, ownedByApp: false, pid: null, version: '', amane: '', runningVersion: '', runningAmane: '', drift: false, port: 0, baseUrl: '', dir: '', logTail: '', autoStart: true, busy: false },
       cropCfg: { rules: [], busy: false, ok: null, msg: '' },
       cropEd: { open: false, scope: 'movie', movieId: 0, code: '', prefix: '', samples: [], sampleIdx: 0, x0: 0.54, x1: 1, imgW: 0, imgH: 0, busy: false, ok: null, msg: '' },
       thumbVer: loadThumbVer(),
@@ -1448,14 +1449,16 @@ const app = createApp({
       this.scrape = { code: code || '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [] };
     },
     async openScrapeConfig() {
-      this.scrapeCfg = { open: true, amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', concurrency: 4, busy: false, ok: null, msg: '' };
+      this.scrapeCfg = { open: true, amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', concurrency: 4, backend: 'sidecar', busy: false, ok: null, msg: '' };
       try {
         const r = await api('/api/scrape/config');
         this.scrapeCfg.amaneBaseUrl = r.amaneBaseUrl || 'http://127.0.0.1:18000';
         this.scrapeCfg.amaneToken = r.amaneToken || '';
         this.scrapeCfg.amaneExe = r.amaneExe || '';
         this.scrapeCfg.concurrency = r.concurrency || 4;
+        if (r.backend === 'amane' || r.backend === 'sidecar') this.scrapeCfg.backend = r.backend;
       } catch (e) { this.scrapeCfg.msg = e.message; this.scrapeCfg.ok = false; }
+      this.loadSidecar();
       this.cropCfg = { rules: [], busy: false, ok: null, msg: '' };
       try {
         const c = await api('/api/cover-crop');
@@ -1697,11 +1700,12 @@ const app = createApp({
       this.scrapeCfg.busy = true;
       this.scrapeCfg.msg = '';
       try {
-        const r = await api('/api/scrape/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ amaneBaseUrl: this.scrapeCfg.amaneBaseUrl, amaneToken: this.scrapeCfg.amaneToken, amaneExe: this.scrapeCfg.amaneExe, concurrency: Number(this.scrapeCfg.concurrency) || 4 }) });
+        const r = await api('/api/scrape/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ backend: this.scrapeCfg.backend, amaneBaseUrl: this.scrapeCfg.amaneBaseUrl, amaneToken: this.scrapeCfg.amaneToken, amaneExe: this.scrapeCfg.amaneExe, concurrency: Number(this.scrapeCfg.concurrency) || 4 }) });
         this.scrapeCfg.ok = r.ok;
         this.scrapeCfg.msg = r.message;
-        this.scrapeCfg.amaneBaseUrl = r.amaneBaseUrl;
+        if (r.amaneBaseUrl) this.scrapeCfg.amaneBaseUrl = r.amaneBaseUrl;
         this.scrapeCfg.concurrency = r.concurrency;
+        await this.loadSidecar();
         if (r.ok) setTimeout(() => { this.scrapeCfg.open = false; }, 700);
       } catch (e) {
         this.scrapeCfg.ok = false;
@@ -1709,6 +1713,50 @@ const app = createApp({
       } finally {
         this.scrapeCfg.busy = false;
       }
+    },
+    // sidecar 插件状态：GET 只探测不拉起，启停走 POST
+    async loadSidecar() {
+      try {
+        const s = await api('/api/plugin/sidecar');
+        this.sidecar = Object.assign({}, this.sidecar, s, { busy: false });
+      } catch (e) { /* 面板未打开或后端异常时静默 */ }
+    },
+    async sidecarCtl(action) {
+      if (this.sidecar.busy) return;
+      this.sidecar.busy = true;
+      try {
+        const r = await api('/api/plugin/sidecar/' + action, { method: 'POST' });
+        if (r.data) this.sidecar = Object.assign({}, this.sidecar, r.data, { busy: false });
+        this.scrapeCfg.ok = r.ok;
+        this.scrapeCfg.msg = r.message;
+      } catch (e) {
+        this.scrapeCfg.ok = false;
+        this.scrapeCfg.msg = e.message;
+      } finally {
+        this.sidecar.busy = false;
+      }
+    },
+    // 升级 amane 内核后旧进程还在跑：先停再启，让新内核生效
+    async sidecarRestart() {
+      if (this.sidecar.busy) return;
+      this.sidecar.busy = true;
+      try {
+        await api('/api/plugin/sidecar/stop', { method: 'POST' });
+        const r = await api('/api/plugin/sidecar/start', { method: 'POST' });
+        if (r.data) this.sidecar = Object.assign({}, this.sidecar, r.data, { busy: false });
+        this.scrapeCfg.ok = r.ok;
+        this.scrapeCfg.msg = r.message;
+      } catch (e) {
+        this.scrapeCfg.ok = false;
+        this.scrapeCfg.msg = e.message;
+      } finally {
+        this.sidecar.busy = false;
+      }
+    },
+    async sidecarAutoStart() {
+      try {
+        await api('/api/plugin/sidecar/autostart', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enable: !!this.sidecar.autoStart }) });
+      } catch (e) { this.scrapeCfg.msg = e.message; }
     },
     async loadJobs() {
       try {

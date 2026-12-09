@@ -1,6 +1,11 @@
 {
   "version": "3.0.0-alpha.1",
-  "amane": "0.29.0",
-  "api": ["/v1/health", "/v1/metadata", "/v1/actor", "/v1/image"],
-  "notes": "sidecar 独立版本; 后续自动更新机制以本文件 version 为准, 接口保持 /v1 稳定"
+  "amane": "0.33.0",
+  "api": [
+    "/v1/health",
+    "/v1/metadata",
+    "/v1/actor",
+    "/v1/image"
+  ],
+  "notes": "sidecar 独立版本; amane 内核版本由 update-amane.sh 写入(实例内的 version.json 才是运行事实源)"
 }

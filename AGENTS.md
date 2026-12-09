@@ -7,7 +7,8 @@
 - .NET 10 WinForms + WebView2 外壳；内嵌 Kestrel 监听 `127.0.0.1:8931`，前端全部走本机 HTTP。
 - SQLite（Microsoft.Data.Sqlite，WAL）。数据目录按 `Environment.ProcessPath` 定位到 exe 所在目录（所以不能用 `dotnet MovieLibrary.dll` 方式运行，会解析到 dotnet 安装目录）。
 - 前端：Vue 3 全局构建（无打包器）+ 原生 CSS。`wwwroot/` 是 EmbeddedResource，打进 MovieLibrary.dll 由 EmbeddedFileProvider 提供——磁盘上没有 wwwroot 也能跑，改前端必须重新 build。
-- 仓库根同级目录：`Amane-v0.29.0-windows-x64/`（刮削后端，端口 18000）、`amane-src/`（调研源码）。均被 .gitignore 排除，不入库但运行需要。
+- 刮削有两条可切换后端（settings `scrape_backend`，默认 `sidecar`）：内置 sidecar 插件（`<实例>/sidecar/`，端口 18999，主程序按需拉起、退出回收）与 Amane 桌面应用（端口 18000）。sidecar 不可达且拉起失败时本次刮削自动回落 Amane。
+- 仓库根同级目录：`Amane-v0.29.0-windows-x64/`（Amane 后端，端口 18000）、`amane-src/`（调研源码）。均被 .gitignore 排除，不入库但运行需要。
 
 ## 核心文件（MovieLibrary/ 下）
 - `Api.cs`：全部 HTTP 端点、刮削任务、缩略图生成（MakeThumbnail）。改后端基本只动这一个文件。
@@ -21,6 +22,7 @@
 - `publish-v2/`：**用户真实库**（movies.db + posters/）。操作前先探活回读 API——用户可能正并行使用；区分用户数据与测试数据，破坏性 UI 测试前先回读确认。
 - `publish-dev/`：演示库，可随意折腾。
 - 两实例共用端口 8931，**同时只能跑一个**。
+- `publish-v3/` 已于 2026-12-10 退役删除（sidecar 转正到 v2）；其 movies.db 存在 `MovieLibrary/backups/2026-12-09-publish-v3/`。
 - 数据库改动落库靠启动迁移（Db.cs 构造函数内），无独立迁移工具。
 
 ## 构建部署
@@ -29,8 +31,20 @@ cd MovieLibrary
 ./build.sh > "$TEMP/ml-build.log" 2>&1; tail -6 "$TEMP/ml-build.log"
 ```
 - 必须重定向到文件再 tail，直接输出会被截断。
-- build.sh 行为：taskkill 现有实例 → `dotnet publish -c Release -r win-x64 --self-contained false` → 拷贝 dll/exe/json 到 publish-dev 与 publish-v2 → sha256 三处一致性校验 → `--dev` 参数时重启 dev 并探活。
+- build.sh 行为：taskkill 现有实例 → `dotnet publish -c Release -r win-x64 --self-contained false` → 拷贝 dll/exe/json 到 publish-dev 与 publish-v2，并同步 sidecar 源码（`scrape_core.py`/`server.py`/`requirements.txt`/`check_api.py`/`update-amane.sh`/bat；不碰实例自己的 `.venv`、`amane/`、`amane-lock.json`，`version.json` 仅在实例缺失时铺模板）→ sha256 三处一致性校验 → `--dev` 参数时重启 dev 并探活。
 - **框架依赖版多文件部署是强制的**：火绒安全会拦截单文件 exe 的运行时解包（CreateDirectory Error 5）。单文件 bundle 版已删除（2026-12-08），不要再生成或使用。
+
+## sidecar 刮削插件（免 bat）
+- 直接双击 `MovieLibrary.exe` 即可：需要刮削时 `Api.Plugin.cs::EnsureSidecarRunningAsync` 探活 `/v1/health`，已在跑就认领（绝不 taskkill 别人的 python），否则用 `<实例>/sidecar/.venv/Scripts/python.exe server.py` 拉起（注入 `SIDECAR_PORT` 与 `SIDECAR_LOG`、清空代理变量），1 秒间隔轮询就绪、上限 90 秒（实测约 6 秒）；只回收本进程拉起的子进程。
+- 端点：`GET /api/plugin/sidecar`（状态/版本/端口/pid/日志尾/版本漂移）、`POST .../start`、`POST .../stop`、`PUT .../autostart`（settings `sidecar_autostart`，默认开）。设置面板“刮削后端”分段按钮 + 插件区块（启停/重启/跟随主程序）。
+- 版本漂移：运行中进程 `/v1/health` 回显的 amane 版本与目录内 `version.json` 不一致（升级内核后旧进程没重启）→ 状态里 `drift=true`，面板给“重启”按钮，5 分钟内只 Warn 一次。
+- 子进程入 Windows Job Object（`KILL_ON_JOB_CLOSE`）：主程序被 `taskkill /F` 或崩溃时，sidecar 整棵树（含 venv stub 转发出的真实解释器）一起回收，不会留下占着 18999 却不再应答的僵尸。
+- 日志不走管道：`SIDECAR_LOG` 让 sidecar 自己追加写 `<实例>/sidecar/sidecar.log`（server.py 内限制 512KB），主程序按需读尾部 12 行进状态接口。父进程消失导致管道读端关闭、请求线程写日志卡死——这是僵尸的成因，别再改回重定向。
+- 启动前先 `ReclaimStaleListener`：查端口占用者（PowerShell CIM 取 pid + 命令行），命令行或可执行文件路径落在本实例 `sidecar/` 下才回收，别的程序占端口只报错不乱杀。
+- 首次部署实例需 `sidecar/setup.bat`（`py -3.15 -m venv .venv` + `pip install -r requirements.txt`），再 `bash update-amane.sh <version>` 装内核。
+- amane 内核升级流程（规范化，勿手改）：`cd <实例>/sidecar && bash update-amane.sh 0.33.0`——下载 tag 包校验 sha256 → 只留 `src/`+`pyproject.toml`+`CHANGELOG.md` 的精简树（约 7M，完整上游 21M）→ 打印依赖差异（不自动改 requirements.txt）→ 整目录替换 → venv 安装 → `check_api.py` 契约冒烟（21 硬 + 3 软）→ 写 `amane-lock.json` 与 `version.json`；硬契约不过自动回滚。对上游坚持零修改源码，升级只换整目录。
+- 契约自检 `check_api.py`：字段闭包用 `_field_names()` 兼容 pydantic / dataclass（`AggregatedMetadata` 两个版本都是 dataclass）。新增依赖只加进 `requirements.txt` 并写清导入链原因（如 0.33.0 起 `aggregate/engine.py` → `db.facet_rules` → `db/__init__` → `db.engine` → `sqlite_migrate` → `alembic`）。
+- 已知上游行为：0.29.0 的 DMM 爬虫把 `deliveryStartDate`（UTC 瞬时值）当日历日直取，JST 午夜会少一天；0.33.0 用 `_dmm_release_date()` 转 JST 修复。影片演员的括号别名上游只在 minnano 与 db 层剥离，sidecar 绕过 db 层，故在 `scrape_core._actor_dict` / `scrape_actor` 出口用 `amane.parsing.split_actor_aliases` 自行剥离（规范名进 `name`，别名进 `aliases`）。
 
 ## 环境坑（本机实测）
 - curl 必须 `--noproxy '*'`，否则被环境代理拦截报 exit 7。

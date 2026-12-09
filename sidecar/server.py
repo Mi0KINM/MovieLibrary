@@ -7,7 +7,7 @@
   GET  /v1/image?url=...[&referer=]  图片代理 (自动注入防盗链 Referer)
 
 标准库 ThreadingHTTPServer, 每请求独立事件循环与会话; 无 FastAPI/uvicorn 依赖.
-env: SIDECAR_PORT(默认 18999) SIDECAR_PROXY(可选上游代理).
+env: SIDECAR_PORT(默认 18999) SIDECAR_PROXY(可选上游代理) SIDECAR_LOG(可选, 日志改写入该文件).
 """
 from __future__ import annotations
 
@@ -25,6 +25,20 @@ from scrape_core import fetch_image, scrape_actor, scrape_code  # noqa: E402
 
 PORT = int(os.environ.get("SIDECAR_PORT", "18999"))
 PROXY = os.environ.get("SIDECAR_PROXY") or None
+LOG_PATH = os.environ.get("SIDECAR_LOG") or None
+
+if LOG_PATH:
+    # 由主程序拉起时不能用管道收日志：父进程被强杀后管道读端消失，请求线程写日志即挂死，
+    # 端口还被占着却不再应答（表现为“启动了但探活永远失败”）。改成自己追加写文件。
+    try:
+        _p = Path(LOG_PATH)
+        if _p.exists() and _p.stat().st_size > 512 * 1024:
+            _p.unlink()
+        _logf = open(_p, "a", buffering=1, encoding="utf-8", errors="replace")
+        sys.stdout = _logf
+        sys.stderr = _logf
+    except OSError:
+        pass
 
 
 def load_version() -> dict:

@@ -1,5 +1,14 @@
 # 更新日志
 
+## 2026-12-09（sidecar 转正）
+- sidecar 内置插件化：主程序按需自动拉起/回收 sidecar（`Api.Plugin.cs`，`/api/plugin/sidecar` 状态/启停/跟随主程序），免 bat 直接运行 exe；只回收自己拉起的进程。
+- 设置面板新增“刮削后端”分段切换（sidecar / Amane）与 sidecar 插件区块（状态、版本、端口、pid、启停/重启、日志尾、版本漂移提示）。
+- publish-v2 转正为 sidecar 正式版（重建 venv + amane 0.33.0，21 硬 3 软契约全通过）；publish-v3 验证完毕退役，其库已存进当日备份快照；publish-dev 仍为脱敏开发板。
+- amane 内核升级流程规范化：`sidecar/update-amane.sh <version>`（sha256 校验、精简树、依赖差异报告、整目录替换、契约冒烟、失败自动回滚、写 amane-lock.json/version.json）+ `sidecar/check_api.py` 导入契约自检。
+- 修复刮削日期少一天：升级 amane 0.29.0 → 0.33.0（DMM `deliveryStartDate` 由 UTC 瞬时值改按 JST 取日），SNOS-054/059/063 与 Amane 应用库逐一对齐。
+- 修复影片演员名带括号别名：`scrape_core` 出口用上游 `split_actor_aliases` 剥离，规范名入 cast，别名保留在 `aliases`。
+- 端口解析改为 `ML_PORT` > 设置 `listen_port` > 8931，占用时依次试 +1…+5 再退随机口；build.sh 收窄到 dev/v2 并同步 sidecar 源码。
+- 修复 sidecar 变僵尸：主程序被强杀后遗留的 python 仍占着 18999 却不再应答（venv 的 python.exe 只是转发 stub，真实解释器是其子进程；父进程没了以后写日志的管道断掉，请求线程卡死，Windows 的 SO_REUSEADDR 又让新进程“绑上”同一端口收不到连接）。现在子进程入 Job Object 随主程序一起回收，日志改由 sidecar 自己写文件（SIDECAR_LOG），启动前按归属回收占端口的遗留进程。
 ## 2026-12-09
 
 ### 新增

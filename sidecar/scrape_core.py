@@ -22,7 +22,7 @@ from amane.crawlers.factory import CrawlerFactory  # noqa: E402
 from amane.crawlers.http import HttpClient  # noqa: E402
 from amane.crawlers.models import SearchQuery  # noqa: E402
 from amane.net.http import RateLimiters, WebClient  # noqa: E402
-from amane.parsing import ContentType  # noqa: E402
+from amane.parsing import ContentType, split_actor_aliases  # noqa: E402
 
 # 图片防盗链 Referer 表: sidecar /v1/image 代理按宿主注入, 客户端无感知
 HOST_REFERERS: dict[str, str] = {
@@ -93,8 +93,19 @@ def route_for_code(code: str) -> list[str]:
 
 
 def _actor_dict(a: Any) -> dict:
+    """影片演员 → dict; 名字里的括号别名剥到 aliases.
+
+    上游只在 minnano 演员爬虫与 db 层调用 split_actor_aliases, 影片演员链路
+    (javdb/javbus 等) 会把 "小日向みゆう（清原みゆう）" 整串塞进 name; sidecar
+    绕过 db 层, 所以在出口统一剥一次, 否则 C# 侧存库的 cast 就带括号.
+    """
     gender = getattr(a, "gender", None)
-    return {"name": a.name, "gender": getattr(gender, "value", str(gender or "unknown"))}
+    canonical, aliases = split_actor_aliases(a.name or "")
+    return {
+        "name": canonical or (a.name or ""),
+        "gender": getattr(gender, "value", str(gender or "unknown")),
+        "aliases": list(aliases),
+    }
 
 
 def metadata_to_dict(md: Any, number: str) -> dict:
@@ -168,6 +179,10 @@ ACTOR_SCALAR_FIELDS = ("name", "gender", "birthday", "birthplace", "height", "bu
 
 
 async def scrape_actor(name: str, proxy: str | None = None, sites: list[str] | None = None) -> dict:
+    # 入参可能整串带括号别名（前端从 cast 直接跳过来）：先剥成规范名再去各站查，
+    # 否则站点按整串匹配一律落空；剥下来的别名并入结果 aliases 不丢信息
+    query_name, name_aliases = split_actor_aliases(name or "")
+    query_name = query_name or (name or "")
     http, web = build_http(proxy)
     try:
         factory = CrawlerFactory(http)
@@ -181,7 +196,7 @@ async def scrape_actor(name: str, proxy: str | None = None, sites: list[str] | N
                 continue
             t0 = time.perf_counter()
             try:
-                meta = await c.fetch(name)
+                meta = await c.fetch(query_name)
                 ms = round((time.perf_counter() - t0) * 1000)
                 if meta is None:
                     report[s] = {"status": "empty", "ms": ms}
@@ -204,7 +219,7 @@ async def scrape_actor(name: str, proxy: str | None = None, sites: list[str] | N
                     continue
                 if f not in merged or merged[f] in (None, "", [], {}):
                     merged[f] = v
-        aliases: list[str] = []
+        aliases: list[str] = [a for a in name_aliases if a]
         images: list[str] = []
         provider_ids: dict[str, str] = {}
         source_urls: dict[str, str] = {}
@@ -226,8 +241,16 @@ async def scrape_actor(name: str, proxy: str | None = None, sites: list[str] | N
                 source_urls[s] = m["source_url"]
         if isinstance(merged.get("gender"), dict):
             merged["gender"] = merged["gender"].get("value")
+        # 站点回传的 name 也可能自带括号别名（minnano 已在爬虫内剥过, 其余站点没有）
+        if merged.get("name"):
+            site_name, site_aliases = split_actor_aliases(str(merged["name"]))
+            merged["name"] = site_name or merged["name"]
+            for a in site_aliases:
+                if a and a not in aliases:
+                    aliases.append(a)
         merged.update(aliases=aliases, image_urls=images, provider_ids=provider_ids, source_urls=source_urls)
-        return {"found": bool(metas), "name": name, "actor": merged, "per_site": report}
+        return {"found": bool(metas), "name": merged.get("name") or query_name,
+                "actor": merged, "per_site": report}
     finally:
         await web.close()
 
