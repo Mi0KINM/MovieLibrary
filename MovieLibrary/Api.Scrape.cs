@@ -69,7 +69,13 @@ public static partial class Api
         string Director = "", string Cast = "", string Company = "", string Series = "",
         string OriginalTitle = "", string Label = "", string Source = "", string ReleaseDate = "",
         int? Duration = null, string Review = "", string[]? Tags = null, string CoverDataUrl = "",
-        string[]? SampleUrls = null, string SourceUrl = "");
+        string[]? SampleUrls = null, string SourceUrl = "")
+    {
+        // 溯源与失败分类：不进位置构造器，避免动既有失败路径的调用点
+        public string FieldSources { get; init; } = "{}";
+        public string ScrapeReport { get; init; } = "{}";
+        public string ErrorKind { get; init; } = "";
+    }
 
     private record ScrapeAutoInput(string? Code);
 
@@ -77,13 +83,13 @@ public static partial class Api
 
     private record ScrapeJobsClearInput(string? Status);
 
-    private sealed record ScrapeAutoResult(bool Ok, string Code, string Title, string Message, int Samples, int Covers, bool Updated, int MovieId);
+    private sealed record ScrapeAutoResult(bool Ok, string Code, string Title, string Message, int Samples, int Covers, bool Updated, int MovieId, string ErrorKind = "");
 
     private static async Task<ScrapeAutoResult> ScrapeAutoAsync(Db db, string q, CancellationToken tok = default)
     {
         if (q.Length < 2) return new ScrapeAutoResult(false, q, "", "番号无效", 0, 0, false, -1);
         var lk = await LookupAsync(db, q, tok);
-        if (!lk.Found) return new ScrapeAutoResult(false, q, "", lk.Message, 0, 0, false, -1);
+        if (!lk.Found) return new ScrapeAutoResult(false, q, "", lk.Message, 0, 0, false, -1, lk.ErrorKind);
         tok.ThrowIfCancellationRequested();
         try
         {
@@ -143,6 +149,16 @@ public static partial class Api
                 updated = true;
             }
             if (id < 0) return new ScrapeAutoResult(false, q, lk.Title, "入库失败", 0, 0, false, -1);
+            // 刮削溯源：把字段来源映射与各站抓取报告落到 movies 行（列不进列表 DTO，避免 14000 级别下列表膨胀）
+            if (lk.FieldSources.Length > 2 || lk.ScrapeReport.Length > 2)
+            {
+                using var srcCmd = conn.CreateCommand();
+                srcCmd.CommandText = "UPDATE movies SET field_sources=$fs, scrape_report=$sr WHERE id=$id";
+                srcCmd.Parameters.AddWithValue("$fs", lk.FieldSources);
+                srcCmd.Parameters.AddWithValue("$sr", lk.ScrapeReport);
+                srcCmd.Parameters.AddWithValue("$id", id);
+                srcCmd.ExecuteNonQuery();
+            }
             var covers = 0;
             if (lk.CoverDataUrl.Length > 0 && oldPoster.Length == 0)
             {
@@ -288,11 +304,12 @@ public static partial class Api
         return cmd.ExecuteNonQuery() > 0;
     }
 
-    // 失败列「全部恢复」：与单条 retry 同一套字段重置，fail 与 cancelled 一起回队列
+    // 失败列「全部恢复」：与单条 retry 同一套字段重置，fail 与 cancelled 一起回队列；
+    // error_kind='not_found'（番号在各站确实查无）不重试，避免每天重刮一批注定落空的死号
     internal static int RequeueFailedJobs(SqliteConnection conn)
     {
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE scrape_jobs SET status='queued', covers=0, stills=0, message='', finished_at='' WHERE status IN('fail','cancelled')";
+        cmd.CommandText = "UPDATE scrape_jobs SET status='queued', covers=0, stills=0, message='', error_kind='', finished_at='' WHERE status IN('fail','cancelled') AND error_kind <> 'not_found'";
         return cmd.ExecuteNonQuery();
     }
 
@@ -340,7 +357,7 @@ public static partial class Api
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             UPDATE scrape_jobs SET status=$s, covers=$c, stills=$st, title=$t, message=$m,
-                updated=$u, movie_id=$mid, finished_at=datetime('now','localtime') WHERE id=$id AND status='running'
+                updated=$u, movie_id=$mid, error_kind=$ek, finished_at=datetime('now','localtime') WHERE id=$id AND status='running'
             """;
         cmd.Parameters.AddWithValue("$s", res.Ok ? "done" : "fail");
         cmd.Parameters.AddWithValue("$c", res.Covers);
@@ -349,6 +366,8 @@ public static partial class Api
         cmd.Parameters.AddWithValue("$m", res.Message);
         cmd.Parameters.AddWithValue("$u", res.Updated ? 1 : 0);
         cmd.Parameters.AddWithValue("$mid", res.MovieId < 0 ? DBNull.Value : res.MovieId);
+        // 成功无错误类别；失败时若未细分（如非 sidecar 路径或异常）归为 unknown，仍可被"全部恢复"重试
+        cmd.Parameters.AddWithValue("$ek", res.Ok ? "" : (res.ErrorKind.Length > 0 ? res.ErrorKind : "unknown"));
         cmd.Parameters.AddWithValue("$id", id);
         await cmd.ExecuteNonQueryAsync();
     }
@@ -370,7 +389,7 @@ public static partial class Api
         using (var cmd = conn.CreateCommand())
         {
             cmd.CommandText = """
-                SELECT id, code, status, covers, stills, title, message, updated, movie_id, created_at, finished_at
+                SELECT id, code, status, covers, stills, title, message, updated, movie_id, created_at, finished_at, error_kind
                 FROM scrape_jobs
                 ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'hold' THEN 2 WHEN 'fail' THEN 3 WHEN 'cancelled' THEN 4 ELSE 5 END, id DESC
                 LIMIT $lim
@@ -390,7 +409,8 @@ public static partial class Api
                     updated = r.GetInt32(7) == 1,
                     movieId = r.IsDBNull(8) ? (int?)null : r.GetInt32(8),
                     createdAt = r.GetString(9),
-                    finishedAt = r.GetString(10)
+                    finishedAt = r.GetString(10),
+                    errorKind = r.IsDBNull(11) ? "" : r.GetString(11)
                 });
         }
         var running = counts.GetValueOrDefault("running");

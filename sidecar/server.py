@@ -28,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from scrape_core import (  # noqa: E402
     DEFAULT_RATE,
+    FIELD_PREFER,
     HTTP_RETRIES,
     HTTP_TIMEOUT,
     SITE_TIMEOUT,
@@ -74,14 +75,27 @@ FEATURES = {
     "rate_per_host": DEFAULT_RATE,
     "http_timeout": HTTP_TIMEOUT,
     "http_retries": HTTP_RETRIES,
-    # 尚未实现(见 amane-scrape-source-switching-report.md 的 S3/S5/S6/S7)
-    "field_priority": False,
-    "field_blacklist": False,
+    "field_priority": True,
+    "field_blacklist": True,
+    "field_prefer_default": {k: list(v) for k, v in FIELD_PREFER.items()},
+    # 尚未实现(见 amane-scrape-source-switching-report.md 的 S5/S6/S7)
     "reaggregate": False,
     "merge": False,
     "cancel": False,
     "actor_two_phase": False,
 }
+
+
+def _json_obj_param(vals) -> dict | None:
+    """把 GET query 里 JSON 编码的 {字段:[站点]} 参数解析成 dict; 缺失或非法 JSON 返回 None."""
+    raw = (vals or [""])[0].strip()
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    return obj if isinstance(obj, dict) else None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -139,7 +153,10 @@ class Handler(BaseHTTPRequestHandler):
                         return
                     sites = [s for s in ((q.get("sites") or [""])[0]).split(",") if s.strip()] or None
                     ctype = (q.get("content_type") or [""])[0].strip() or None
-                    res = asyncio.run(scrape_code(code, proxy=PROXY, sites=sites, content_type=ctype))
+                    fprio = _json_obj_param(q.get("field_priority"))
+                    fblack = _json_obj_param(q.get("field_blacklist"))
+                    res = asyncio.run(scrape_code(code, proxy=PROXY, sites=sites, content_type=ctype,
+                                                  field_priority=fprio, field_blacklist=fblack))
                 else:
                     name = (q.get("name") or [""])[0].strip()
                     if not name:
@@ -167,8 +184,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
             sites = body.get("sites") or None
             ctype = body.get("content_type") or None
+            fprio = body.get("field_priority") if isinstance(body.get("field_priority"), dict) else None
+            fblack = body.get("field_blacklist") if isinstance(body.get("field_blacklist"), dict) else None
             self._send_json(200, asyncio.run(scrape_code(code, proxy=PROXY, sites=sites,
-                                                         content_type=ctype)))
+                                                         content_type=ctype, field_priority=fprio,
+                                                         field_blacklist=fblack)))
         except Exception as exc:  # noqa: BLE001
             self._send_json(500, {"error": f"{type(exc).__name__}: {str(exc)[:300]}"})
 

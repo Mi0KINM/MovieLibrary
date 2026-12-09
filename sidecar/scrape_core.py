@@ -42,6 +42,15 @@ SITE_TIMEOUT = float(os.environ.get("SIDECAR_SITE_TIMEOUT", "25"))
 HTTP_TIMEOUT = float(os.environ.get("SIDECAR_HTTP_TIMEOUT", "20"))
 HTTP_RETRIES = int(os.environ.get("SIDECAR_HTTP_RETRIES", "1"))
 
+# 字段级来源钉死(零额外请求): compile_priority(route, prefer) 把 prefer∩route 的站前置到该字段链首,
+# _resolve_scalars 取链上第一个非空值 —— 于是发行日恒取 dmm(缺则 official, 再缺 javdb), 不再随
+# 各站返回快慢在 dmm/javdb 间漂移. 键用 MetadataField 的字符串值(StrEnum 与其值同哈希, 与 amane 内部
+# field_priority 查找互通); 只对确有多源不一致风险的字段钉, 其余字段仍走 route 默认序.
+# 可被请求级 field_priority 覆盖(逐字段替换), field_blacklist 从链上剔除站点(exclude 优先于 prefer).
+FIELD_PREFER: dict[str, list[str]] = {
+    "release": ["dmm", "official", "javdb"],
+}
+
 # 图片防盗链 Referer 表: sidecar /v1/image 代理按宿主注入, 客户端无感知
 HOST_REFERERS: dict[str, str] = {
     "javbus.com": "https://www.javbus.com/",
@@ -290,8 +299,35 @@ def metadata_to_dict(md: Any, number: str) -> dict:
     }
 
 
+def _norm_field_map(raw: dict | None) -> dict[str, list[str]]:
+    """把请求传来的 {字段: [站点,...]} 规范成 {str: list[str]}, 丢弃非法项(键非字符串/值非站点列表)."""
+    out: dict[str, list[str]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k:
+            continue
+        if isinstance(v, str):
+            v = [v]
+        if not isinstance(v, (list, tuple)):
+            continue
+        sites = [str(s).strip() for s in v if str(s).strip()]
+        if sites:
+            out[k] = sites
+    return out
+
+
+def _merge_prefer(override: dict | None) -> dict[str, list[str]]:
+    """FIELD_PREFER(默认钉死) 叠加请求级 field_priority: 同字段以请求为准(逐字段整体替换)."""
+    merged = {k: list(v) for k, v in FIELD_PREFER.items()}
+    merged.update(_norm_field_map(override))
+    return merged
+
+
 async def scrape_code(code: str, proxy: str | None = None, sites: list[str] | None = None,
-                      content_type: str | None = None) -> dict:
+                      content_type: str | None = None,
+                      field_priority: dict | None = None,
+                      field_blacklist: dict | None = None) -> dict:
     http, web = build_http(proxy)
     try:
         factory = CrawlerFactory(http)
@@ -321,7 +357,10 @@ async def scrape_code(code: str, proxy: str | None = None, sites: list[str] | No
             crawlers[name] = TimedCrawler(name, c, report, idx)
             if _needs_partial(c):
                 deferred.add(name)
-        priority = compile_priority(route, {})
+        # prefer = 钉死的默认(FIELD_PREFER) 叠加请求级逐字段覆盖; exclude 从链上剔除(exclude 胜过 prefer)
+        prefer = _merge_prefer(field_priority)
+        exclude = _norm_field_map(field_blacklist)
+        priority = compile_priority(route, prefer, exclude)
         t0 = time.perf_counter()
         result = await aggregate(SearchQuery(number=code), crawlers, priority,
                                  deferred_sites=frozenset(deferred))
@@ -340,6 +379,8 @@ async def scrape_code(code: str, proxy: str | None = None, sites: list[str] | No
             "route": route,
             "default_route": default_route,
             "deferred_sites": sorted(deferred),
+            "field_priority": {k: list(v) for k, v in prefer.items()},
+            "field_blacklist": {k: list(v) for k, v in exclude.items()},
             "total_ms": total_ms,
             "metadata": md,
             "sites_queried": list(result.sites_queried),

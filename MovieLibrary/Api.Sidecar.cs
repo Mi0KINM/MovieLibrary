@@ -88,8 +88,12 @@ public static partial class Api
         if (int.TryParse(ExtractNumber(GetStr(meta, "runtime") ?? ""), out var di) && di > 0) duration = di;
         var originalTitle = title.Any(c => c >= 0x3040 && c <= 0x30FF) ? title : "";
         var source = "";
+        var fieldSourcesJson = "{}";
         if (meta.TryGetProperty("field_sources", out var fs) && fs.ValueKind == JsonValueKind.Object)
+        {
             source = GetStr(fs, "title") ?? "";
+            fieldSourcesJson = fs.GetRawText();
+        }
         if (source.Length == 0) source = "amane";
         var sourceUrl = "";
         if (meta.TryGetProperty("source_urls", out var su))
@@ -132,7 +136,8 @@ public static partial class Api
             Tags: AmaneStrings(meta, "tags"),
             CoverDataUrl: coverDataUrl,
             SampleUrls: sampleUrls,
-            SourceUrl: sourceUrl);
+            SourceUrl: sourceUrl)
+        { FieldSources = fieldSourcesJson };
     }
 
     private static async Task<ScrapeLookupResult> SidecarLookupAsync(Db db, string q, CancellationToken tok = default)
@@ -142,7 +147,7 @@ public static partial class Api
         try
         {
             using var resp = await SidecarHttp.GetAsync($"{baseU}/v1/metadata?code={Uri.EscapeDataString(q)}", tok);
-            if (!resp.IsSuccessStatusCode) return new ScrapeLookupResult(false, $"sidecar 返回 {(int)resp.StatusCode}");
+            if (!resp.IsSuccessStatusCode) return new ScrapeLookupResult(false, $"sidecar 返回 {(int)resp.StatusCode}") { ErrorKind = "network" };
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
             root = doc.RootElement.Clone();
         }
@@ -150,10 +155,11 @@ public static partial class Api
         catch (Exception ex)
         {
             _sidecarCheckedAt = DateTime.MinValue;
-            return new ScrapeLookupResult(false, "无法连接 sidecar：" + RootMsg(ex));
+            return new ScrapeLookupResult(false, "无法连接 sidecar：" + RootMsg(ex)) { ErrorKind = "network" };
         }
         if (!root.TryGetProperty("metadata", out var meta) || meta.ValueKind != JsonValueKind.Object)
-            return new ScrapeLookupResult(false, "sidecar 未返回元数据");
+            return new ScrapeLookupResult(false, "sidecar 未返回元数据") { ErrorKind = "unknown" };
+        var report = BuildScrapeReport(root);
         var title = GetStr(meta, "title") ?? "";
         if (title.Length == 0)
         {
@@ -162,12 +168,73 @@ public static partial class Api
                 fails = string.Join(" ", ps.EnumerateArray()
                     .Where(e => GetStr(e, "status") is "error" or "empty")
                     .Select(e => $"{GetStr(e, "site")}:{GetStr(e, "status")}"));
-            return new ScrapeLookupResult(false, "sidecar 未刮到元数据" + (fails.Length > 0 ? $"（{fails}）" : ""));
+            return new ScrapeLookupResult(false, "sidecar 未刮到元数据" + (fails.Length > 0 ? $"（{fails}）" : ""))
+            { ErrorKind = ClassifyErrorKind(root), ScrapeReport = report };
         }
-        return await MapMetaAsync(meta,
+        var mapped = await MapMetaAsync(meta,
             u => $"{baseU}/v1/image?url={Uri.EscapeDataString(u)}",
             // sidecar 是同步接口、无取消端点：取消只能断开本侧请求，服务端那次刮削会自己跑完
             u => SidecarGetBytesAsync(u, tok));
+        return mapped with { ScrapeReport = report };
+    }
+
+    // 失败分类：驱动"全部恢复"跳过死号。各站 reason 都属"确实查无"(not_found/no_usable_metadata)
+    // 才算 not_found；否则按出现的瞬时故障取最可重试的一类（timeout/rate_limited/network/parse）。
+    private static string ClassifyErrorKind(JsonElement root)
+    {
+        if (!root.TryGetProperty("per_site", out var ps) || ps.ValueKind != JsonValueKind.Array) return "unknown";
+        var reasons = new List<string>();
+        foreach (var e in ps.EnumerateArray())
+        {
+            var st = GetStr(e, "status") ?? "";
+            if (st is "ok") return "unknown"; // 有站成功却无 title，属异常，交给重试
+            var rsn = GetStr(e, "reason") ?? "";
+            if (rsn.Length > 0) reasons.Add(rsn);
+        }
+        if (reasons.Count == 0) return "unknown";
+        bool Only(string a, string b) => reasons.All(r => r == a || r == b);
+        if (Only("not_found", "no_usable_metadata")) return "not_found";
+        if (reasons.Contains("timeout")) return "timeout";
+        if (reasons.Contains("rate_limited")) return "rate_limited";
+        if (reasons.Contains("parse_error")) return "parse";
+        if (reasons.Any(r => r is "network" or "http_error" or "server_error" or "api_error"
+            or "cloudflare_challenge" or "cloudflare_blocked" or "ip_banned" or "geo_restricted")) return "network";
+        return "unknown";
+    }
+
+    // 数组属性里的字符串元素抽成 string[]（缺失/非数组返回空数组）
+    private static string[] StrArr(JsonElement root, string name) =>
+        root.TryGetProperty(name, out var a) && a.ValueKind == JsonValueKind.Array
+            ? a.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToArray()
+            : [];
+
+    // 紧凑抓取报告：路由/内容类型/查询与失败站/per_site 摘要，落库 movies.scrape_report 供事后溯源
+    private static string BuildScrapeReport(JsonElement root)
+    {
+        try
+        {
+            var perSite = new List<object>();
+            if (root.TryGetProperty("per_site", out var ps) && ps.ValueKind == JsonValueKind.Array)
+                foreach (var e in ps.EnumerateArray())
+                    perSite.Add(new
+                    {
+                        site = GetStr(e, "site"),
+                        status = GetStr(e, "status"),
+                        reason = GetStr(e, "reason"),
+                        ms = e.TryGetProperty("ms", out var m) && m.ValueKind == JsonValueKind.Number ? m.GetInt32() : 0
+                    });
+            var report = new
+            {
+                contentType = GetStr(root, "content_type"),
+                route = StrArr(root, "route"),
+                sitesQueried = StrArr(root, "sites_queried"),
+                failedSites = StrArr(root, "failed_sites"),
+                totalMs = root.TryGetProperty("total_ms", out var tm) && tm.ValueKind == JsonValueKind.Number ? tm.GetInt32() : 0,
+                perSite
+            };
+            return JsonSerializer.Serialize(report);
+        }
+        catch { return "{}"; }
     }
 
     private static async Task<ActorScrapeResult> SidecarScrapeActorAsync(Db db, string name, bool autoMode)

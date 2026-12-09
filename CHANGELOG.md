@@ -1,5 +1,12 @@
 # 更新日志
 
+## 2026-12-10（sidecar 批量刮削加固 P2：字段来源钉死 + 溯源落库 + 失败分类重试）
+
+- 发行日按 `FIELD_PREFER` 钉死来源：`scrape_core.FIELD_PREFER`（默认 `{"release": ["dmm","official","javdb"]}`）经 `compile_priority(route, prefer, exclude)` 前置到字段链首，`_resolve_scalars` 取第一个非空值，发行日恒取 dmm，消除各站返回快慢导致的 dmm/official/javdb 间漂移（零额外请求）。请求级 `field_priority`（逐字段替换）/`field_blacklist`（剔除，胜过 prefer）经 GET query（JSON）或 POST body 传入；`/v1/health` 的 `features.field_priority`/`field_blacklist` 翻为 True 并回显 `field_prefer_default`；响应加 `field_priority`/`field_blacklist` 实际生效链。单元验证：release 链恒为 `[dmm, official, javdb, ...]`，title 等未钉字段保持 route 默认序，override/blacklist/非法输入均正确。
+- 刮削溯源落库：`movies` 加 `field_sources`/`scrape_report` 两列（`TEXT DEFAULT '{}'`，建表 + 启动迁移），成功入库时写入各字段来源映射与紧凑抓取报告（content_type/route/sites_queried/failed_sites/total_ms/per_site 摘要）；两列**不进 MovieDto/列表 API**，避免万级片库列表膨胀。回读实测 SNOS-063：release=2026-01-09、field_sources 全字段来自 dmm、scrape_report 含四站 ok 与各自耗时。
+- 失败分类重试：`scrape_jobs` 加 `error_kind`（建表 + 迁移），`Api.Sidecar.cs::ClassifyErrorKind` 按 `per_site.reason` 归类为 `not_found`/`timeout`/`rate_limited`/`parse`/`network`/`unknown`（各站全 not_found/no_usable_metadata 才算死号 not_found，否则取最可重试的瞬时类）；`ScrapeLookupResult` 以 `init` 属性携带 FieldSources/ScrapeReport/ErrorKind（不动既有位置构造器），`ScrapeAutoResult`/`FinishJobAsync` 透传写库。**「全部恢复」跳过 `error_kind='not_found'`**，只重排瞬时故障。实测 ZZZZBOGUS-999 四站全 empty → ek=not_found，retry-all 仅重排 unknown 的旧失败行、not_found 行原地保留。
+- 契约自检 21 硬 + 3 软全绿；构建部署 sha256 三处一致。已知限制：钉的是来源顺序不是可用性——dmm 当次恰好没返回 release 时 official 的值仍会兜进来（SNOS-063 实测 dmm 健康=01-09、dmm 偶发空=official 01-13），属源可用性问题，重刮即恢复。
+
 ## 2026-12-10（sidecar 批量刮削加固 P1）
 
 - 限流改进程级共享：新增 `SharedRateLimiters`/`_HostBucket`（`threading.Lock` + `time.monotonic()` 预约时间片，跨线程跨事件循环安全），默认 2.0 req/s/host 对齐 amane `SiteConfig.rate_limit`；原先每请求新建 `RateLimiters(default_rate=5.0)`，批量并发 N 等于对同站 N×5 req/s。实测 4 线程各自事件循环共 8 次 acquire 耗时 3.50s（=7×0.5s），符合预期。

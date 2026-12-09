@@ -40,6 +40,8 @@ public sealed class Db
                 comment TEXT NOT NULL DEFAULT '',
                 poster TEXT NOT NULL DEFAULT '',
                 thumb TEXT NOT NULL DEFAULT '',
+                field_sources TEXT NOT NULL DEFAULT '{}',
+                scrape_report TEXT NOT NULL DEFAULT '{}',
                 created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
                 deleted_at TEXT
             );
@@ -110,6 +112,7 @@ public sealed class Db
                 message TEXT NOT NULL DEFAULT '',
                 updated INTEGER NOT NULL DEFAULT 0,
                 movie_id INTEGER,
+                error_kind TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
                 finished_at TEXT NOT NULL DEFAULT ''
             );
@@ -238,6 +241,25 @@ public sealed class Db
                 alter.CommandText = $"ALTER TABLE movies ADD COLUMN {name} REAL";
                 alter.ExecuteNonQuery();
             }
+        // 刮削溯源列：字段来源映射与各站抓取报告，JSON 文本，默认空对象
+        foreach (var name in new[] { "field_sources", "scrape_report" })
+            if (!cols.Contains(name))
+            {
+                using var alter = conn.CreateCommand();
+                alter.CommandText = $"ALTER TABLE movies ADD COLUMN {name} TEXT NOT NULL DEFAULT '{{}}'";
+                alter.ExecuteNonQuery();
+            }
+        using var jobInfo = conn.CreateCommand();
+        jobInfo.CommandText = "PRAGMA table_info(scrape_jobs)";
+        var jobCols = new HashSet<string>();
+        using (var r = jobInfo.ExecuteReader())
+            while (r.Read()) jobCols.Add(r.GetString(1));
+        if (!jobCols.Contains("error_kind"))
+        {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE scrape_jobs ADD COLUMN error_kind TEXT NOT NULL DEFAULT ''";
+            alter.ExecuteNonQuery();
+        }
         using var attInfo = conn.CreateCommand();
         attInfo.CommandText = "PRAGMA table_info(attachments)";
         var attCols = new HashSet<string>();
