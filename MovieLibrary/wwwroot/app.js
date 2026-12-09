@@ -108,6 +108,7 @@ const app = createApp({
       jobsPaused: false, jobsBusy: false,
       jobAdd: '', jobsTimer: null, jobsIdle: 0,
       detailScrape: { active: false, code: '' }, detailScrapeTimer: null,
+      cmp: { open: false, busy: false, ready: false, err: '', code: '', movieId: 0, raw: {}, route: [], fieldSources: {}, selections: {}, loadAll: false },
       metaDirty: false, metaFlushTimer: null,
       lightbox: { open: false, index: 0 },
       dragIndex: null, dropIndex: null, hlBusy: false,
@@ -207,6 +208,69 @@ const app = createApp({
     jobsActive() { return this.scrapeJobs.filter(j => j.status === 'running' || j.status === 'queued' || j.status === 'hold'); },
     jobsDone() { return this.scrapeJobs.filter(j => j.status === 'done'); },
     jobsFail() { return this.scrapeJobs.filter(j => j.status === 'fail' || j.status === 'cancelled'); },
+    cmpGroups() {
+      const defs = [
+        ['title', '标题', 'text'], ['actors', '演员', 'join'], ['studio', '制作商', 'text'],
+        ['publisher', '发行商', 'text'], ['release', '发行日期', 'text'], ['runtime', '时长', 'text'],
+        ['series', '系列', 'text'], ['tags', '标签', 'tags'], ['plot', '剧情', 'text'],
+        ['directors', '导演', 'join'], ['scores', '评分', 'score'],
+        ['cover', '封面', 'media'], ['extrafanart', '剧照', 'media'],
+      ];
+      const raw = this.cmp.raw || {};
+      const order = (this.cmp.route || []).length ? this.cmp.route : Object.keys(raw);
+      const groups = [];
+      for (const [key, label, kind] of defs) {
+        const byVal = new Map();
+        for (const site of order) {
+          const d = raw[site];
+          if (!d) continue;
+          let display = '', value = null, urls = null;
+          if (kind === 'media') {
+            urls = key === 'cover' ? [...(d.thumb_urls || []), ...(d.poster_urls || [])] : (d.extrafanart || []);
+            if (!urls.length) continue;
+            display = urls.length + ' 图';
+            value = urls.join('|');
+          } else if (kind === 'join') {
+            const names = (d[key] || []).map(a => (a && a.name) ? a.name : String(a || '')).filter(Boolean);
+            if (!names.length) continue;
+            display = names.join(', ');
+            value = display;
+          } else if (kind === 'tags') {
+            const t = d[key] || [];
+            if (!t.length) continue;
+            display = t.join(', ');
+            value = display;
+          } else if (kind === 'score') {
+            const s = (d[key] || [])[0];
+            if (!s || typeof s.score !== 'number') continue;
+            display = s.score.toFixed(2);
+            value = s.score;
+          } else {
+            const v = d[key];
+            if (!v || typeof v !== 'string') continue;
+            display = v;
+            value = v;
+          }
+          const vk = String(value);
+          if (!byVal.has(vk)) byVal.set(vk, { key: vk, sites: [], display, value, urls });
+          byVal.get(vk).sites.push(site);
+        }
+        if (byVal.size) groups.push({ key, label, kind, media: kind === 'media', rows: [...byVal.values()] });
+      }
+      return groups;
+    },
+    cmpChanged() {
+      const out = [];
+      for (const g of this.cmpGroups) {
+        const sel = this.cmp.selections[g.key];
+        if (!sel) continue;
+        const row = g.rows.find(r => r.key === sel);
+        const base = this.cmpBase(g);
+        if (row && base && row.sites.includes(base)) continue;
+        out.push(g.key);
+      }
+      return out;
+    },
     jobsFinished() { return this.jobCounts.done + this.jobCounts.fail; },
     groupedTags() {
       const gm = this.meta.tagGroups || {};
@@ -1851,6 +1915,92 @@ const app = createApp({
       clearInterval(this.detailScrapeTimer);
       this.detailScrapeTimer = null;
       this.detailScrape = { active: false, code: '' };
+    },
+    cmpBase(g) {
+      const fs = this.cmp.fieldSources || {};
+      const alts = { scores: ['scores', 'score'], cover: ['cover', 'poster'], extrafanart: ['extrafanart', 'stills'], directors: ['directors', 'director'], actors: ['actors', 'cast'] };
+      for (const k of (alts[g.key] || [g.key])) if (fs[k]) return fs[k];
+      return '';
+    },
+    cmpResultValue(g) {
+      const sel = this.cmp.selections[g.key];
+      const row = sel ? g.rows.find(r => r.key === sel) : null;
+      if (row) return row.display;
+      if (g.media) return '—';
+      const m = this.detail || {};
+      const cur = { title: m.title, actors: m.cast, studio: m.company, publisher: m.label, release: m.releaseDate, runtime: m.duration ? m.duration + ' 分钟' : '', series: m.series, tags: (m.tags || []).join(', '), plot: m.review, directors: m.director, scores: m.rating ? m.rating.toFixed(1) : '' }[g.key];
+      return cur || '—';
+    },
+    cmpResultSource(g) {
+      const sel = this.cmp.selections[g.key];
+      if (sel) {
+        const row = g.rows.find(r => r.key === sel);
+        if (row) return row.sites.join(',');
+      }
+      return this.cmpBase(g) || '—';
+    },
+    cmpSelect(g, row) {
+      const s = Object.assign({}, this.cmp.selections);
+      if (s[g.key] === row.key) delete s[g.key];
+      else s[g.key] = row.key;
+      this.cmp.selections = s;
+    },
+    async openCompare(m) {
+      if (!m || !m.code || this.cmp.busy) return;
+      this.cmp = { open: true, busy: true, ready: false, err: '', code: m.code, movieId: m.id, raw: {}, route: [], fieldSources: {}, selections: {}, loadAll: false };
+      try {
+        const r = await api('/api/compare?code=' + encodeURIComponent(m.code) + '&id=' + m.id, undefined, 180000);
+        if (!r.ok) { this.cmp.err = r.error || '抓取失败'; return; }
+        this.cmp.raw = r.raw || {};
+        this.cmp.route = r.route || [];
+        this.cmp.fieldSources = r.fieldSources || {};
+        this.cmp.ready = true;
+      } catch (e) { this.cmp.err = e.message; }
+      finally { this.cmp.busy = false; }
+    },
+    async cmpApply() {
+      const m = this.detail;
+      if (!m || this.cmp.busy || !this.cmpChanged.length) return;
+      this.cmp.busy = true;
+      try {
+        const rowOf = k => {
+          const gr = this.cmpGroups.find(x => x.key === k);
+          const sel = this.cmp.selections[k];
+          return gr && sel ? gr.rows.find(r => r.key === sel) : null;
+        };
+        const changed = this.cmpChanged;
+        const textKeys = changed.filter(k => k !== 'cover' && k !== 'extrafanart');
+        if (textKeys.length) {
+          const body = { title: m.title, year: m.year, director: m.director, cast: m.cast, company: m.company, series: m.series, originalTitle: m.originalTitle, label: m.label, source: m.source, code: m.code, releaseDate: m.releaseDate, duration: m.duration, rating: m.rating, review: m.review, comment: m.comment, tags: [...(m.tags || [])], poster: m.poster };
+          for (const k of textKeys) {
+            const row = rowOf(k);
+            if (!row) continue;
+            if (k === 'title') body.title = row.value;
+            else if (k === 'actors') body.cast = row.value;
+            else if (k === 'studio') body.company = row.value;
+            else if (k === 'publisher') body.label = row.value;
+            else if (k === 'release') body.releaseDate = row.value;
+            else if (k === 'runtime') body.duration = parseInt(row.value, 10) || null;
+            else if (k === 'series') body.series = row.value;
+            else if (k === 'tags') body.tags = row.display.split(', ');
+            else if (k === 'plot') body.review = row.value;
+            else if (k === 'directors') body.director = row.value;
+            else if (k === 'scores') body.rating = Math.max(0, Math.min(5, Math.round(row.value) / 2));
+          }
+          await api('/api/movies/' + m.id, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        }
+        const coverRow = rowOf('cover'), stillRow = rowOf('extrafanart');
+        if (coverRow || stillRow) {
+          const r = await api(`/api/movies/${m.id}/merge-media`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ coverUrls: coverRow ? coverRow.urls : null, stillUrls: stillRow ? stillRow.urls : null, replaceStills: !!stillRow }) }, 300000);
+          if (!r.ok) this.showToast(r.error || '媒体合并失败');
+        }
+        try { this.detail = await api('/api/movies/' + m.id); } catch (e) { }
+        this.metaDirty = true;
+        this.flushMeta();
+        this.cmp.open = false;
+        this.showToast('已应用合并：' + m.code);
+      } catch (e) { this.showToast(e.message); }
+      finally { this.cmp.busy = false; }
     },
     async importTxt(ev) {
       const f = ev.target.files && ev.target.files[0];

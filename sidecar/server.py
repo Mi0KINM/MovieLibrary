@@ -33,6 +33,7 @@ from scrape_core import (  # noqa: E402
     HTTP_TIMEOUT,
     SITE_TIMEOUT,
     fetch_image,
+    compare_code,
     scrape_actor,
     scrape_code,
 )
@@ -71,6 +72,7 @@ FEATURES = {
     "per_site_reason": True,
     "actor_sites": True,
     "actor_concurrent": True,
+    "compare": True,
     "shared_rate_limit": True,
     "site_timeout": SITE_TIMEOUT,
     "rate_per_host": DEFAULT_RATE,
@@ -144,6 +146,19 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(502, {"error": err})
                 return
             self._send_bytes(200, b, mime, {"Cache-Control": "private, max-age=86400"})
+            return
+        if path == "/v1/compare":
+            code = (q.get("code") or [""])[0].strip()
+            if not code:
+                self._send_json(400, {"error": "missing code"})
+                return
+            sites = [s for s in ((q.get("sites") or [""])[0]).split(",") if s.strip()] or None
+            ctype = (q.get("content_type") or [""])[0].strip() or None
+            try:
+                self._send_json(200, asyncio.run(compare_code(code, proxy=PROXY, sites=sites,
+                                                             content_type=ctype)))
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(500, {"error": f"{type(exc).__name__}: {str(exc)[:300]}"})
             return
         if path in ("/v1/metadata", "/v1/actor"):
             try:

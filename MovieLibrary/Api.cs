@@ -36,6 +36,17 @@ public static partial class Api
         builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
         var app = builder.Build();
 
+        // 全局异常落日志：生产环境无开发者异常页，500 空响应无法排障，这里把堆栈写进 movie-library.log 后原样上抛
+        app.Use(async (ctx, next) =>
+        {
+            try { await next(); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Log.Error($"请求处理异常 {ctx.Request.Method} {ctx.Request.Path}", ex);
+                throw;
+            }
+        });
+
         var embedded = new EmbeddedFileProvider(Assembly.GetExecutingAssembly(), "MovieLibrary.wwwroot");
         app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = embedded });
         // 前端资源打进 dll 且 URL 固定，不回源校验会让部署后的旧 app.js 继续被 WebView2 复用
@@ -1312,6 +1323,123 @@ public static partial class Api
             if (GetMovie(conn, id) is null) return Results.NotFound();
             var added = await AddSamplesAsync(conn, id, input.Urls ?? [], AmaneBase(db), AmaneToken(db));
             return Results.Ok(new { added });
+        });
+
+        // 对比来源：sidecar 各站并行取原始元数据；附本条上次入库的逐字段来源作对话框基线
+        app.MapGet("/api/compare", async (string? code, int? id, CancellationToken tok) =>
+        {
+            var q = NormCode(code);
+            if (q.Length < 2) return Results.BadRequest("请输入番号（至少 2 个字符）");
+            if (await EnsureSidecarRunningAsync(db) is { } err) return Results.Ok(new { ok = false, error = err });
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(tok);
+            cts.CancelAfter(TimeSpan.FromSeconds(150));
+            try
+            {
+                using var resp = await SidecarHttp.GetAsync($"{SidecarBase(db)}/v1/compare?code={Uri.EscapeDataString(q)}", cts.Token);
+                if (!resp.IsSuccessStatusCode) return Results.Ok(new { ok = false, error = $"sidecar 返回 {(int)resp.StatusCode}" });
+                using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(cts.Token));
+                var root = doc.RootElement.Clone();
+                var fsJson = "{}";
+                if (id is > 0)
+                {
+                    using var conn = db.Open();
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = "SELECT field_sources FROM movies WHERE id=$id";
+                    cmd.Parameters.AddWithValue("$id", id.Value);
+                    if (cmd.ExecuteScalar() is string s && s.Length > 0) fsJson = s;
+                }
+                JsonElement? raw = root.TryGetProperty("raw", out var rw) ? rw.Clone() : null;
+                JsonElement? perSite = root.TryGetProperty("per_site", out var ps) ? ps.Clone() : null;
+                JsonElement? route = root.TryGetProperty("route", out var rt) ? rt.Clone() : null;
+                var totalMs = root.TryGetProperty("total_ms", out var tm) && tm.TryGetInt32(out var ms) ? ms : 0;
+                var fieldSources = JsonDocument.Parse(fsJson).RootElement.Clone();
+                return Results.Ok(new { ok = true, raw, perSite, route, totalMs, fieldSources });
+            }
+            catch (OperationCanceledException) when (tok.IsCancellationRequested) { throw; }
+            catch (Exception ex) { return Results.Ok(new { ok = false, error = "无法连接 sidecar：" + RootMsg(ex) }); }
+        });
+
+        // 合并应用的媒体部分：封面按候选链重下替换（横版优先同刮削规则）；剧照可选先清空再走 scrape-samples 补录
+        app.MapPost("/api/movies/{id:int}/merge-media", async (int id, MergeMediaInput input, CancellationToken tok) =>
+        {
+            static string ExtForBytes(byte[] b) =>
+                b.Length > 8 && b[0] == 0x89 && b[1] == 0x50 ? ".png"
+                : b.Length > 3 && b[0] == 0x47 && b[1] == 0x49 ? ".gif"
+                : b.Length > 12 && b[8] == 0x57 && b[9] == 0x45 ? ".webp" : ".jpg";
+            using var conn = db.Open();
+            var old = GetMovie(conn, id);
+            if (old is null) return Results.NotFound();
+            var baseU = SidecarBase(db);
+            string ToProxy(string u) => $"{baseU}/v1/image?url={Uri.EscapeDataString(u)}";
+            var coverChanged = false;
+            if (input.CoverUrls is { Length: > 0 })
+            {
+                if (await EnsureSidecarRunningAsync(db) is { } err) return Results.Ok(new { ok = false, error = err });
+                byte[] portrait = [];
+                foreach (var u in input.CoverUrls.Take(MaxCoverTries))
+                {
+                    var bytes = await SidecarGetBytesAsync(ToProxy(u), tok);
+                    if (bytes.Length == 0) continue;
+                    if (IsFullCover(bytes)) { portrait = bytes; break; }
+                    if (portrait.Length == 0) portrait = bytes;
+                }
+                if (portrait.Length == 0) return Results.Ok(new { ok = false, error = "封面下载失败：该源候选均不可用" });
+                var dir = Path.Combine(postersDir, id.ToString());
+                Directory.CreateDirectory(dir);
+                var ts = DateTimeOffset.Now.ToUnixTimeMilliseconds();
+                var coverName = $"poster_{ts}{ExtForBytes(portrait)}";
+                await File.WriteAllBytesAsync(Path.Combine(dir, coverName), portrait, tok);
+                string thumbUrl;
+                try
+                {
+                    var thumbName = ThumbNameFor(coverName);
+                    var pc = PrefixCropFor(db, old.Code);
+                    MakeThumbnail(Path.Combine(dir, coverName), Path.Combine(dir, thumbName), pc?.X, pc?.W);
+                    thumbUrl = $"/posters/{id}/" + thumbName;
+                }
+                catch { thumbUrl = $"/posters/{id}/" + coverName; }
+                using (var cmd = conn.CreateCommand())
+                {
+                    cmd.CommandText = "UPDATE movies SET poster=$poster, thumb=$thumb WHERE id=$id";
+                    cmd.Parameters.AddWithValue("$poster", $"/posters/{id}/" + coverName);
+                    cmd.Parameters.AddWithValue("$thumb", thumbUrl);
+                    cmd.Parameters.AddWithValue("$id", id);
+                    cmd.ExecuteNonQuery();
+                }
+                DeletePosterFiles(old, postersDir);
+                coverChanged = true;
+            }
+            var stillAdded = 0;
+            if (input.StillUrls is { Length: > 0 })
+            {
+                if (input.ReplaceStills)
+                {
+                    foreach (var a in ReadAttachments(conn, id))
+                    {
+                        using var del = conn.CreateCommand();
+                        del.CommandText = "DELETE FROM attachments WHERE id=$aid";
+                        del.Parameters.AddWithValue("$aid", a.Id);
+                        del.ExecuteNonQuery();
+                        if (a.Path.StartsWith("/posters/"))
+                        {
+                            try { File.Delete(Path.Combine(postersDir, id.ToString(), Path.GetFileName(a.Path))); } catch { }
+                        }
+                    }
+                }
+                stillAdded = await AddSamplesAsync(conn, id, [.. input.StillUrls.Select(ToProxy)], AmaneBase(db), AmaneToken(db), tok);
+            }
+            return Results.Ok(new { ok = true, coverChanged, stillAdded });
+        });
+
+        // 图片代理：对比对话框预览走 sidecar /v1/image 回环代理，规避外链防盗链
+        app.MapGet("/api/imgproxy", async (string? url, CancellationToken tok) =>
+        {
+            if (string.IsNullOrWhiteSpace(url) || !url.StartsWith("http")) return Results.BadRequest("url 无效");
+            if (await EnsureSidecarRunningAsync(db) is not null) return Results.StatusCode(502);
+            using var resp = await SidecarHttp.GetAsync($"{SidecarBase(db)}/v1/image?url={Uri.EscapeDataString(url)}", tok);
+            if (!resp.IsSuccessStatusCode) return Results.StatusCode(502);
+            var bytes = await resp.Content.ReadAsByteArrayAsync(tok);
+            return Results.File(bytes, resp.Content.Headers.ContentType?.MediaType ?? "image/jpeg");
         });
 
         LoadJobsPaused(db);

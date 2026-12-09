@@ -34,6 +34,7 @@ public static partial class Api
     private const string AmaneDefaultBase = "http://127.0.0.1:18000";
     private record ScrapeConfigInput(string? AmaneBaseUrl, string? AmaneToken, string? AmaneExe, int? Concurrency, string? Backend, string? SidecarBaseUrl);
     private record ScrapeSamplesInput(string[]? Urls);
+    private record MergeMediaInput(string[]? CoverUrls, string[]? StillUrls, bool ReplaceStills);
 
     private static readonly HttpClient Http = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = true })
     {

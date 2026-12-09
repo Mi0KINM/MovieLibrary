@@ -299,6 +299,36 @@ def metadata_to_dict(md: Any, number: str) -> dict:
     }
 
 
+def raw_site_dict(md: Any, number: str, site: str) -> dict:
+    """单站 MediaMetadata(pydantic) → 对比来源界面 JSON; 键对齐 metadata_to_dict 供前端复用.
+
+    MediaMetadata 没有聚合层的 extrafanart_urls/scores/field_sources 等字段: 剧照直接是平铺
+    list, 评分是单值 score + score_max(5/10 量表). 这里归一成十分制, 前端按 /2 折算 0-5 星.
+    """
+    score = getattr(md, "score", None)
+    smax = getattr(md, "score_max", None) or 10
+    norm = round(float(score) / float(smax) * 10, 1) if score is not None else None
+    return {
+        "number": md.number or number,
+        "title": md.title or "",
+        "studio": md.studio or "",
+        "publisher": md.publisher or "",
+        "release": str(md.release or ""),
+        "runtime": md.runtime,
+        "series": md.series or "",
+        "plot": md.plot or "",
+        "actors": [_actor_dict(a) for a in md.actors],
+        "tags": list(md.tags or []),
+        "directors": list(md.directors or []),
+        "poster_urls": list(md.poster_urls or []),
+        "thumb_urls": list(md.thumb_urls or []),
+        "trailer_urls": list(md.trailer_urls or []),
+        "extrafanart": [u for u in (md.extrafanart or []) if u],
+        "scores": [{"site": site, "score": norm}] if norm is not None else [],
+        "source_url": getattr(md, "source_url", None),
+    }
+
+
 def _norm_field_map(raw: dict | None) -> dict[str, list[str]]:
     """把请求传来的 {字段: [站点,...]} 规范成 {str: list[str]}, 丢弃非法项(键非字符串/值非站点列表)."""
     out: dict[str, list[str]] = {}
@@ -387,6 +417,46 @@ async def scrape_code(code: str, proxy: str | None = None, sites: list[str] | No
             "failed_sites": list(result.failed_sites),
             "per_site": [report[n] for n in route if n in report],
             "warnings": warnings,
+        }
+    finally:
+        await web.close()
+
+
+async def compare_code(code: str, proxy: str | None = None, sites: list[str] | None = None,
+                       content_type: str | None = None) -> dict:
+    """各站并行取原始元数据, 供"对比来源"合并界面逐字段挑选.
+
+    不走 aggregate: 合并只产一份结果, 对比需要每站原值. official 等 NEEDS_PARTIAL
+    来源单跑拿不到前序聚合的 partial_result(如 studio), 作为对比候选之一可接受.
+    """
+    http, web = build_http(proxy)
+    try:
+        factory = CrawlerFactory(http)
+        ct = parse_content_type(content_type) or content_type_for_code(code)
+        default_route = [str(s) for s in _DEFAULT_CONTENT_ROUTES[ct]]
+        route = [s.strip() for s in sites if s and s.strip()] if sites else default_route
+        report: dict[str, dict] = {}
+        crawlers: dict[str, TimedCrawler] = {}
+        for idx, name in enumerate(route):
+            c = await factory.get(name)
+            if c is None:
+                report[name] = {"site": name, "route_index": idx, "status": "unregistered", "ms": 0,
+                                "reason": FailureReason.CRAWLER_UNAVAILABLE.value, "err": None}
+                continue
+            crawlers[name] = TimedCrawler(name, c, report, idx)
+        t0 = time.perf_counter()
+        query = SearchQuery(number=code)
+        results = await asyncio.gather(*(c.fetch(query) for c in crawlers.values()))
+        total_ms = round((time.perf_counter() - t0) * 1000)
+        raw = {name: raw_site_dict(r, code, name) for name, r in zip(crawlers, results) if r is not None}
+        return {
+            "code": code,
+            "content_type": ct.value,
+            "route": route,
+            "default_route": default_route,
+            "total_ms": total_ms,
+            "raw": raw,
+            "per_site": [report[n] for n in route if n in report],
         }
     finally:
         await web.close()

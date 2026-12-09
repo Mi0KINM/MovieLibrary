@@ -708,6 +708,9 @@
           </div>
           <div class="drawer-rows">
             <h2>{{ detail.code || detail.title }}<span class="dacts">
+              <button v-if="detail.code" class="icon-btn source" :class="{ busy: cmp.busy }" :title="cmp.busy ? '各站抓取中…' : '对比来源'" @click="openCompare(detail)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13.5l9 5 9-5"/></svg>
+              </button>
               <button v-if="detail.code" class="icon-btn rescrape" :class="{ busy: detailScrape.active && detailScrape.code === detail.code }" :title="detailScrape.active && detailScrape.code === detail.code ? '刮削中…' : '重新刮削'" @click="rescrapeDetail">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
               </button>
@@ -799,6 +802,57 @@
   </transition>
 
   <transition name="fade">
+    <transition name="fade">
+    <div v-if="cmp.open" class="overlay" @click.self="cmp.open=false">
+      <div class="cmp-dialog">
+        <div class="cmp-head">
+          <h3>对比来源 — {{ cmp.code }}</h3>
+          <button class="cmp-loadall" :disabled="cmp.loadAll || !cmp.ready" @click="cmp.loadAll=true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 19h16"/></svg>
+            {{ cmp.loadAll ? '已加载图片' : '加载全部图片' }}
+          </button>
+          <button class="drawer-close" @click="cmp.open=false">×</button>
+        </div>
+        <div v-if="cmp.err" class="cmp-empty">{{ cmp.err }}</div>
+        <div v-else-if="!cmp.ready" class="cmp-empty">各站抓取中…</div>
+        <div v-else-if="!cmpGroups.length" class="cmp-empty">无原始数据可用于合并</div>
+        <div v-else class="cmp-body">
+          <section class="cmp-result">
+            <h4>Result</h4>
+            <div class="cmp-row" v-for="g in cmpGroups" :key="'r'+g.key">
+              <span class="k">{{ g.label }}</span>
+              <span class="v">{{ cmpResultValue(g) }}</span>
+              <i class="cmp-badge">{{ cmpResultSource(g) }}</i>
+            </div>
+          </section>
+          <section class="cmp-compare">
+            <h4>Compare</h4>
+            <div class="cmp-group" v-for="g in cmpGroups" :key="'c'+g.key">
+              <div class="cmp-glabel">{{ g.label }}</div>
+              <div v-for="(row, i) in g.rows" :key="i" class="cmp-cand" :class="{ on: cmp.selections[g.key] === row.key }" @click="cmpSelect(g, row)">
+                <span class="cmp-sites">{{ row.sites.join(', ') }}</span>
+                <span class="cmp-val">{{ row.display }}</span>
+                <svg v-if="cmp.selections[g.key] === row.key" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M4 12.5l5 5L20 6.5"/></svg>
+              </div>
+              <div v-if="g.media && cmp.loadAll" class="cmp-media">
+                <div v-for="(row, i) in g.rows" :key="'m'+i" class="cmp-media-row">
+                  <img v-for="(u, j) in row.urls.slice(0, 4)" :key="j" :src="'/api/imgproxy?url=' + encodeURIComponent(u)" loading="lazy" :class="{ on: cmp.selections[g.key] === row.key }">
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+        <div class="cmp-foot">
+          <span>{{ cmpChanged.length ? '已修改 ' + cmpChanged.length + ' 个字段' : '无修改' }}</span>
+          <div class="cmp-btns">
+            <button class="btn ghost" @click="cmp.open=false">取消</button>
+            <button class="btn primary" :disabled="!cmpChanged.length || cmp.busy" @click="cmpApply">应用合并</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    </transition>
+
     <div v-if="modal.open" class="overlay" @click.self="closeModal">
       <div class="modal">
         <h3>{{ modal.mode==='scrape' ? '刮削作品' : modal.mode==='add' ? '手动输入' : '编辑作品' }}</h3>
