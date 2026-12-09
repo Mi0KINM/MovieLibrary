@@ -136,36 +136,38 @@ public static partial class Api
         return req;
     }
 
-    private static async Task<byte[]> AmaneGetBytesAsync(string url, string token)
+    private static async Task<byte[]> AmaneGetBytesAsync(string url, string token, CancellationToken tok = default)
     {
         try
         {
             using var req = AmaneRequest(HttpMethod.Get, url, token);
-            using var resp = await Http.SendAsync(req);
+            using var resp = await Http.SendAsync(req, tok);
             if (!resp.IsSuccessStatusCode) return [];
-            return await resp.Content.ReadAsByteArrayAsync();
+            return await resp.Content.ReadAsByteArrayAsync(tok);
         }
+        catch (OperationCanceledException) when (tok.IsCancellationRequested) { throw; }
         catch { return []; }
     }
 
-    private static async Task<ScrapeLookupResult> AmaneLookup(Db db, string q)
+    private static async Task<ScrapeLookupResult> AmaneLookup(Db db, string q, CancellationToken tok = default)
     {
         var baseU = AmaneBase(db);
         var token = AmaneToken(db);
         var notReady = await EnsureAmaneRunningAsync(db);
         if (notReady is not null) return new ScrapeLookupResult(false, notReady);
         JsonElement meta;
+        var taskId = "";
         try
         {
             using var createReq = AmaneRequest(HttpMethod.Post, baseU + "/api/tasks", token,
                 JsonSerializer.Serialize(new { type = "scrape", number = q }));
-            using var createResp = await Http.SendAsync(createReq);
+            using var createResp = await Http.SendAsync(createReq, tok);
             if (createResp.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
                 return new ScrapeLookupResult(false, "Amane token 不正确（401/403），请在刮削设置中检查");
             if (!createResp.IsSuccessStatusCode)
                 return new ScrapeLookupResult(false, $"Amane 返回 {(int)createResp.StatusCode}");
             using var createDoc = JsonDocument.Parse(await createResp.Content.ReadAsStringAsync());
-            var taskId = GetStr(createDoc.RootElement, "id") ?? "";
+            taskId = GetStr(createDoc.RootElement, "id") ?? "";
             if (taskId.Length == 0) return new ScrapeLookupResult(false, "Amane 未返回任务 ID");
             // 首刮约 21s、缓存命中约 2.2s：300ms 起步指数退避到 1.5s，轮询上限 3 分钟
             var deadline = DateTime.UtcNow.AddSeconds(180);
@@ -173,10 +175,10 @@ public static partial class Api
             string metaId = "";
             while (true)
             {
-                await Task.Delay(step);
+                await Task.Delay(step, tok);
                 step = Math.Min(step * 2, 1500);
                 using var tReq = AmaneRequest(HttpMethod.Get, $"{baseU}/api/tasks/{Uri.EscapeDataString(taskId)}", token);
-                using var tResp = await Http.SendAsync(tReq);
+                using var tResp = await Http.SendAsync(tReq, tok);
                 if (!tResp.IsSuccessStatusCode) continue;
                 using var tDoc = JsonDocument.Parse(await tResp.Content.ReadAsStringAsync());
                 var status = GetStr(tDoc.RootElement, "status") ?? "";
@@ -194,24 +196,45 @@ public static partial class Api
             }
             if (metaId.Length == 0) return new ScrapeLookupResult(false, "Amane 任务未返回元数据");
             using var mReq = AmaneRequest(HttpMethod.Get, $"{baseU}/api/metadata/{Uri.EscapeDataString(metaId)}", token);
-            using var mResp = await Http.SendAsync(mReq);
+            using var mResp = await Http.SendAsync(mReq, tok);
             if (!mResp.IsSuccessStatusCode) return new ScrapeLookupResult(false, $"读取 Amane 元数据失败（{(int)mResp.StatusCode}）");
             using var mDoc = JsonDocument.Parse(await mResp.Content.ReadAsStringAsync());
             meta = mDoc.RootElement.TryGetProperty("metadata", out var mm) ? mm.Clone() : mDoc.RootElement.Clone();
+        }
+        catch (OperationCanceledException) when (tok.IsCancellationRequested)
+        {
+            // 本地已停手，Amane 侧任务还在占 worker 槽，顺手取消
+            await CancelAmaneTaskAsync(baseU, token, taskId);
+            throw;
         }
         catch (Exception ex)
         {
             _amaneHealthyAt = DateTime.MinValue;
             return new ScrapeLookupResult(false, "无法连接 Amane：" + RootMsg(ex));
         }
-        return await AmaneMapResult(baseU, token, meta);
+        return await AmaneMapResult(baseU, token, meta, tok);
     }
 
     // 解析逻辑与后端无关（MapMetaAsync）；此处只注入 Amane 的下载传输：物化资源直连、外链走 proxy、带 token
-    private static Task<ScrapeLookupResult> AmaneMapResult(string baseU, string token, JsonElement meta) =>
+    private static Task<ScrapeLookupResult> AmaneMapResult(string baseU, string token, JsonElement meta, CancellationToken tok = default) =>
         MapMetaAsync(meta,
             u => u.StartsWith('/') ? baseU + u : $"{baseU}/api/resources/proxy?url={Uri.EscapeDataString(u)}",
-            u => AmaneGetBytesAsync(u, token));
+            u => AmaneGetBytesAsync(u, token, tok));
+
+    // best-effort：取消失败不影响本地任务已置为 cancelled 的事实
+    private static async Task CancelAmaneTaskAsync(string baseU, string token, string taskId)
+    {
+        if (taskId.Length == 0) return;
+        try
+        {
+            var ids = long.TryParse(taskId, out var n) ? (object)new[] { n } : new[] { taskId };
+            using var req = AmaneRequest(HttpMethod.Post, baseU + "/api/tasks/batch", token,
+                JsonSerializer.Serialize(new { action = "cancel", task_ids = ids }));
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            using var resp = await Http.SendAsync(req, cts.Token);
+        }
+        catch { }
+    }
 
     // Amane 用词与直觉相反：thumb 是未裁切的全幅封套（约 800x538），poster 是右侧正面裁切图。
     // 详情页大 cover 要存全幅，小 cover 由 MakeThumbnail 按裁切规则现算，故 thumb 优先、poster 兜底。

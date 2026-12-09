@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 一键构建部署：发布框架依赖版并同步到 publish-dev 与 publish-v2
+# 一键构建部署：发布框架依赖版并同步到 publish-dev / publish-v2 / publish-v3
 # 用法: ./build.sh [--dev] [--dry-run]
 #   --dev      部署后重启开发版并检查 API
 #   --dry-run  只打印将执行的命令，不实际执行
@@ -30,13 +30,18 @@ fi
 
 # 火绒会拦截单文件 exe 的运行时解包（Error 5），改用框架依赖版多文件部署
 run dotnet publish MovieLibrary.csproj -c Release -r win-x64 --self-contained false -o "$OUT"
-for d in publish-dev publish-v2; do
+for d in publish-dev publish-v2 publish-v3; do
+  [ -d "$d" ] || continue
   run cp "$OUT"/*.dll "$OUT"/*.exe "$OUT"/*.json "$d/"
 done
 
 if [ "$DRY" = 0 ]; then
   echo "--- sha256 (前12位) ---"
-  sha256sum "$OUT/MovieLibrary.dll" publish-dev/MovieLibrary.dll publish-v2/MovieLibrary.dll | cut -c1-12
+  targets=("$OUT/MovieLibrary.dll")
+  for d in publish-dev publish-v2 publish-v3; do
+    [ -f "$d/MovieLibrary.dll" ] && targets+=("$d/MovieLibrary.dll")
+  done
+  sha256sum "${targets[@]}" | cut -c1-12
   if [ "$RESTART_DEV" = 1 ]; then
     (cd publish-dev && cmd //c start "" MovieLibrary.exe)
     sleep 6

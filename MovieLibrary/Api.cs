@@ -1002,6 +1002,7 @@ public static partial class Api
                 amaneToken = db.GetSetting(AmaneTokenKey, ""),
                 amaneExe = db.GetSetting(AmaneExeKey, ""),
                 concurrency = JobsConcurrency(db),
+                paused = JobsPaused,
                 backend = BackendOf(db),
                 sidecarBaseUrl = SidecarBase(db)
             }));
@@ -1178,7 +1179,7 @@ public static partial class Api
             using var conn = db.Open();
             using (var run = conn.CreateCommand())
             {
-                run.CommandText = "SELECT code FROM scrape_jobs WHERE status IN('running','queued')";
+                run.CommandText = "SELECT code FROM scrape_jobs WHERE status IN('running','queued','hold')";
                 using var rr = run.ExecuteReader();
                 var pending = new HashSet<string>();
                 while (rr.Read()) pending.Add(rr.GetString(0));
@@ -1206,6 +1207,74 @@ public static partial class Api
             return Results.Ok(new { ok = n > 0 });
         });
 
+        app.MapPost("/api/scrape/jobs/retry-all", () =>
+        {
+            using var conn = db.Open();
+            var n = RequeueFailedJobs(conn);
+            KickJobsRunner(db);
+            return Results.Ok(new { requeued = n });
+        });
+
+        app.MapPost("/api/scrape/jobs/pause", () =>
+        {
+            SetJobsPaused(db, true);
+            using var conn = db.Open();
+            return Results.Ok(BuildJobsPayload(conn));
+        });
+
+        app.MapPost("/api/scrape/jobs/resume", () =>
+        {
+            SetJobsPaused(db, false);
+            KickJobsRunner(db);
+            KickActorDrainer(db);
+            using var conn = db.Open();
+            return Results.Ok(BuildJobsPayload(conn));
+        });
+
+        // 排队中的行直接落终态；进行中的行靠令牌中断，写回由 worker 完成
+        // 单条暂停：排队 ↔ 暂缓；进行中的行没有可停的中间态，返回 409 让前端提示改用取消
+        app.MapPost("/api/scrape/jobs/{id:int}/hold", (int id) =>
+        {
+            using var conn = db.Open();
+            using var chk = conn.CreateCommand();
+            chk.CommandText = "SELECT status FROM scrape_jobs WHERE id=$id";
+            chk.Parameters.AddWithValue("$id", id);
+            var st = chk.ExecuteScalar() as string;
+            if (st is null) return Results.NotFound();
+            if (st is not "queued" and not "hold")
+                return Results.Conflict(new { message = st == "running" ? "进行中无法暂停，可取消" : "该任务已结束" });
+            var ok = ToggleJobHold(conn, id);
+            if (st == "hold") KickJobsRunner(db);
+            return Results.Ok(BuildJobsPayload(conn));
+        });
+
+        app.MapPost("/api/scrape/jobs/{id:int}/cancel", (int id) =>
+        {
+            using var conn = db.Open();
+            using var chk = conn.CreateCommand();
+            chk.CommandText = "SELECT status FROM scrape_jobs WHERE id=$id";
+            chk.Parameters.AddWithValue("$id", id);
+            var st = chk.ExecuteScalar() as string;
+            if (st is null) return Results.NotFound();
+            if ((st is "queued" or "hold" or "running") && !CancelRunningJob(id)) MarkJobCancelled(conn, id);
+            return Results.Ok(BuildJobsPayload(conn));
+        });
+
+        app.MapPost("/api/scrape/jobs/cancel-all", () =>
+        {
+            using var conn = db.Open();
+            var ids = new List<int>();
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "SELECT id FROM scrape_jobs WHERE status IN('queued','hold','running')";
+                using var r = cmd.ExecuteReader();
+                while (r.Read()) ids.Add(r.GetInt32(0));
+            }
+            foreach (var id in ids)
+                if (!CancelRunningJob(id)) MarkJobCancelled(conn, id);
+            return Results.Ok(new { cancelled = ids.Count });
+        });
+
         app.MapDelete("/api/scrape/jobs/{id:int}", (int id) =>
         {
             using var conn = db.Open();
@@ -1214,7 +1283,7 @@ public static partial class Api
             chk.Parameters.AddWithValue("$id", id);
             var st = chk.ExecuteScalar() as string;
             if (st is null) return Results.NotFound();
-            if (st is "running" or "queued") return Results.Conflict(new { message = "进行中任务不可删除" });
+            if (st is "running" or "queued") return Results.Conflict(new { message = "进行中任务不可删除，请先取消" });
             using var cmd = conn.CreateCommand();
             cmd.CommandText = "DELETE FROM scrape_jobs WHERE id=$id";
             cmd.Parameters.AddWithValue("$id", id);
@@ -1224,13 +1293,10 @@ public static partial class Api
 
         app.MapPost("/api/scrape/jobs/clear", (ScrapeJobsClearInput input) =>
         {
-            var st = input.Status == "done" ? "done" : input.Status == "fail" ? "fail" : "";
-            if (st.Length == 0) return Results.BadRequest();
+            var st = input.Status is "done" or "fail" or "cancelled" ? input.Status : "";
+            if (st is null || st.Length == 0) return Results.BadRequest();
             using var conn = db.Open();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "DELETE FROM scrape_jobs WHERE status=$s";
-            cmd.Parameters.AddWithValue("$s", st);
-            return Results.Ok(new { removed = cmd.ExecuteNonQuery() });
+            return Results.Ok(new { removed = ClearJobsByStatus(conn, st) });
         });
 
         app.MapPost("/api/movies/{id:int}/scrape-samples", async (int id, ScrapeSamplesInput input) =>
@@ -1241,6 +1307,7 @@ public static partial class Api
             return Results.Ok(new { added });
         });
 
+        LoadJobsPaused(db);
         StartAvatarLocalization(db);
         return app;
     }

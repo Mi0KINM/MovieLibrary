@@ -465,13 +465,16 @@ public static partial class Api
     {
         while (true)
         {
+            // 暂停闸门对演员补刮同样生效，否则暂停后后台仍在打刮削后端
+            if (JobsPaused) return;
             // 让路给影片队列；长时间排不空（如 Amane 不可用导致任务卡住）时到点照跑，避免演员无限期不补
             var waited = 0;
-            while (await JobsPendingAsync(db) && waited < ActorAutoScrapeMaxQueueWaitSec)
+            while (!JobsPaused && await JobsPendingAsync(db) && waited < ActorAutoScrapeMaxQueueWaitSec)
             {
                 await Task.Delay(2000);
                 waited += 2;
             }
+            if (JobsPaused) return;
             var batch = TakeActorPendingBatch(ActorAutoScrapeConcurrency);
             if (batch.Count == 0) return;
             await Task.WhenAll(batch.Select(async name =>

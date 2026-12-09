@@ -103,7 +103,8 @@ const app = createApp({
       cropCfg: { rules: [], busy: false, ok: null, msg: '' },
       cropEd: { open: false, scope: 'movie', movieId: 0, code: '', prefix: '', samples: [], sampleIdx: 0, x0: 0.54, x1: 1, imgW: 0, imgH: 0, busy: false, ok: null, msg: '' },
       thumbVer: loadThumbVer(),
-      scrapeJobs: [], jobCounts: { running: 0, queued: 0, done: 0, fail: 0 }, jobTotal: 0,
+      scrapeJobs: [], jobCounts: { running: 0, queued: 0, hold: 0, done: 0, fail: 0 }, jobTotal: 0,
+      jobsPaused: false, jobsBusy: false,
       jobAdd: '', jobsTimer: null, jobsIdle: 0,
       metaDirty: false, metaFlushTimer: null,
       lightbox: { open: false, index: 0 },
@@ -201,9 +202,10 @@ const app = createApp({
       (this.meta.seriesFacets || []).forEach(s => { m[s.name] = s.count; });
       return this.seriesMgr.qDelete.reduce((s, n) => s + (m[n] || 0), 0);
     },
-    jobsActive() { return this.scrapeJobs.filter(j => j.status === 'running' || j.status === 'queued'); },
+    jobsActive() { return this.scrapeJobs.filter(j => j.status === 'running' || j.status === 'queued' || j.status === 'hold'); },
     jobsDone() { return this.scrapeJobs.filter(j => j.status === 'done'); },
-    jobsFail() { return this.scrapeJobs.filter(j => j.status === 'fail'); },
+    jobsFail() { return this.scrapeJobs.filter(j => j.status === 'fail' || j.status === 'cancelled'); },
+    jobsFinished() { return this.jobCounts.done + this.jobCounts.fail; },
     groupedTags() {
       const gm = this.meta.tagGroups || {};
       const map = {};
@@ -1714,8 +1716,9 @@ const app = createApp({
         const prevDone = this.jobCounts.done;
         const prevActive = this.jobCounts.running + this.jobCounts.queued;
         this.scrapeJobs = data.items || [];
-        this.jobCounts = Object.assign({ running: 0, queued: 0, done: 0, fail: 0 }, data.counts || {});
+        this.jobCounts = Object.assign({ running: 0, queued: 0, hold: 0, done: 0, fail: 0 }, data.counts || {});
         this.jobTotal = data.total || 0;
+        this.jobsPaused = !!data.paused;
         const active = this.jobCounts.running + this.jobCounts.queued;
         this.jobsIdle = active ? 0 : this.jobsIdle + 1;
         // 每刮完一条就重拉全量 meta 与首页列表会让批量期间一直在重渲染，改成标脏去抖
@@ -1768,8 +1771,46 @@ const app = createApp({
     async delJob(j) {
       try { await api(`/api/scrape/jobs/${j.id}`, { method: 'DELETE' }); this.loadJobs(); } catch (e) { this.showToast(e.message); }
     },
+    async toggleJobsPause() {
+      if (this.jobsBusy) return;
+      const to = this.jobsPaused ? 'resume' : 'pause';
+      this.jobsBusy = true;
+      try {
+        await api('/api/scrape/jobs/' + to, { method: 'POST' });
+        await this.loadJobs();
+        this.showToast(this.jobsPaused ? '已暂停：在途任务跑完后不再认领新任务' : '已继续：排队任务开始处理');
+      } catch (e) { this.showToast(e.message); }
+      finally { this.jobsBusy = false; }
+    },
+    async cancelJob(j) {
+      try { await api(`/api/scrape/jobs/${j.id}/cancel`, { method: 'POST' }); this.loadJobs(); } catch (e) { this.showToast(e.message); }
+    },
+    async toggleJobHold(j) {
+      try { await api(`/api/scrape/jobs/${j.id}/hold`, { method: 'POST' }); this.loadJobs(); } catch (e) { this.showToast(e.message); }
+    },
+    async cancelAllJobs() {
+      const n = this.jobCounts.running + this.jobCounts.queued + this.jobCounts.hold;
+      if (!n) return;
+      if (!confirm(`取消全部 ${n} 个未完成任务？进行中的会直接中断。`)) return;
+      try {
+        const r = await api('/api/scrape/jobs/cancel-all', { method: 'POST' });
+        this.showToast(`已取消 ${r.cancelled} 个任务`);
+        this.loadJobs();
+      } catch (e) { this.showToast(e.message); }
+    },
+    async retryAllJobs() {
+      const n = this.jobCounts.fail;
+      if (!n) return;
+      if (!confirm(`把 ${n} 个失败任务（含已取消）全部重新排队？`)) return;
+      try {
+        const r = await api('/api/scrape/jobs/retry-all', { method: 'POST' });
+        this.showToast(`已重新排队 ${r.requeued} 个任务`);
+        this.loadJobs();
+      } catch (e) { this.showToast(e.message); }
+    },
     async clearJobs(st) {
-      if (!confirm(st === 'done' ? '清空全部已完成记录？' : '清空全部失败记录？')) return;
+      const label = st === 'done' ? '已完成' : '失败';
+      if (!confirm(`清空全部${label}记录？`)) return;
       try {
         const r = await api('/api/scrape/jobs/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: st }) });
         this.showToast(`已清空 ${r.removed} 条记录`);

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net.Http;
 using System.Reflection;
@@ -78,11 +79,12 @@ public static partial class Api
 
     private sealed record ScrapeAutoResult(bool Ok, string Code, string Title, string Message, int Samples, int Covers, bool Updated, int MovieId);
 
-    private static async Task<ScrapeAutoResult> ScrapeAutoAsync(Db db, string q)
+    private static async Task<ScrapeAutoResult> ScrapeAutoAsync(Db db, string q, CancellationToken tok = default)
     {
         if (q.Length < 2) return new ScrapeAutoResult(false, q, "", "番号无效", 0, 0, false, -1);
-        var lk = await LookupAsync(db, q);
+        var lk = await LookupAsync(db, q, tok);
         if (!lk.Found) return new ScrapeAutoResult(false, q, "", lk.Message, 0, 0, false, -1);
+        tok.ThrowIfCancellationRequested();
         try
         {
             using var conn = db.Open();
@@ -146,10 +148,14 @@ public static partial class Api
             {
                 if (await SaveCoverFromDataUrlAsync(db, id, lk.CoverDataUrl)) covers = 1;
             }
-            var samples = await AddSamplesAsync(conn, id, lk.SampleUrls ?? [], AmaneBase(db), AmaneToken(db));
+            var samples = await AddSamplesAsync(conn, id, lk.SampleUrls ?? [], AmaneBase(db), AmaneToken(db), tok);
             BumpMeta();
             KickActorAutoScrape(db, lk.Cast);
             return new ScrapeAutoResult(true, q, lk.Title, updated ? "已更新同番号条目" : "已入库", samples, covers, updated, id);
+        }
+        catch (OperationCanceledException) when (tok.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -159,8 +165,33 @@ public static partial class Api
 
     private static int _jobsRunner;
     private const string JobsConcurrencyKey = "scrape_concurrency";
+    private const string JobsPausedKey = "scrape_paused";
     private const int DefaultJobsConcurrency = 4;
     private const int MaxJobsConcurrency = 8;
+
+    // 暂停只是 MovieLibrary 侧停止认领，不打断在途请求，也不动 Amane/sidecar 自身的 worker
+    private static int _jobsPaused;
+    internal static bool JobsPaused => Volatile.Read(ref _jobsPaused) == 1;
+
+    internal static void LoadJobsPaused(Db db) =>
+        Volatile.Write(ref _jobsPaused, db.GetSetting(JobsPausedKey, "") == "1" ? 1 : 0);
+
+    internal static void SetJobsPaused(Db db, bool paused)
+    {
+        Volatile.Write(ref _jobsPaused, paused ? 1 : 0);
+        db.SetSetting(JobsPausedKey, paused ? "1" : "0");
+    }
+
+    // running 任务的合作式取消入口：任务 id → 取消令牌，只在本进程内有意义
+    private static readonly ConcurrentDictionary<int, CancellationTokenSource> _jobCancels = new();
+
+    private static bool CancelToken(CancellationTokenSource cts)
+    {
+        try { cts.Cancel(); return true; }
+        catch (ObjectDisposedException) { return false; }
+    }
+
+    internal static bool CancelRunningJob(int id) => _jobCancels.TryGetValue(id, out var cts) && CancelToken(cts);
 
     private static int JobsConcurrency(Db db) =>
         int.TryParse(db.GetSetting(JobsConcurrencyKey, ""), out var n) && n >= 1
@@ -170,6 +201,7 @@ public static partial class Api
     // Amane 侧 worker 池默认 10 并发，串行跑队列等于只用一个槽
     private static void KickJobsRunner(Db db)
     {
+        if (JobsPaused) return;
         if (Interlocked.CompareExchange(ref _jobsRunner, 1, 0) != 0) return;
         _ = Task.Run(async () =>
         {
@@ -182,6 +214,7 @@ public static partial class Api
                 Interlocked.Exchange(ref _jobsRunner, 0);
             }
             // 标志清零后再查一次：与提交任务的新插入交错时，插入方与本方总有一边能看到待跑行
+            if (JobsPaused) return;
             using var chk = db.Open();
             using var c2 = chk.CreateCommand();
             c2.CommandText = "SELECT 1 FROM scrape_jobs WHERE status IN('queued','running') LIMIT 1";
@@ -191,7 +224,7 @@ public static partial class Api
 
     private static async Task JobWorkerLoopAsync(Db db)
     {
-        while (true)
+        while (!JobsPaused)
         {
             (int id, string code)? claim;
             try
@@ -205,24 +238,85 @@ public static partial class Api
             }
             if (claim is null) return;
             var (id, code) = claim.Value;
+            var cts = new CancellationTokenSource();
+            _jobCancels[id] = cts;
+            var cancelled = false;
             ScrapeAutoResult res;
             try
             {
-                res = await ScrapeAutoAsync(db, code);
+                res = await ScrapeAutoAsync(db, code, cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled = true;
+                res = new ScrapeAutoResult(false, code, "", "已取消", 0, 0, false, -1);
             }
             catch (Exception ex)
             {
                 res = new ScrapeAutoResult(false, code, "", RootMsg(ex), 0, 0, false, -1);
             }
+            finally
+            {
+                _jobCancels.TryRemove(id, out _);
+                cts.Dispose();
+            }
             try
             {
-                await FinishJobAsync(db, id, res);
+                if (cancelled) { using var conn = db.Open(); MarkJobCancelled(conn, id); }
+                else await FinishJobAsync(db, id, res);
             }
             catch (Exception ex)
             {
                 Log.Info($"刮削任务 #{id} 状态写回失败：" + RootMsg(ex));
             }
         }
+    }
+
+    // 排队行的单独挂起：认领只看 status='queued'，置成 hold 即被 worker 跳过
+    internal static bool ToggleJobHold(SqliteConnection conn, int id)
+    {
+        using var chk = conn.CreateCommand();
+        chk.CommandText = "SELECT status FROM scrape_jobs WHERE id=$id";
+        chk.Parameters.AddWithValue("$id", id);
+        var st = chk.ExecuteScalar() as string;
+        if (st is not "queued" and not "hold") return false;
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = st == "queued"
+            ? "UPDATE scrape_jobs SET status='hold' WHERE id=$id AND status='queued'"
+            : "UPDATE scrape_jobs SET status='queued' WHERE id=$id AND status='hold'";
+        cmd.Parameters.AddWithValue("$id", id);
+        return cmd.ExecuteNonQuery() > 0;
+    }
+
+    // 失败列「全部恢复」：与单条 retry 同一套字段重置，fail 与 cancelled 一起回队列
+    internal static int RequeueFailedJobs(SqliteConnection conn)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE scrape_jobs SET status='queued', covers=0, stills=0, message='', finished_at='' WHERE status IN('fail','cancelled')";
+        return cmd.ExecuteNonQuery();
+    }
+
+    // UI 已把已取消并入失败计数，故清空 "fail" 一次删两类
+    internal static int ClearJobsByStatus(SqliteConnection conn, string st)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = st == "fail"
+            ? "DELETE FROM scrape_jobs WHERE status IN('fail','cancelled')"
+            : "DELETE FROM scrape_jobs WHERE status=$s";
+        if (st != "fail") cmd.Parameters.AddWithValue("$s", st);
+        return cmd.ExecuteNonQuery();
+    }
+
+    // 排队中与无令牌可中断的僵尸 running 行直接落终态；有令牌的 running 由 worker 写回
+    internal static void MarkJobCancelled(SqliteConnection conn, int id)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            UPDATE scrape_jobs SET status='cancelled', message='已取消', finished_at=datetime('now','localtime')
+            WHERE id=$id AND status IN('queued','hold','running')
+            """;
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.ExecuteNonQuery();
     }
 
     // UPDATE...RETURNING 单语句完成出队与置位，并发 worker 不会认领到同一行
@@ -246,7 +340,7 @@ public static partial class Api
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             UPDATE scrape_jobs SET status=$s, covers=$c, stills=$st, title=$t, message=$m,
-                updated=$u, movie_id=$mid, finished_at=datetime('now','localtime') WHERE id=$id
+                updated=$u, movie_id=$mid, finished_at=datetime('now','localtime') WHERE id=$id AND status='running'
             """;
         cmd.Parameters.AddWithValue("$s", res.Ok ? "done" : "fail");
         cmd.Parameters.AddWithValue("$c", res.Covers);
@@ -278,7 +372,7 @@ public static partial class Api
             cmd.CommandText = """
                 SELECT id, code, status, covers, stills, title, message, updated, movie_id, created_at, finished_at
                 FROM scrape_jobs
-                ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'fail' THEN 2 ELSE 3 END, id DESC
+                ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'hold' THEN 2 WHEN 'fail' THEN 3 WHEN 'cancelled' THEN 4 ELSE 5 END, id DESC
                 LIMIT $lim
                 """;
             cmd.Parameters.AddWithValue("$lim", JobsListLimit);
@@ -301,9 +395,11 @@ public static partial class Api
         }
         var running = counts.GetValueOrDefault("running");
         var queued = counts.GetValueOrDefault("queued");
+        var hold = counts.GetValueOrDefault("hold");
         var done = counts.GetValueOrDefault("done");
-        var fail = counts.GetValueOrDefault("fail");
-        return new { items, counts = new { running, queued, done, fail }, total = counts.Values.Sum() };
+        // 已取消不单列计数，与失败合并成一个数字（行内仍按 status 区分展示）
+        var fail = counts.GetValueOrDefault("fail") + counts.GetValueOrDefault("cancelled");
+        return new { items, paused = JobsPaused, counts = new { running, queued, hold, done, fail }, total = counts.Values.Sum() };
     }
 
     private static string PostersDirStatic = "";
@@ -530,13 +626,13 @@ public static partial class Api
         catch { return []; }
     }
 
-    private static async Task<ScrapeLookupResult> LookupAsync(Db db, string q)
+    private static async Task<ScrapeLookupResult> LookupAsync(Db db, string q, CancellationToken tok = default)
     {
-        if (await SidecarActiveAsync(db)) return await SidecarLookupAsync(db, q);
-        return await AmaneLookup(db, q);
+        if (await SidecarActiveAsync(db)) return await SidecarLookupAsync(db, q, tok);
+        return await AmaneLookup(db, q, tok);
     }
 
-    private static async Task<int> AddSamplesAsync(SqliteConnection conn, int id, string[] urls, string amaneBase, string amaneToken)
+    private static async Task<int> AddSamplesAsync(SqliteConnection conn, int id, string[] urls, string amaneBase, string amaneToken, CancellationToken tok = default)
     {
         var list = urls.Where(u => !string.IsNullOrWhiteSpace(u) && u.StartsWith("http")).ToArray();
         if (list.Length == 0) return 0;
@@ -553,22 +649,24 @@ public static partial class Api
         using var sem = new SemaphoreSlim(6);
         var fetches = pending.Select(async u =>
         {
-            await sem.WaitAsync();
+            await sem.WaitAsync(tok);
             try
             {
                 if (u.StartsWith(amaneBase, StringComparison.OrdinalIgnoreCase))
-                    return (u, bytes: (byte[]?)await AmaneGetBytesAsync(u, amaneToken));
+                    return (u, bytes: (byte[]?)await AmaneGetBytesAsync(u, amaneToken, tok));
                 // sidecar /v1/image 同为回环代理地址，无 token 直取；非回环外链维持不下载
                 if (Uri.TryCreate(u, UriKind.Absolute, out var uu) && IsLoopbackHost(uu.Host))
                     return (u, bytes: (await DownloadRemoteImage(u)).bytes);
                 return (u, bytes: (byte[]?)[]);
             }
+            catch (OperationCanceledException) when (tok.IsCancellationRequested) { throw; }
             catch { return (u, bytes: (byte[]?)null); }
             finally { sem.Release(); }
         });
         var fetched = await Task.WhenAll(fetches);
         foreach (var (u, bytes) in fetched)
         {
+            tok.ThrowIfCancellationRequested();
             if (bytes is null || bytes.Length == 0) continue;
             if (!hashes.Add(Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(bytes)))) continue;
             var ext = ExtFromBytes(bytes);

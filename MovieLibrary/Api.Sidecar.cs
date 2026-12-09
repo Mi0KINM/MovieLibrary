@@ -62,14 +62,15 @@ public static partial class Api
         return false;
     }
 
-    private static async Task<byte[]> SidecarGetBytesAsync(string url)
+    private static async Task<byte[]> SidecarGetBytesAsync(string url, CancellationToken tok = default)
     {
         try
         {
-            using var resp = await SidecarHttp.GetAsync(url);
+            using var resp = await SidecarHttp.GetAsync(url, tok);
             if (!resp.IsSuccessStatusCode) return [];
-            return await resp.Content.ReadAsByteArrayAsync();
+            return await resp.Content.ReadAsByteArrayAsync(tok);
         }
+        catch (OperationCanceledException) when (tok.IsCancellationRequested) { throw; }
         catch { return []; }
     }
 
@@ -132,17 +133,18 @@ public static partial class Api
             SourceUrl: sourceUrl);
     }
 
-    private static async Task<ScrapeLookupResult> SidecarLookupAsync(Db db, string q)
+    private static async Task<ScrapeLookupResult> SidecarLookupAsync(Db db, string q, CancellationToken tok = default)
     {
         var baseU = SidecarBase(db);
         JsonElement root;
         try
         {
-            using var resp = await SidecarHttp.GetAsync($"{baseU}/v1/metadata?code={Uri.EscapeDataString(q)}");
+            using var resp = await SidecarHttp.GetAsync($"{baseU}/v1/metadata?code={Uri.EscapeDataString(q)}", tok);
             if (!resp.IsSuccessStatusCode) return new ScrapeLookupResult(false, $"sidecar 返回 {(int)resp.StatusCode}");
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
             root = doc.RootElement.Clone();
         }
+        catch (OperationCanceledException) when (tok.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             _sidecarCheckedAt = DateTime.MinValue;
@@ -162,7 +164,8 @@ public static partial class Api
         }
         return await MapMetaAsync(meta,
             u => $"{baseU}/v1/image?url={Uri.EscapeDataString(u)}",
-            SidecarGetBytesAsync);
+            // sidecar 是同步接口、无取消端点：取消只能断开本侧请求，服务端那次刮削会自己跑完
+            u => SidecarGetBytesAsync(u, tok));
     }
 
     private static async Task<ActorScrapeResult> SidecarScrapeActorAsync(Db db, string name, bool autoMode)

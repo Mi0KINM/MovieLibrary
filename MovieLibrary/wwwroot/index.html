@@ -612,7 +612,17 @@
         <span class="sj-title">批量刮削</span>
         <button class="btn ghost small" @click="$refs.txtFile.click()" title="每行一个番号，也可空格 / 逗号分隔">导入 txt 名单</button>
         <input type="file" ref="txtFile" accept=".txt,text/plain" style="display:none" @change="importTxt">
-        <span class="tm-stats">{{ jobTotal }} 条记录 · 进行中 {{ jobCounts.running }} · 排队 {{ jobCounts.queued }}</span>
+        <button class="icon-btn" :class="{on: jobsPaused}" :disabled="jobsBusy" @click="toggleJobsPause"
+          :title="jobsPaused ? '继续：恢复认领排队任务' : '暂停：停止认领新任务，在途任务继续跑完'">
+          <svg v-if="jobsPaused" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5l11 7-11 7z"/></svg>
+          <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 5v14M15 5v14"/></svg>
+        </button>
+        <button class="icon-btn del" :disabled="!jobCounts.running && !jobCounts.queued && !jobCounts.hold" @click="cancelAllJobs"
+          title="取消全部排队、暂缓与进行中的任务">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9.5 9.5l5 5M14.5 9.5l-5 5"/></svg>
+        </button>
+        <span class="sj-paused" v-if="jobsPaused">暂停中</span>
+        <span class="tm-stats">进度 {{ jobsFinished }} / {{ jobTotal }} · 进行中 {{ jobCounts.running }} · 排队 {{ jobCounts.queued }} · 暂缓 {{ jobCounts.hold }} · 失败 {{ jobCounts.fail }}</span>
       </div>
       <div class="sj-paste">
         <textarea class="sj-ta" rows="3" v-model="jobAdd" placeholder="输入番号，每行一个或空格 / 逗号分隔，如 SSNI-111 ABP-440" @keydown.ctrl.enter="addJobInput"></textarea>
@@ -620,40 +630,61 @@
       </div>
         <div class="sj-grid">
           <div class="sj-col">
-            <div class="sj-head run"><span>进行中</span><i>{{ jobCounts.running + jobCounts.queued }}</i></div>
+            <div class="sj-head run"><span>进行中</span><i>{{ jobCounts.running + jobCounts.queued + jobCounts.hold }}</i><i class="sj-cxn" v-if="jobCounts.hold">暂缓 {{ jobCounts.hold }}</i></div>
             <div class="sj-list">
               <div class="sj-row" v-for="j in jobsActive" :key="j.id">
-                <span class="sj-dot" :class="{wait: j.status === 'queued'}"></span>
+                <span class="sj-dot" :class="{wait: j.status !== 'running'}"></span>
                 <span class="sj-code">{{ j.code }}</span>
-                <span class="sj-msg">{{ j.status === 'queued' ? '排队中…' : '刮削中…' }}</span>
+                <span class="sj-msg">{{ j.status === 'running' ? '刮削中…' : (j.status === 'hold' ? '已暂缓，不认领' : (jobsPaused ? '排队中（全局暂停）' : '排队中…')) }}</span>
+                <button class="icon-btn" :class="{on: j.status === 'hold'}" :disabled="j.status === 'running'" @click="toggleJobHold(j)"
+                  :title="j.status === 'running' ? '进行中无法暂停，可取消' : (j.status === 'hold' ? '恢复排队，worker 会重新认领' : '单独暂停：不删记录，暂不认领')">
+                  <svg v-if="j.status === 'hold'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5l11 7-11 7z"/></svg>
+                  <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 5v14M15 5v14"/></svg>
+                </button>
+                <button class="icon-btn del" @click="cancelJob(j)" :title="j.status === 'running' ? '中断本次刮削并标记已取消' : '移出队列，不删除记录'">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M19 5L5 19M5 5l14 14"/></svg>
+                </button>
               </div>
               <p v-if="!jobsActive.length" class="sj-empty">暂无进行中任务</p>
             </div>
           </div>
           <div class="sj-col">
             <div class="sj-head done"><span>已完成</span><i>{{ jobCounts.done }}</i><em v-if="jobsDone.length && jobsDone.length < jobCounts.done" class="sj-cap">（最近 {{ jobsDone.length }} 条）</em>
-              <button class="btn ghost small" v-if="jobCounts.done" @click="clearJobs('done')">清空</button>
+              <button class="icon-btn del trash" v-if="jobCounts.done" @click="clearJobs('done')" title="清空已完成记录">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 7V5h4v2M6 7l1 13h10l1-13"/></svg>
+              </button>
             </div>
             <div class="sj-list">
               <div class="sj-row" v-for="j in jobsDone" :key="j.id">
                 <span class="sj-code">{{ j.code }}</span>
                 <span class="sj-msg" :title="j.title">{{ j.title }}<em v-if="j.updated">（更新）</em></span>
                 <span class="sj-nums"><i>封面 {{ j.covers }}</i><i>剧照 {{ j.stills }}</i></span>
-                <button class="btn ghost small" @click="delJob(j)" title="删除记录">×</button>
+                <button class="icon-btn del trash" @click="delJob(j)" title="删除记录">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 7V5h4v2M6 7l1 13h10l1-13"/></svg>
+                </button>
               </div>
               <p v-if="!jobsDone.length" class="sj-empty">暂无已完成任务</p>
             </div>
           </div>
           <div class="sj-col">
             <div class="sj-head fail"><span>失败</span><i>{{ jobCounts.fail }}</i><em v-if="jobsFail.length && jobsFail.length < jobCounts.fail" class="sj-cap">（最近 {{ jobsFail.length }} 条）</em>
-              <button class="btn ghost small" v-if="jobCounts.fail" @click="clearJobs('fail')">清空</button>
+              <button class="icon-btn retry" v-if="jobCounts.fail" @click="retryAllJobs" title="全部重新排队（含已取消）">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v5h-5"/></svg>
+              </button>
+              <button class="icon-btn del trash" v-if="jobCounts.fail" @click="clearJobs('fail')" title="清空失败记录（含已取消）">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 7V5h4v2M6 7l1 13h10l1-13"/></svg>
+              </button>
             </div>
             <div class="sj-list">
               <div class="sj-row" v-for="j in jobsFail" :key="j.id">
                 <span class="sj-code">{{ j.code }}</span>
-                <span class="sj-msg err" :title="j.message">{{ j.message }}</span>
-                <button class="btn ghost small" @click="retryJob(j)">重试</button>
-                <button class="btn ghost small" @click="delJob(j)" title="删除记录">×</button>
+                <span class="sj-msg" :class="j.status === 'cancelled' ? 'cancelled' : 'err'" :title="j.message">{{ j.message }}</span>
+                <button class="icon-btn retry" @click="retryJob(j)" title="重新排队">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v5h-5"/></svg>
+                </button>
+                <button class="icon-btn del trash" @click="delJob(j)" title="删除记录">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 7V5h4v2M6 7l1 13h10l1-13"/></svg>
+                </button>
               </div>
               <p v-if="!jobsFail.length" class="sj-empty">暂无失败任务</p>
             </div>
