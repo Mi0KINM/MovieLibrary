@@ -74,7 +74,7 @@ const app = createApp({
       filters: { q: '', tags: [], series: '', cast: '', label: '', minRate: 0, year: '', sort: 'added' },
       section: 'library',
       facetTab: 'tags',
-      actorTab: 'active', actorPage: 1, actorPageSize: 30, avatarLoading: false, actorDetail: null, actorInfoEdit: null,
+      actorTab: 'active', actorPage: 1, actorPageSize: 30, avatarLoading: false, actorDetail: null, actorInfoEdit: null, actorReturn: null,
       actorScrape: { busy: false, msg: '', candidates: [], showCandidates: false }, actorAvatarUploading: false,
       facetFocus: '',
       tagPicker: { open: false, q: '' },
@@ -411,7 +411,15 @@ const app = createApp({
         this.actorScrape = { busy: false, msg: '', candidates: [], showCandidates: false };
       } catch (e) { this.showToast(e.message); }
     },
-    closeActorDetail() { this.actorDetail = null; this.actorInfoEdit = null; this.actorScrape = { busy: false, msg: '', candidates: [], showCandidates: false }; },
+    closeActorDetail() {
+      this.actorDetail = null; this.actorInfoEdit = null; this.actorScrape = { busy: false, msg: '', candidates: [], showCandidates: false };
+      const back = this.actorReturn;
+      this.actorReturn = null;
+      if (back == null) return;
+      this.section = 'library';
+      const m = this.movies.find(x => x.id === back);
+      if (m) this.detail = m;
+    },
     isLocked(field) { return (this.actorDetail && this.actorDetail.lockedFields || []).includes(field); },
     fmtHeight(s) {
       const t = (s || '').trim();
@@ -508,8 +516,9 @@ const app = createApp({
       this.actorPage = 1;
       if (this.section === 'library') this.reload();
     },
-    setSection(s) { this.flushMeta(false); this.section = s; if (s === 'tags') this.facetTab = 'tags'; if (s === 'actors') { this.actorPage = 1; this.actorDetail = null; this.actorInfoEdit = null; } if (s === 'library') this.reload(); },
-    pickFacet(name) {
+    setSection(s) { this.flushMeta(false); this.section = s; this.actorReturn = null; if (s === 'tags') this.facetTab = 'tags'; if (s === 'actors') { this.actorPage = 1; this.actorDetail = null; this.actorInfoEdit = null; } if (s === 'library') this.reload(); },
+    filterByActor(name) {
+      this.actorDetail = null; this.actorInfoEdit = null; this.actorReturn = null;
       this.filters.cast = name;
       this.section = 'library';
       this.reload();
@@ -528,10 +537,14 @@ const app = createApp({
       return (s || '').split(/[,，、/;| ]+/).map(x => x.trim()).filter(Boolean);
     },
     goCast(name) {
-      this.detail = null;
-      this.filters.cast = name;
-      this.section = 'library';
-      this.reload();
+      const fromLib = this.section === 'library';
+      const movie = this.detail;
+      this.openActor(name).then(() => {
+        if (!this.actorDetail) return;
+        this.actorReturn = fromLib && movie ? movie.id : null;
+        this.detail = null;
+        if (fromLib) { this.flushMeta(false); this.section = 'actors'; }
+      });
     },
     goLabel(name) {
       this.detail = null;

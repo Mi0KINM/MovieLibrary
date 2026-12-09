@@ -455,8 +455,7 @@ input, select, textarea { font-family: inherit; }
 .crop-scope input[type=radio] { accent-color: var(--accent); }
 .crop-pfx { width: 110px; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 7px; padding: 4px 8px; font-size: 12.5px; }
 .crop-pfx:disabled { opacity: .5; }
-/* 详情页裁切徽标与入口 */
-.crop-badge { position: absolute; top: 8px; left: 8px; z-index: 2; background: var(--accent); color: var(--accent-ink); font-size: 11px; font-weight: 600; border-radius: 6px; padding: 2px 8px; }
+/* 详情页裁切入口 */
 .crop-edit-btn { position: absolute; left: 8px; bottom: 8px; z-index: 2; padding: 5px 10px; font-size: 12px; opacity: 0; transition: opacity .15s; backdrop-filter: blur(4px); }
 .drawer-poster:hover .crop-edit-btn { opacity: 1; }
 
@@ -630,6 +629,8 @@ input, select, textarea { font-family: inherit; }
 .ad-name-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .ad-name { font-size: 25px; font-weight: 700; color: var(--text); letter-spacing: .5px; }
 .ad-sub { margin: 0; font-size: 13px; color: var(--muted); }
+.ad-sub.link { cursor: pointer; }
+.ad-sub.link:hover { color: var(--accent); text-decoration: underline; }
 .ad-body { display: flex; flex-wrap: wrap; gap: 24px; align-items: stretch; margin-top: 14px; }
 .ad-left { flex: 0 0 auto; min-width: 260px; }
 .ad-fields { display: grid; grid-template-columns: 1fr; gap: 8px; }

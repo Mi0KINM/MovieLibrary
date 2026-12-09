@@ -166,8 +166,8 @@
           <p class="card-meta">{{ m.cast || '—' }}</p>
           <star-display :rating="m.rating"></star-display>
           <div class="card-tags" v-if="m.series || m.tags.length">
-            <span class="minitag series" v-if="m.series" @click.stop="setSeries(m.series)" title="按系列筛选">{{ m.series }}</span>
-            <span class="minitag" v-for="t in m.tags.slice(0,4)" :key="t" @click.stop="setTag(t)">{{ t }}</span>
+            <span class="minitag series" v-if="m.series" @click.stop="pickSeriesView(m.series)" title="按系列筛选">{{ m.series }}</span>
+            <span class="minitag" v-for="t in m.tags.slice(0,4)" :key="t" @click.stop="pickTagView(t)">{{ t }}</span>
           </div>
         </div>
       </article>
@@ -180,9 +180,9 @@
           <td class="t-title">{{ m.title }}<span class="t-hl" v-if="m.attachments.length" title="剧照数量"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.6"/><path d="M21 15.5l-5-5L5 19"/></svg>{{ m.attachments.length }}</span></td>
           <td>{{ m.year || '—' }}</td>
           <td>{{ m.director || '—' }}</td>
-          <td><span class="minitag series" v-if="m.series" @click.stop="setSeries(m.series)">{{ m.series }}</span><template v-else>—</template></td>
+          <td><span class="minitag series" v-if="m.series" @click.stop="pickSeriesView(m.series)">{{ m.series }}</span><template v-else>—</template></td>
           <td class="t-rate"><star-display :rating="m.rating"></star-display><span class="rate-num">{{ m.rating ? m.rating.toFixed(1) : '' }}</span></td>
-          <td><span class="minitag" v-for="t in m.tags" :key="t" @click.stop="setTag(t)">{{ t }}</span></td>
+          <td><span class="minitag" v-for="t in m.tags" :key="t" @click.stop="pickTagView(t)">{{ t }}</span></td>
           <td class="t-review">{{ m.review || '—' }}</td>
         </tr>
       </tbody>
@@ -226,7 +226,7 @@
         </div>
       </template>
       <template v-if="section==='actors' && actorDetail">
-        <div class="ad-topbar"><button class="btn ghost small ad-back" @click="closeActorDetail" title="返回演员列表"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
+        <div class="ad-topbar"><button class="btn ghost small ad-back" @click="closeActorDetail" :title="actorReturn!=null ? '返回该片详情' : '返回演员列表'"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
         <div class="ad-hero">
           <div class="ad-avatar">
             <img v-if="actorDetail.cover" :src="tsrc(actorDetail.cover)" :alt="actorDetail.name">
@@ -242,7 +242,7 @@
               <div class="ad-name-row">
                 <span class="ad-name">{{ actorDetail.name }}</span>
                 <span class="actor-cat" :class="actorDetail.cat || 'active'" style="position:static;opacity:1">{{ {active:'活跃', retired:'引退', trans:'人妖'}[actorDetail.cat || 'active'] }}</span>
-                <span class="ad-sub">共 {{ actorDetail.movies.length }} 部作品</span>
+                <span class="ad-sub link" @click="filterByActor(actorDetail.name)" title="在片库中按此演员筛选">共 {{ actorDetail.movies.length }} 部作品</span>
                 <span class="ad-actions" v-if="!actorInfoEdit">
                   <button class="btn ghost small" @click="startEditInfo">编辑资料</button>
                   <button class="btn small" @click="actorScrapeRun(null)" :disabled="actorScrape.busy">{{ actorScrape.busy ? '刮削中…' : '刮削资料' }}</button>
@@ -663,7 +663,6 @@
             <img v-if="detail.poster || detail.thumb" :src="tsrc(detail.poster || detail.thumb)" :alt="detail.title">
             <div v-else class="poster-ph big" :style="{background: phColor(detail)}">{{ detail.title.charAt(0) }}</div>
             <div class="card-rate" v-if="detail.rating>0">{{ detail.rating.toFixed(1) }}</div>
-            <span class="crop-badge" v-if="detail.cropW != null">自定义裁切</span>
             <button class="btn ghost crop-edit-btn" v-if="detail.poster" @click="openCropEditor({ movie: detail })">调整小 cover</button>
           </div>
           <div class="drawer-rows">
@@ -678,13 +677,13 @@
             <div class="dsub" v-if="detail.code">{{ detail.title }}</div>
             <div class="drow" v-if="detail.originalTitle && detail.originalTitle !== detail.title"><span class="k">原题</span><span class="v">{{ detail.originalTitle }}</span></div>
             <div class="dgrid">
-              <div class="drow" v-if="detail.cast"><span class="k">主演</span><span class="v"><template v-for="(n, i) in castList(detail.cast)"><a :key="'a'+i" @click="goCast(n)" title="按此演员筛选片库">{{ n }}</a><span :key="'s'+i" v-if="i < castList(detail.cast).length - 1">, </span></template></span></div>
+              <div class="drow" v-if="detail.cast"><span class="k">主演</span><span class="v"><template v-for="(n, i) in castList(detail.cast)"><a :key="'a'+i" @click="goCast(n)" title="查看演员详情">{{ n }}</a><span :key="'s'+i" v-if="i < castList(detail.cast).length - 1">, </span></template></span></div>
               <div class="drow"><span class="k">导演</span><span class="v">{{ detail.director || '—' }}</span></div>
               <div class="drow" v-if="detail.duration"><span class="k">时长</span><span class="v">{{ detail.duration }} 分钟</span></div>
               <div class="drow" v-if="detail.releaseDate"><span class="k">发行日</span><span class="v">{{ detail.releaseDate }}</span></div>
               <div class="drow" v-if="detail.company"><span class="k">公司</span><span class="v">{{ detail.company }}</span></div>
               <div class="drow" v-if="detail.label"><span class="k">厂牌</span><span class="v"><a @click="goLabel(detail.label)" title="按此厂牌筛选片库">{{ detail.label }}</a></span></div>
-              <div class="drow" v-if="detail.series"><span class="k">系列</span><span class="v"><a @click="setSeries(detail.series);detail=null" title="按系列筛选">{{ detail.series }}</a></span></div>
+              <div class="drow" v-if="detail.series"><span class="k">系列</span><span class="v"><a @click="pickSeriesView(detail.series);detail=null" title="按系列筛选">{{ detail.series }}</a></span></div>
               <div class="drow" v-if="detail.source"><span class="k">来源</span><span class="v">{{ detail.source }}</span></div>
             </div>
             <div class="drow">
@@ -698,7 +697,7 @@
             <div class="drow" v-if="detail.tags.length">
               <span class="k">标签</span>
               <span class="v chips">
-                <span class="minitag" v-for="t in detail.tags" :key="t" @click="setTag(t);detail=null">{{ t }}</span>
+                <span class="minitag" v-for="t in detail.tags" :key="t" @click="pickTagView(t);detail=null">{{ t }}</span>
               </span>
             </div>
           </div>
