@@ -9,9 +9,15 @@ internal sealed class TempDb : IDisposable
     public string Path { get; }
 
     public TempDb()
+        : this(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "mltest_" + Guid.NewGuid().ToString("N") + ".db"))
     {
-        Path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "mltest_" + Guid.NewGuid().ToString("N") + ".db");
-        Db = new Db(Path);
+    }
+
+    // 复用同一路径再次构造可重跑一次启动迁移
+    public TempDb(string path)
+    {
+        Path = path;
+        Db = new Db(path);
     }
 
     public SqliteConnection Open() => Db.Open();

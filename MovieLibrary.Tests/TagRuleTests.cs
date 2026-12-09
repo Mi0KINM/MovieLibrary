@@ -1,3 +1,4 @@
+using Microsoft.Data.Sqlite;
 using Xunit;
 
 namespace MovieLibrary.Tests;
@@ -60,5 +61,33 @@ public class TagRuleTests
         Api.ReplaceTags(conn, 1, new[] { "old", "keep", "keep" });
         Assert.Equal(new[] { "KEEP", "NEW" }, db.Column("SELECT tag FROM movie_tags WHERE movie_id=1 ORDER BY tag"));
         Assert.Contains("KEEP", db.Column("SELECT name FROM tags"));
+    }
+
+    [Fact]
+    public void ReplaceTags_提交缺隐藏标签时保留其关联()
+    {
+        using var db = new TempDb();
+        db.Exec("INSERT INTO movies(id,title) VALUES(1,'t')");
+        db.Exec("INSERT INTO movie_tags(movie_id,tag) VALUES(1,'HIDDEN'),(1,'GONE'),(1,'STAY')");
+        db.Exec("INSERT INTO tag_hidden(name) VALUES('HIDDEN')");
+        using var conn = db.Open();
+        // 隐藏标签不出现在前端提交里，等价于只交 STAY；未隐藏的旧标签仍应被替换掉
+        Api.ReplaceTags(conn, 1, new[] { "STAY" });
+        Assert.Equal(new[] { "HIDDEN", "STAY" }, db.Column("SELECT tag FROM movie_tags WHERE movie_id=1 ORDER BY tag"));
+        // 隐藏只管显示，同名标签再次录入照常入库
+        Assert.Contains("HIDDEN", Api.NormalizeTags(conn, new[] { " hidden " }));
+    }
+
+    [Fact]
+    public void 旧丢弃规则启动迁移为隐藏标签()
+    {
+        var seed = new TempDb();
+        seed.Exec("INSERT INTO tag_rules(source,target) VALUES('ZZ',''),('KEEP','NEW')");
+        SqliteConnection.ClearAllPools();
+        var again = new TempDb(seed.Path);
+        Assert.Contains("ZZ", again.Column("SELECT name FROM tag_hidden"));
+        Assert.Equal(new[] { "KEEP" }, again.Column("SELECT source FROM tag_rules"));
+        again.Dispose();
+        seed.Dispose();
     }
 }

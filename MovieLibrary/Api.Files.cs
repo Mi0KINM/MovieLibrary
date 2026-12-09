@@ -152,7 +152,7 @@ public static partial class Api
             cmd.Parameters.AddWithValue("$director", fallback.Director);
             cmd.Parameters.AddWithValue("$cast", fallback.Cast);
             cmd.Parameters.AddWithValue("$company", fallback.Company);
-            cmd.Parameters.AddWithValue("$series", fallback.Series);
+            cmd.Parameters.AddWithValue("$series", MapSeries(conn, fallback.Series));
             cmd.Parameters.AddWithValue("$original_title", fallback.OriginalTitle);
             cmd.Parameters.AddWithValue("$label", fallback.Label);
             cmd.Parameters.AddWithValue("$source", fallback.Source);

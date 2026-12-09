@@ -96,6 +96,23 @@ public static partial class Api
             return Results.Ok(new { items, total, page, pageSize });
         });
 
+        // 一键导出片库番号：纯文本每行一个，排序与列表 sort=code 一致（先按长度再按字母）
+        app.MapGet("/api/export/codes", (HttpResponse resp) =>
+        {
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT code FROM movies
+                WHERE deleted_at IS NULL AND TRIM(code) <> ''
+                ORDER BY length(code), code COLLATE NOCASE ASC, id DESC
+                """;
+            var codes = new List<string>();
+            using (var r = cmd.ExecuteReader())
+                while (r.Read()) codes.Add(r.GetString(0));
+            resp.Headers.ContentDisposition = $"attachment; filename=\"codes-{DateTime.Now:yyyyMMdd}.txt\"";
+            return Results.Text(string.Join("\r\n", codes), "text/plain; charset=utf-8");
+        });
+
         app.MapGet("/api/movies/{id:int}", (int id) =>
         {
             using var conn = db.Open();
@@ -143,7 +160,7 @@ public static partial class Api
                         code=$code, release_date=$release_date, duration=$duration,
                         rating=$rating, review=$review, comment=$comment, poster=$poster, thumb=$thumb WHERE id=$id
                     """;
-                BindInput(cmd, input);
+                BindInput(conn, cmd, input);
                 var newPoster = input.Poster?.Trim() ?? "";
                 var thumb = newPoster == old.Poster ? old.Thumb : newPoster;
                 cmd.Parameters["$thumb"].Value = thumb;
@@ -193,10 +210,12 @@ public static partial class Api
                 SELECT name, n FROM (
                     SELECT mt.tag AS name, COUNT(*) AS n FROM movie_tags mt
                     JOIN movies m ON m.id = mt.movie_id
-                    WHERE m.deleted_at IS NULL GROUP BY mt.tag
+                    WHERE m.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM tag_hidden h WHERE h.name = mt.tag)
+                    GROUP BY mt.tag
                     UNION
                     SELECT name, (SELECT COUNT(*) FROM movie_tags mt JOIN movies m ON m.id = mt.movie_id
                         WHERE mt.tag = tags.name AND m.deleted_at IS NULL) AS n FROM tags
+                    WHERE NOT EXISTS(SELECT 1 FROM tag_hidden h WHERE h.name = tags.name)
                 ) ORDER BY n DESC, name;
                 """;
             var tags = new List<object>();
@@ -259,10 +278,23 @@ public static partial class Api
             cmd.CommandText = "SELECT COUNT(*) FROM movies WHERE deleted_at IS NULL AND created_at LIKE $prefix";
             cmd.Parameters.AddWithValue("$prefix", DateTime.Now.Year + "%");
             var thisYear = Convert.ToInt32(cmd.ExecuteScalar());
-            cmd.CommandText = "SELECT source, target FROM tag_rules ORDER BY source";
+            cmd.CommandText = "SELECT source, target FROM tag_rules WHERE TRIM(target) <> '' ORDER BY source";
             var tagRules = new List<object>();
             using (var r = cmd.ExecuteReader())
                 while (r.Read()) tagRules.Add(new { source = r.GetString(0), target = r.GetString(1) });
+            cmd.CommandText = "SELECT source, target FROM series_rules ORDER BY source";
+            var seriesRules = new List<object>();
+            using (var r = cmd.ExecuteReader())
+                while (r.Read()) seriesRules.Add(new { source = r.GetString(0), target = r.GetString(1) });
+            cmd.CommandText = """
+                SELECT h.name,
+                    (SELECT COUNT(*) FROM movie_tags mt JOIN movies m ON m.id = mt.movie_id
+                        WHERE mt.tag = h.name AND m.deleted_at IS NULL) AS n
+                FROM tag_hidden h ORDER BY n DESC, h.name;
+                """;
+            var deletedTags = new List<object>();
+            using (var r = cmd.ExecuteReader())
+                while (r.Read()) deletedTags.Add(new { name = r.GetString(0), count = r.GetInt32(1) });
             cmd.CommandText = "SELECT tag, grp FROM tag_group WHERE grp <> ''";
             var tagGroups = new Dictionary<string, string>();
             using (var r = cmd.ExecuteReader())
@@ -278,7 +310,7 @@ public static partial class Api
                 cc.Parameters.AddRange(cp.ToArray());
                 composites.Add(new { name = cname, level = c.Level, members = c.Members, count = Convert.ToInt32(cc.ExecuteScalar()) });
             }
-            var payload = new { tags, years, series, seriesFacets, labelFacets, actors, tagRules, tagGroups, tagGroupOrder, composites, stats = new { total, avg = Math.Round(avg, 2), thisYear } };
+            var payload = new { tags, years, series, seriesFacets, labelFacets, actors, tagRules, seriesRules, deletedTags, tagGroups, tagGroupOrder, composites, stats = new { total, avg = Math.Round(avg, 2), thisYear } };
             // 用构建前读到的版本号入缓存：构建期间若有写入（版本已前进），下次请求自然失效重建
             Volatile.Write(ref _metaCache, new MetaCache(ver, payload));
             return Results.Ok(payload);
@@ -316,37 +348,79 @@ public static partial class Api
             using var conn = db.Open();
             using var tx = conn.BeginTransaction();
             var comps = LoadComposites(conn);
-            var removed = new List<string>();
+            var hidden = new List<string>();
+            var composites = new List<string>();
             foreach (var raw in input.Tags ?? [])
             {
                 var t = NormTag(raw);
                 if (t.Length == 0) continue;
-                removed.Add(t);
-                if (comps.ContainsKey(t)) continue;
+                if (comps.ContainsKey(t)) { composites.Add(t); continue; }
+                using var hid = conn.CreateCommand();
+                hid.CommandText = """
+                    INSERT INTO tag_hidden(name) VALUES($t)
+                    ON CONFLICT(name) DO UPDATE SET hidden_at = datetime('now','localtime')
+                    """;
+                hid.Parameters.AddWithValue("$t", t);
+                hid.ExecuteNonQuery();
+                hidden.Add(t);
+            }
+            if (composites.Count > 0) PruneComposites(conn, composites);
+            tx.Commit();
+            return Results.Ok(new { ok = true, hidden = hidden.Count, composites = composites.Count });
+        });
+
+        app.MapPost("/api/tags/restore", (TagDeleteInput input) =>
+        {
+            using var conn = db.Open();
+            using var tx = conn.BeginTransaction();
+            var restored = 0;
+            foreach (var raw in input.Tags ?? [])
+            {
+                var t = NormTag(raw);
+                if (t.Length == 0) continue;
                 using var del = conn.CreateCommand();
-                del.CommandText = "DELETE FROM movie_tags WHERE tag=$t";
+                del.CommandText = "DELETE FROM tag_hidden WHERE name=$t";
+                del.Parameters.AddWithValue("$t", t);
+                restored += del.ExecuteNonQuery();
+                // 关联数据一直在 movie_tags 里，但注册表可能缺行（早期版本删过），补回来才能进标签列表
+                using var reg = conn.CreateCommand();
+                reg.CommandText = "INSERT OR IGNORE INTO tags(name) SELECT DISTINCT tag FROM movie_tags WHERE tag=$t";
+                reg.Parameters.AddWithValue("$t", t);
+                reg.ExecuteNonQuery();
+            }
+            tx.Commit();
+            return Results.Ok(new { ok = true, restored });
+        });
+
+        // 隐藏语义下唯一的真删除出口，仅限已在已删除名单里的标签，避免误删在用标签
+        app.MapPost("/api/tags/purge", (TagDeleteInput input) =>
+        {
+            using var conn = db.Open();
+            using var tx = conn.BeginTransaction();
+            var names = new List<string>();
+            foreach (var raw in input.Tags ?? [])
+            {
+                var t = NormTag(raw);
+                if (t.Length == 0) continue;
+                using var chk = conn.CreateCommand();
+                chk.CommandText = "SELECT 1 FROM tag_hidden WHERE name=$t";
+                chk.Parameters.AddWithValue("$t", t);
+                if (chk.ExecuteScalar() is null) continue;
+                using var del = conn.CreateCommand();
+                del.CommandText = """
+                    DELETE FROM movie_tags WHERE tag=$t;
+                    DELETE FROM tag_group WHERE tag=$t;
+                    DELETE FROM tags WHERE name=$t;
+                    DELETE FROM tag_rules WHERE source=$t;
+                    DELETE FROM tag_hidden WHERE name=$t;
+                    """;
                 del.Parameters.AddWithValue("$t", t);
                 del.ExecuteNonQuery();
-                using var delGrp = conn.CreateCommand();
-                delGrp.CommandText = "DELETE FROM tag_group WHERE tag=$t";
-                delGrp.Parameters.AddWithValue("$t", t);
-                delGrp.ExecuteNonQuery();
-                using var delReg = conn.CreateCommand();
-                delReg.CommandText = "DELETE FROM tags WHERE name=$t";
-                delReg.Parameters.AddWithValue("$t", t);
-                delReg.ExecuteNonQuery();
-                using var rule = conn.CreateCommand();
-                rule.CommandText = "INSERT OR REPLACE INTO tag_rules(source,target) VALUES($t,'')";
-                rule.Parameters.AddWithValue("$t", t);
-                rule.ExecuteNonQuery();
-                using var rechain = conn.CreateCommand();
-                rechain.CommandText = "UPDATE tag_rules SET target='' WHERE target=$t";
-                rechain.Parameters.AddWithValue("$t", t);
-                rechain.ExecuteNonQuery();
+                names.Add(t);
             }
-            if (removed.Count > 0) PruneComposites(conn, removed);
+            if (names.Count > 0) PruneComposites(conn, names);
             tx.Commit();
-            return Results.Ok(new { ok = true });
+            return Results.Ok(new { ok = true, purged = names.Count });
         });
 
         app.MapPost("/api/series/rename", (TagRenameInput input) =>
@@ -355,11 +429,9 @@ public static partial class Api
             var target = input.Target?.Trim() ?? "";
             if (src.Length == 0 || target.Length == 0) return Results.BadRequest("系列名不能为空");
             using var conn = db.Open();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "UPDATE movies SET series=$t WHERE series=$s";
-            cmd.Parameters.AddWithValue("$t", target);
-            cmd.Parameters.AddWithValue("$s", src);
-            var n = cmd.ExecuteNonQuery();
+            using var tx = conn.BeginTransaction();
+            var n = ApplySeriesRules(conn, src, target);
+            tx.Commit();
             return Results.Ok(new { ok = true, affected = n });
         });
 
@@ -379,12 +451,28 @@ public static partial class Api
             return Results.Ok(new { ok = true, affected = total });
         });
 
+        app.MapPost("/api/series/rule/delete", (TagRuleDeleteInput input) =>
+        {
+            var source = input.Source?.Trim() ?? "";
+            if (source.Length == 0) return Results.BadRequest("规则来源不能为空");
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM series_rules WHERE source=$s";
+            cmd.Parameters.AddWithValue("$s", source);
+            var n = cmd.ExecuteNonQuery();
+            return Results.Ok(new { ok = true, affected = n });
+        });
+
         app.MapPost("/api/tags/add", (TagAddInput input) =>
         {
             var tag = NormTag(input.Tag);
             if (tag.Length == 0) return Results.BadRequest("标签名不能为空");
             using var conn = db.Open();
             if (LoadComposites(conn).ContainsKey(tag)) return Results.BadRequest("该名已是复合标签");
+            using var hid = conn.CreateCommand();
+            hid.CommandText = "SELECT 1 FROM tag_hidden WHERE name=$t";
+            hid.Parameters.AddWithValue("$t", tag);
+            if (hid.ExecuteScalar() is not null) return Results.BadRequest("该标签在已删除列表中，请先在已删除页恢复");
             using var cmd = conn.CreateCommand();
             cmd.CommandText = "INSERT OR IGNORE INTO tags(name) VALUES($t)";
             cmd.Parameters.AddWithValue("$t", tag);

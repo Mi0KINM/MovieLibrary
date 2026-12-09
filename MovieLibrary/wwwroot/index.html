@@ -49,6 +49,9 @@
     <div class="stats" v-if="meta.stats.total > 0">
       <span><b>{{ meta.stats.total }}</b> 部</span>
     </div>
+    <button class="icon-btn top" v-if="meta.stats.total > 0" @click="exportCodes" title="导出片库番号（文本，每行一个）">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 3h7v7"/><path d="M21 3l-8.5 8.5"/><path d="M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg>
+    </button>
     <div class="search">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
       <input v-model="filters.q" @input="onSearch" :placeholder="section==='actors' ? '搜索演员…' : section==='companies' ? '搜索厂牌…' : '搜索片名 / 导演 / 主演 / 公司 / 系列…'">
@@ -313,15 +316,16 @@
             <div class="cfg-backend tm-tabs">
               <button :class="{on: tagMgr.tab==='tags'}" @click="tagMgr.tab='tags'">标签</button>
               <button :class="{on: tagMgr.tab==='comps'}" @click="tagMgr.tab='comps'">复合 <i class="tm-tabn">{{ (meta.composites || []).length }}</i></button>
-              <button :class="{on: tagMgr.tab==='rules'}" @click="tagMgr.tab='rules'">规则 <i class="tm-tabn">{{ (meta.tagRules || []).length }}</i></button>
-              <button :class="{on: tagMgr.tab==='groups'}" @click="tagMgr.tab='groups'">分组排序</button>
+              <button :class="{on: tagMgr.tab==='rules'}" @click="tagMgr.tab='rules'">规则 <i class="tm-tabn">{{ (meta.tagRules || []).length + (meta.seriesRules || []).length }}</i></button>
+              <button :class="{on: tagMgr.tab==='groups'}" @click="tagMgr.tab='groups'">分组</button>
+              <button :class="{on: tagMgr.tab==='deleted'}" @click="tagMgr.tab='deleted'">已删除 <i class="tm-tabn">{{ (meta.deletedTags || []).length }}</i></button>
             </div>
             <input class="tm-search" v-model.trim="mgrQ" placeholder="搜索标签 / 系列 / 复合…">
-            <span class="tm-stats">{{ meta.tags.length }} 个标签 · 已选 {{ tagMgr.sel.length }}</span>
+            <span class="tm-stats">{{ tmStatsText }}</span>
           </div>
           <div class="tm-grid">
             <div class="tm-leftcol">
-              <div class="tm-subrow"><span class="tm-subtitle">标签管理</span></div>
+              <div class="tm-subrow"><span class="tm-subtitle">{{ tmSubtitle }}</span></div>
               <div v-if="tagMgr.tab==='tags'" class="tm-left">
               <div class="tm-row2" v-for="t in mgrTags" :key="t.name" draggable="true"
                 :class="{sel: tagMgr.sel.includes(t.name)}"
@@ -350,17 +354,31 @@
                 <div v-if="!mgrComps.length" class="tm-empty">暂无复合标签——在工作台「复合」落区拖入 ≥2 个标签 / 复合创建</div>
               </div>
               <div v-else-if="tagMgr.tab==='rules'" class="tm-rules">
-            <div class="tm-row" v-for="r in meta.tagRules" :key="r.source">
-              <span class="tm-name">{{ r.source }}</span>
-              <span class="tm-rule-arrow">→</span>
-              <span class="tm-name" :class="{'tm-rule-drop': !r.target}">{{ r.target || '（丢弃）' }}</span>
-              <span class="tm-spacer"></span>
-              <button class="btn ghost small danger" :disabled="tagMgr.busy" @click="delTagRule(r.source)" title="撤销后今后导入不再自动替换此标签；已替换过的存量不受影响">撤销</button>
-            </div>
-            <div v-if="!(meta.tagRules && meta.tagRules.length)" class="tm-empty">暂无规则——改名 / 合并 / 删除操作会自动记录到这里</div>
-            <p class="tm-rule-hint">规则对今后的导入与刮削自动生效；撤销仅停止后续替换，不会还原已经改过的标签。</p>
-          </div>
-          <div v-else class="tm-groups">
+                <div class="tm-rsec">标签规则</div>
+                <div class="tm-row" v-for="r in meta.tagRules" :key="r.source" draggable="true"
+                  @dragstart="onRuleDragStart($event, r.source, false)" title="拖到右侧工作台「解除」可批量处理">
+                  <span class="grip">⠿</span>
+                  <span class="tm-name">{{ r.source }}</span>
+                  <span class="tm-rule-arrow">→</span>
+                  <span class="tm-name">{{ r.target }}</span>
+                  <span class="tm-spacer"></span>
+                  <button class="btn ghost small danger" :disabled="tagMgr.busy" @click="delTagRule(r.source)" title="解除后今后导入不再自动替换此标签；已替换过的存量不受影响">解除</button>
+                </div>
+                <div v-if="!(meta.tagRules && meta.tagRules.length)" class="tm-empty">暂无标签规则——改名 / 合并操作会自动记录到这里</div>
+                <div class="tm-rsec">系列规则</div>
+                <div class="tm-row" v-for="r in meta.seriesRules" :key="r.source" draggable="true"
+                  @dragstart="onRuleDragStart($event, r.source, true)" title="拖到右侧工作台「解除」可批量处理">
+                  <span class="grip">⠿</span>
+                  <span class="tm-name">{{ r.source }}</span>
+                  <span class="tm-rule-arrow">→</span>
+                  <span class="tm-name">{{ r.target }}</span>
+                  <span class="tm-spacer"></span>
+                  <button class="btn ghost small danger" :disabled="tagMgr.busy" @click="delSeriesRule(r.source)" title="解除后今后导入不再自动替换此系列；已替换过的存量不受影响">解除</button>
+                </div>
+                <div v-if="!(meta.seriesRules && meta.seriesRules.length)" class="tm-empty">暂无系列规则——系列改名会自动记录到这里</div>
+                <p class="tm-rule-hint tm-note">规则对今后的导入与刮削自动生效；解除仅停止后续替换，不会还原已经改过的标签 / 系列。系列删除只清存量、不记规则。</p>
+              </div>
+          <div v-else-if="tagMgr.tab==='groups'" class="tm-groups">
             <div class="tm-grow" v-for="(g,i) in orderedGroupNames" :key="g" draggable="true"
               @dragstart="onGroupDragStart($event,i)" @dragover.prevent @drop="onGroupDrop($event,i)">
               <span class="grip">⠿</span>
@@ -370,9 +388,25 @@
               <button class="btn ghost small" :disabled="i===0" @click="moveGroup(i,-1)" title="上移">↑</button>
               <button class="btn ghost small" :disabled="i===orderedGroupNames.length-1" @click="moveGroup(i,1)" title="下移">↓</button>
             </div>
-            <p class="tm-hint">拖拽或 ↑↓ 调整组别顺序，分类页立即按此顺序展示；自动保存。</p>
+            <p class="tm-hint tm-note">拖拽或 ↑↓ 调整组别顺序，分类页立即按此顺序展示；自动保存。拖到右侧工作台「解除」会清空该组全部标签的分组归属。</p>
               </div>
-              <div class="tm-series">
+              <div v-else class="tm-deleted">
+                <div class="tm-delist">
+                  <div class="tm-row2" v-for="t in mgrDeleted" :key="t.name" draggable="true"
+                    :class="{sel: deletedMgr.sel.includes(t.name)}"
+                    @dragstart="onDeletedDragStart($event, t.name)"
+                    @click="toggleDeletedSel(t.name)"
+                    title="点击勾选，拖到右侧工作台或勾选后点工作台落区入队">
+                    <span class="grip">⠿</span>
+                    <span class="cbx" :class="{on: deletedMgr.sel.includes(t.name)}"></span>
+                    <span class="tm-name">{{ t.name }}</span>
+                    <i class="tm-count">{{ t.count }}</i>
+                  </div>
+                  <div v-if="!mgrDeleted.length" class="tm-empty">无匹配项——删除标签等于隐藏它，关联数据保留在本页，随时可恢复</div>
+                </div>
+                <p class="tm-rule-hint tm-note">胶囊里的数字是当前关联的影片量，删除后不会消失。同名标签今后导入会正常入库并保持不可见，恢复后新旧关联一起显现。恢复与彻底删除都走右侧工作台，彻底删除会真的删掉这些关联记录，不可撤销。</p>
+              </div>
+              <div v-if="tagMgr.tab==='tags'" class="tm-series">
                 <div class="tm-subrow">
                   <span class="tm-subtitle">系列管理</span>
                   <span class="tm-stats">{{ (meta.seriesFacets || []).length }} 个系列 · 已选 {{ seriesMgr.sel.length }}</span>
@@ -392,7 +426,8 @@
               </div>
             </div>
             <div class="tm-work">
-              <div class="tm-workhead">工作台 <i>{{ {tag:'标签',series:'系列',comp:'复合'}[workKind] }}</i></div>
+              <div class="tm-workhead">工作台 <i>{{ tmWorkTitle }}</i></div>
+              <template v-if="tagMgr.tab==='tags'">
               <div class="zone" @dragover.prevent @drop="workDrop($event,'rename')" @click="workClick('rename')">
                 <div class="zt"><span>改名（拖入 1 个）</span><small>勾选后点此也可入队</small></div>
                 <div class="zq">
@@ -422,7 +457,7 @@
                   <span v-if="!wm.qDelete.length" class="zempty">拖入标签 / 系列 / 复合</span>
                 </div>
                 <div class="zrow" v-if="wm.qDelete.length">
-                  <button class="btn ghost small danger" :disabled="wm.busy" @click.stop="deleteWork">确认删除({{ wm.qDelete.length }}) · {{ workKind==='tag' ? '涉及 ' + deleteImpact + ' 条标签关联' : workKind==='series' ? '涉及 ' + seriesDeleteImpact + ' 部影片' : '仅移除定义，不影响影片' }}</button>
+                  <button class="btn ghost small danger" :disabled="wm.busy" @click.stop="deleteWork">确认删除({{ wm.qDelete.length }}) · {{ workKind==='tag' ? '隐藏 ' + deleteImpact + ' 条关联（可恢复）' : workKind==='series' ? '涉及 ' + seriesDeleteImpact + ' 部影片' : '仅移除定义，不影响影片' }}</button>
                 </div>
               </div>
               <div class="zone" @dragover.prevent @drop="workDrop($event,'group')" @click="workClick('group')">
@@ -447,7 +482,70 @@
                   <button class="btn primary small" :disabled="compMgr.busy || compCreate.members.length<2 || !compCreate.name" @click.stop="createComp">确认创建({{ compCreate.members.length }})</button>
                 </div>
               </div>
-              <p class="tm-hint">标签改名/合并/删除会记入规则，今后导入自动套用；系列改名/删除仅作用于存量影片，不记规则。复合标签＝成员标签的交集筛选，删除仅移除定义。合并/分组仅支持标签。</p>
+              <p class="tm-hint tm-note">标签改名/合并会记入规则，今后导入自动套用；删除标签只是隐藏，关联数据保留在「已删除」页可随时恢复，不再写入规则。系列改名同样记入规则，今后导入自动映射；系列删除仅清存量、不记规则。复合标签＝成员标签的交集筛选，删除仅移除定义。合并/分组仅支持标签。</p>
+              </template>
+              <template v-else-if="tagMgr.tab==='comps'">
+                <div class="zone del" @dragover.prevent @drop="dropRelease($event,'comps')" @click="releaseClick('comps')">
+                  <div class="zt"><span>解除复合（拖入多个）</span><small>勾选后点此也可入队</small></div>
+                  <div class="zq">
+                    <span class="qchip" v-for="n in workRel.comps" :key="n">{{ n }} <i @click.stop="unqueueRelease('comps', n)">×</i></span>
+                    <span v-if="!workRel.comps.length" class="zempty">拖入复合标签</span>
+                  </div>
+                  <div class="zrow" v-if="workRel.comps.length">
+                    <button class="btn ghost small danger" :disabled="compMgr.busy" @click.stop="commitRelease('comps')">确认解除({{ workRel.comps.length }}) · 仅移除定义</button>
+                  </div>
+                </div>
+                <p class="tm-hint tm-note">解除＝移除复合标签定义，成员标签与影片数据不动；成员被删空的高阶复合会连带解除。创建复合请回「标签」页把 ≥2 个标签 / 复合拖进复合落区。</p>
+              </template>
+              <template v-else-if="tagMgr.tab==='rules'">
+                <div class="zone del" @dragover.prevent @drop="dropRelease($event,'rules')">
+                  <div class="zt"><span>解除规则（拖入多个）</span><small>标签规则与系列规则都可</small></div>
+                  <div class="zq">
+                    <span class="qchip" v-for="r in workRel.rules" :key="r.key">{{ r.label }} <i @click.stop="unqueueRelease('rules', r.key)">×</i></span>
+                    <span v-if="!workRel.rules.length" class="zempty">拖入规则行</span>
+                  </div>
+                  <div class="zrow" v-if="workRel.rules.length">
+                    <button class="btn ghost small danger" :disabled="tagMgr.busy" @click.stop="commitRelease('rules')">确认解除({{ workRel.rules.length }})</button>
+                  </div>
+                </div>
+                <p class="tm-hint tm-note">解除＝停止今后导入的自动替换，已改过的标签 / 系列不会还原。规则由改名 / 合并自动记录，不能手工添加。</p>
+              </template>
+              <template v-else-if="tagMgr.tab==='groups'">
+                <div class="zone del" @dragover.prevent @drop="dropRelease($event,'groups')">
+                  <div class="zt"><span>解除分组（拖入多个）</span><small>清空组内标签的归属</small></div>
+                  <div class="zq">
+                    <span class="qchip" v-for="g in workRel.groups" :key="g">{{ g }} <i @click.stop="unqueueRelease('groups', g)">×</i></span>
+                    <span v-if="!workRel.groups.length" class="zempty">拖入分组行</span>
+                  </div>
+                  <div class="zrow" v-if="workRel.groups.length">
+                    <button class="btn ghost small danger" :disabled="tagMgr.busy" @click.stop="commitRelease('groups')">确认解除({{ workRel.groups.length }}) · 涉及 {{ releaseGroupCount }} 个标签</button>
+                  </div>
+                </div>
+                <p class="tm-hint tm-note">解除＝组内标签回到「未分组」，标签本身与影片数据不受影响；「未分组」不可解除。设组与改组名请在「标签」页用分组落区。</p>
+              </template>
+              <template v-else>
+                <div class="zone" @dragover.prevent @drop="dropDeleted($event,'restore')" @click="releaseClick('restore')">
+                  <div class="zt"><span>恢复（拖入多个）</span><small>勾选后点此也可入队</small></div>
+                  <div class="zq">
+                    <span class="qchip" v-for="n in workDel.restore" :key="n">{{ n }} <i @click.stop="unqueueDeleted('restore', n)">×</i></span>
+                    <span v-if="!workDel.restore.length" class="zempty">拖入已删除标签</span>
+                  </div>
+                  <div class="zrow" v-if="workDel.restore.length">
+                    <button class="btn primary small" :disabled="tagMgr.busy" @click.stop="commitDelWork('restore')">确认恢复({{ workDel.restore.length }}) · 关联 {{ delWorkRefs(workDel.restore) }} 条</button>
+                  </div>
+                </div>
+                <div class="zone del" @dragover.prevent @drop="dropDeleted($event,'purge')" @click="releaseClick('purge')">
+                  <div class="zt"><span>彻底删除（拖入多个）</span><small>不可撤销</small></div>
+                  <div class="zq">
+                    <span class="qchip" v-for="n in workDel.purge" :key="n">{{ n }} <i @click.stop="unqueueDeleted('purge', n)">×</i></span>
+                    <span v-if="!workDel.purge.length" class="zempty">拖入已删除标签</span>
+                  </div>
+                  <div class="zrow" v-if="workDel.purge.length">
+                    <button class="btn ghost small danger" :disabled="tagMgr.busy" @click.stop="commitDelWork('purge')">确认彻底删除({{ workDel.purge.length }}) · 关联 {{ delWorkRefs(workDel.purge) }} 条</button>
+                  </div>
+                </div>
+                <p class="tm-hint tm-note">恢复＝标签连同历史关联重新出现；彻底删除会真的删掉这些标签在所有影片上的关联记录与登记，不可撤销。</p>
+              </template>
             </div>
           </div>
           <datalist id="tm-grp-list">
@@ -460,7 +558,7 @@
           <button :class="{on: facetTab==='series'}" @click="facetTab='series'">系列</button>
         </div>
         <div v-show="facetTab==='tags'">
-          <div class="facet-tools"><button class="btn ghost small" @click="openTagMgr" title="合并/改名/删除标签，规则对今后导入自动生效">管理</button></div>
+          <div class="facet-tools"><button class="btn ghost small" @click="openTagMgr" title="改名/合并记入规则，今后导入自动套用；删除即隐藏，数据保留可在「已删除」页恢复">管理</button></div>
           <div class="tag-group" v-for="g in groupedTags" :key="g.name">
             <div class="tag-group-name">{{ g.name }}</div>
             <div class="tag-chips">
@@ -472,7 +570,7 @@
           <p v-if="!meta.tags.length && !(meta.composites || []).length" class="facet-empty">暂无数据</p>
         </div>
         <div v-show="facetTab==='series'">
-          <div class="facet-tools"><button class="btn ghost small" @click="openTagMgr" title="改名/删除系列，仅作用于存量影片">管理</button></div>
+          <div class="facet-tools"><button class="btn ghost small" @click="openTagMgr" title="改名系列会记入规则并作用于存量影片">管理</button></div>
           <div class="tag-chips">
             <button class="tag-chip series" :class="{on: filters.series===f.name}" v-for="f in meta.seriesFacets" :key="f.name" @click="pickSeriesView(f.name)" title="点击按此系列筛选片库">
               {{ f.name }}<i>{{ f.count }}</i>

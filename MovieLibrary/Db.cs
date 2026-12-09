@@ -127,6 +127,14 @@ public sealed class Db
                 created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
                 finished_at TEXT NOT NULL DEFAULT ''
             );
+            CREATE TABLE IF NOT EXISTS tag_hidden(
+                name TEXT PRIMARY KEY COLLATE NOCASE,
+                hidden_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            );
+            CREATE TABLE IF NOT EXISTS series_rules(
+                source TEXT PRIMARY KEY COLLATE NOCASE,
+                target TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_movies_year ON movies(year);
             CREATE INDEX IF NOT EXISTS idx_movies_rating ON movies(rating);
             CREATE INDEX IF NOT EXISTS idx_movie_tags_tag ON movie_tags(tag);
@@ -141,6 +149,13 @@ public sealed class Db
         using var backfill = conn.CreateCommand();
         backfill.CommandText = "INSERT OR IGNORE INTO tags(name) SELECT DISTINCT tag FROM movie_tags";
         backfill.ExecuteNonQuery();
+        // 旧版「删除标签」写的是 tag_rules(target='') 丢弃规则；语义改为隐藏后，把这些历史项迁成 tag_hidden
+        using var legacyDiscard = conn.CreateCommand();
+        legacyDiscard.CommandText = """
+            INSERT OR IGNORE INTO tag_hidden(name) SELECT source FROM tag_rules WHERE TRIM(target) = '';
+            DELETE FROM tag_rules WHERE TRIM(target) = '';
+            """;
+        legacyDiscard.ExecuteNonQuery();
         using var upperCode = conn.CreateCommand();
         upperCode.CommandText = "UPDATE movies SET code = UPPER(TRIM(code)) WHERE code <> UPPER(TRIM(code))";
         upperCode.ExecuteNonQuery();

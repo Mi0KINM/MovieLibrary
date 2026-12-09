@@ -25,7 +25,7 @@ namespace MovieLibrary;
 
 public static partial class Api
 {
-    private static void BindInput(SqliteCommand cmd, MovieInput input)
+    private static void BindInput(SqliteConnection conn, SqliteCommand cmd, MovieInput input)
     {
         cmd.Parameters.AddWithValue("$title", input.Title.Trim());
         var year = input.Year;
@@ -36,7 +36,7 @@ public static partial class Api
         cmd.Parameters.AddWithValue("$director", input.Director?.Trim() ?? "");
         cmd.Parameters.AddWithValue("$cast", input.Cast?.Trim() ?? "");
         cmd.Parameters.AddWithValue("$company", input.Company?.Trim() ?? "");
-        cmd.Parameters.AddWithValue("$series", input.Series?.Trim() ?? "");
+        cmd.Parameters.AddWithValue("$series", MapSeries(conn, input.Series));
         cmd.Parameters.AddWithValue("$original_title", input.OriginalTitle?.Trim() ?? "");
         cmd.Parameters.AddWithValue("$label", input.Label?.Trim() ?? "");
         cmd.Parameters.AddWithValue("$source", input.Source?.Trim() ?? "");
@@ -64,7 +64,7 @@ public static partial class Api
               VALUES($title,$year,$director,$cast,$company,$series,$original_title,$label,$source,$code,$release_date,$duration,$rating,$review,$comment,$poster,$thumb)
               RETURNING id;
               """;
-        BindInput(cmd, input);
+        BindInput(conn, cmd, input);
         if (id.HasValue)
         {
             cmd.Parameters.AddWithValue("$id", id.Value);
@@ -80,7 +80,11 @@ public static partial class Api
     internal static void ReplaceTags(SqliteConnection conn, int movieId, string[]? tags)
     {
         using var del = conn.CreateCommand();
-        del.CommandText = "DELETE FROM movie_tags WHERE movie_id=$id";
+        // 隐藏标签不出现在前端提交里，删旧行时必须跳过，否则保存影片会连带抹掉隐藏关联
+        del.CommandText = """
+            DELETE FROM movie_tags WHERE movie_id=$id
+              AND NOT EXISTS(SELECT 1 FROM tag_hidden h WHERE h.name = movie_tags.tag)
+            """;
         del.Parameters.AddWithValue("$id", movieId);
         del.ExecuteNonQuery();
         if (tags is null) return;
@@ -234,6 +238,50 @@ public static partial class Api
             .Distinct();
     }
 
+    // 系列改名规则：与标签规则同构，但系列名保留原始大小写，仅按大小写不敏感匹配
+    internal static Dictionary<string, string> LoadSeriesRules(SqliteConnection conn)
+    {
+        var rules = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT source, target FROM series_rules";
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) rules[r.GetString(0).Trim()] = r.GetString(1).Trim();
+        return rules;
+    }
+
+    internal static string MapSeries(SqliteConnection conn, string? name, Dictionary<string, string>? rules = null)
+    {
+        var s = name?.Trim() ?? "";
+        if (s.Length == 0) return "";
+        rules ??= LoadSeriesRules(conn);
+        return rules.TryGetValue(s, out var t) ? t : s;
+    }
+
+    internal static int ApplySeriesRules(SqliteConnection conn, string source, string target)
+    {
+        var s = source.Trim();
+        var t = target.Trim();
+        if (s.Length == 0 || s == t) return 0;
+        // 存量改名保持原来的大小写敏感匹配，只有今后导入的映射按大小写不敏感走规则表
+        using var mv = conn.CreateCommand();
+        mv.CommandText = "UPDATE movies SET series=$t WHERE series=$s";
+        mv.Parameters.AddWithValue("$t", t);
+        mv.Parameters.AddWithValue("$s", s);
+        var n = mv.ExecuteNonQuery();
+        using var rule = conn.CreateCommand();
+        rule.CommandText = "INSERT OR REPLACE INTO series_rules(source,target) VALUES($s,$t)";
+        rule.Parameters.AddWithValue("$t", t);
+        rule.Parameters.AddWithValue("$s", s);
+        rule.ExecuteNonQuery();
+        // 原先指向旧名的规则重链到新名，避免规则链断裂
+        using var rechain = conn.CreateCommand();
+        rechain.CommandText = "UPDATE series_rules SET target=$t WHERE target=$s AND source<>$s";
+        rechain.Parameters.AddWithValue("$t", t);
+        rechain.Parameters.AddWithValue("$s", s);
+        rechain.ExecuteNonQuery();
+        return n;
+    }
+
     internal static int ApplyTagRules(SqliteConnection conn, string[] sources, string target)
     {
         var n = 0;
@@ -314,7 +362,12 @@ public static partial class Api
         var tagsByMovie = new Dictionary<int, List<string>>();
         using (var tagCmd = conn.CreateCommand())
         {
-            tagCmd.CommandText = $"SELECT movie_id, tag FROM movie_tags WHERE movie_id IN ({inSql}) ORDER BY tag";
+            tagCmd.CommandText = $"""
+                SELECT movie_id, tag FROM movie_tags
+                WHERE movie_id IN ({inSql})
+                  AND NOT EXISTS(SELECT 1 FROM tag_hidden h WHERE h.name = movie_tags.tag)
+                ORDER BY tag
+                """;
             for (var i = 0; i < list.Count; i++) tagCmd.Parameters.AddWithValue(names[i], list[i].Id);
             using var tr = tagCmd.ExecuteReader();
             while (tr.Read())

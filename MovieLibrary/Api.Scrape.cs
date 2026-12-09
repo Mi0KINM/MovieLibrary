@@ -132,7 +132,7 @@ public static partial class Api
                         code=$code, release_date=$release_date, duration=$duration,
                         rating=$rating, review=$review, comment=$comment, poster=$poster, thumb=$thumb WHERE id=$id
                     """;
-                BindInput(cmd, new MovieInput(lk.Title, lk.Year, lk.Director, lk.Cast, lk.Company, lk.Series, lk.Code, lk.ReleaseDate, lk.Duration, old.Rating, old.Review, mergedTags, old.Poster, lk.OriginalTitle, lk.Label, lk.Source, old.Comment));
+                BindInput(conn, cmd, new MovieInput(lk.Title, lk.Year, lk.Director, lk.Cast, lk.Company, lk.Series, lk.Code, lk.ReleaseDate, lk.Duration, old.Rating, old.Review, mergedTags, old.Poster, lk.OriginalTitle, lk.Label, lk.Source, old.Comment));
                 cmd.Parameters["$thumb"].Value = old.Thumb;
                 cmd.Parameters.AddWithValue("$id", id);
                 cmd.ExecuteNonQuery();

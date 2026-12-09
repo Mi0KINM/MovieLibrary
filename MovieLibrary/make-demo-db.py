@@ -110,6 +110,10 @@ def main():
     db.execute('DELETE FROM scrape_jobs')
     db.execute('DELETE FROM tag_composites')
     db.execute('DELETE FROM actor_category')
+    # 隐藏标签与系列规则存的是真实名称，脱敏库里直接清空（应用启动迁移会按需重建表）
+    for tbl in ('tag_hidden', 'series_rules'):
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)).fetchone():
+            db.execute('DELETE FROM ' + tbl)
     db.execute("UPDATE attachments SET source_url=''")
     for k in DROP_SETTINGS:
         db.execute('DELETE FROM settings WHERE key=?', (k,))
