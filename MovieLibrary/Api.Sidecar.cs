@@ -4,7 +4,7 @@ using System.Text.Json;
 namespace MovieLibrary;
 
 // ── sidecar 刮削后端（amane scrape-only 薄封装，见仓库 sidecar/ 目录）──────────
-// 与 Amane 后端并存的可选路径：设置 scrape_backend=sidecar 且 sidecar 健康时启用；
+// 与 Amane 后端并存的可选路径：本分支（v3）默认后端即 sidecar；显式设置 scrape_backend=amane 可切回；
 // sidecar 不可达时自动回落 Amane 路径（降级）。不读 token、不拉起 amane exe，图片走 /v1/image 代理。
 public static partial class Api
 {
@@ -23,7 +23,7 @@ public static partial class Api
         var v = db.GetSetting(ScrapeBackendKey, "").Trim().ToLowerInvariant();
         if (v is "sidecar" or "amane") return v;
         var env = (Environment.GetEnvironmentVariable("ML_SCRAPE_BACKEND") ?? "").Trim().ToLowerInvariant();
-        return env is "sidecar" or "amane" ? env : "amane";
+        return env is "sidecar" or "amane" ? env : "sidecar";
     }
 
     private static string SidecarBase(Db db) =>

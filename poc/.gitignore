@@ -10,3 +10,4 @@ mism_http.json
 smoke_*.json
 smoke_*.jpg
 sidecar_v3.log
+v3_launch*.log
