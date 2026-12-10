@@ -1,6 +1,6 @@
 # 刮削源配置与网络检测功能文档
 
-适用版本：sidecar 1.4.0（amane 内核 0.33.0）/ MovieLibrary 分支 feat/sidecar-v3 与 feat/scrape-source-config。
+适用版本：sidecar 1.4.0（amane 内核 0.33.0）；功能在分支 feat/scrape-source-config 开发，已合入 main，部署面为 publish-dev / publish-v2 两个实例。
 本文覆盖五步「网络检测 + 按内容类型选源」计划的全部功能面：网络检测、按类型源配置、路由编辑、刮削接入（content_type 判定与溯源展示）。
 
 ## 1. 功能总览
@@ -99,7 +99,7 @@
 ## 8. 已知限制
 
 1. **theporndb 番号直查空返回**：欧美样本按 western 路由三站齐发时 theporndb 恒 `status:empty, ms:0`（上游按标题词搜索，番号直查形态不适用），欧美实际命中依赖 javdb/freejavbt；且 theporndb 完整能力需 api_token（未配置时健康探测记 skipped）。
-2. **routes.json 随实例目录**：每个部署实例（publish-v2 / publish-dev / publish-v3）各自维护 `<实例>/sidecar/routes.json`，互不共享；新实例默认无覆盖 = 全走 amane 内置路由。
+2. **routes.json 随实例目录**：每个部署实例（publish-dev / publish-v2）各自维护 `<实例>/sidecar/routes.json`，互不共享；新实例默认无覆盖 = 全走 amane 内置路由。
 3. **显式 sites 可绕过禁用**：`sites` 参数优先级高于 content_type 路由，禁用类型仍可通过显式指定源刮削（诊断用途的设计语义，非漏洞）。
 4. **`/api/scrape/auto` 响应不回传 errorKind**：单条自动刮削的失败分类已落 `scrape_jobs.error_kind`（批量面板可见），但 auto 端点响应体本身只有 ok/message；单条弹窗路径走 lookup 端点，errorKind 完整回传。
 5. **Amane 回落路径无溯源**：sidecar 不可达自动回落 Amane 桌面应用时，不产生 field_sources/per_site/error_kind（失败归 unknown），溯源展示仅 sidecar 后端可用。
