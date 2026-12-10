@@ -4,11 +4,12 @@
   "api": [
     "/v1/health",
     "/v1/metadata",
+    "/v1/metadata?content_type= (GET/POST 请求级内容类型覆盖, 显式 sites 优先)",
     "/v1/actor",
     "/v1/image",
-    "/v1/sources",
-    "/v1/sources/health",
-    "/v1/routes",
+    "GET /v1/sources",
+    "GET /v1/sources/health",
+    "GET /v1/routes",
     "PUT /v1/routes",
     "/v1/compare"
   ],
