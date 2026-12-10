@@ -31,8 +31,9 @@ public static partial class Api
     private const string AmaneTokenKey = "amane_token";
     private const string AmaneExeKey = "amane_exe";
     private const string CoverCropKey = "cover_crop";
+    private const string ScrapeContentTypeKey = "scrape_content_type";
     private const string AmaneDefaultBase = "http://127.0.0.1:18000";
-    private record ScrapeConfigInput(string? AmaneBaseUrl, string? AmaneToken, string? AmaneExe, int? Concurrency, string? Backend, string? SidecarBaseUrl);
+    private record ScrapeConfigInput(string? AmaneBaseUrl, string? AmaneToken, string? AmaneExe, int? Concurrency, string? Backend, string? SidecarBaseUrl, string? ScrapeContentType);
     private record ScrapeSamplesInput(string[]? Urls);
     private record MergeMediaInput(string[]? CoverUrls, string[]? StillUrls, bool ReplaceStills);
 
@@ -78,7 +79,7 @@ public static partial class Api
         public string ErrorKind { get; init; } = "";
     }
 
-    private record ScrapeAutoInput(string? Code);
+    private record ScrapeAutoInput(string? Code, string? ContentType = "");
 
     private record ScrapeJobsInput(string[]? Codes);
 
@@ -86,10 +87,10 @@ public static partial class Api
 
     private sealed record ScrapeAutoResult(bool Ok, string Code, string Title, string Message, int Samples, int Covers, bool Updated, int MovieId, string ErrorKind = "");
 
-    private static async Task<ScrapeAutoResult> ScrapeAutoAsync(Db db, string q, CancellationToken tok = default)
+    private static async Task<ScrapeAutoResult> ScrapeAutoAsync(Db db, string q, string contentType = "", CancellationToken tok = default)
     {
         if (q.Length < 2) return new ScrapeAutoResult(false, q, "", "番号无效", 0, 0, false, -1);
-        var lk = await LookupAsync(db, q, tok);
+        var lk = await LookupAsync(db, q, ContentTypeOrGlobal(db, contentType), tok);
         if (!lk.Found) return new ScrapeAutoResult(false, q, "", lk.Message, 0, 0, false, -1, lk.ErrorKind);
         tok.ThrowIfCancellationRequested();
         try
@@ -261,7 +262,7 @@ public static partial class Api
             ScrapeAutoResult res;
             try
             {
-                res = await ScrapeAutoAsync(db, code, cts.Token);
+                res = await ScrapeAutoAsync(db, code, "", cts.Token);
             }
             catch (OperationCanceledException)
             {
@@ -306,11 +307,12 @@ public static partial class Api
     }
 
     // 失败列「全部恢复」：与单条 retry 同一套字段重置，fail 与 cancelled 一起回队列；
-    // error_kind='not_found'（番号在各站确实查无）不重试，避免每天重刮一批注定落空的死号
+    // error_kind='not_found'（番号在各站确实查无）不重试，避免每天重刮一批注定落空的死号；
+    // 'route_disabled'（该类型路由被清空）是配置问题，重排无意义，恢复路由后由用户手动重刮
     internal static int RequeueFailedJobs(SqliteConnection conn)
     {
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE scrape_jobs SET status='queued', covers=0, stills=0, message='', error_kind='', finished_at='' WHERE status IN('fail','cancelled') AND error_kind <> 'not_found'";
+        cmd.CommandText = "UPDATE scrape_jobs SET status='queued', covers=0, stills=0, message='', error_kind='', finished_at='' WHERE status IN('fail','cancelled') AND error_kind NOT IN('not_found','route_disabled')";
         return cmd.ExecuteNonQuery();
     }
 
@@ -647,9 +649,9 @@ public static partial class Api
         catch { return []; }
     }
 
-    private static async Task<ScrapeLookupResult> LookupAsync(Db db, string q, CancellationToken tok = default)
+    private static async Task<ScrapeLookupResult> LookupAsync(Db db, string q, string contentType = "", CancellationToken tok = default)
     {
-        if (await SidecarActiveAsync(db)) return await SidecarLookupAsync(db, q, tok);
+        if (await SidecarActiveAsync(db)) return await SidecarLookupAsync(db, q, contentType, tok);
         return await AmaneLookup(db, q, tok);
     }
 

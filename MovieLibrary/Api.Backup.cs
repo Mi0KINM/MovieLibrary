@@ -171,7 +171,7 @@ public static partial class Api
         var finished = doneCount + byStatus.GetValueOrDefault("fail") + byStatus.GetValueOrDefault("cancelled");
         var hitRate = finished > 0 ? Math.Round((double)doneCount / finished * 100, 1) : 0.0;
 
-        // 失败可回灌清单：error_kind<>'not_found' 的失败/取消行（死号不重刮）；连同全部失败行供人工核对，截断防大
+        // 失败可回灌清单：排除 not_found（死号）与 route_disabled（路由禁用，属配置问题）；连同全部失败行供人工核对，截断防大
         var retryableCodes = new List<string>();
         var failedItems = new List<object>();
         using (var c = conn.CreateCommand())
@@ -186,7 +186,7 @@ public static partial class Api
                 var code = r.GetString(0);
                 var ek = r.IsDBNull(1) ? "unknown" : (r.GetString(1) == "" ? "unknown" : r.GetString(1));
                 failedItems.Add(new { code, errorKind = ek, message = r.IsDBNull(2) ? "" : r.GetString(2) });
-                if (ek != "not_found") retryableCodes.Add(code);
+                if (ek != "not_found" && ek != "route_disabled") retryableCodes.Add(code);
             }
         }
 

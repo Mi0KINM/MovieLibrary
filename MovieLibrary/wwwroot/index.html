@@ -653,6 +653,15 @@
           <p class="imp-hint">并发数指同时刮削的番号条数，受刮削内核自身并发与上游站点限速约束，建议 4 起步再逐步上调；对正在排队的批次，改完并发在下一批任务开始时生效。</p>
         </div>
 
+        <div class="st-sec">
+          <h4>批量内容类型<span class="st-sub">默认自动</span></h4>
+          <select class="sc-ct wide" v-model="scrapeCfg.scrapeContentType">
+            <option value="">自动推断（按番号前缀逐条判定）</option>
+            <option v-for="c in ctList" :key="c.k" :value="c.k">强制走 {{ c.v }} 路由</option>
+          </select>
+          <p class="imp-hint">批量刮削与单条刮削共用的类型判定链：请求显式指定 &gt; 这里的全局覆盖 &gt; amane 原生按番号推断。选“强制”后所有番号都按该内容类型的路由选源（单条弹窗里再单独选则优先生效）；某类路由被清空时，命中它的任务会以“路由禁用”失败且不被“全部恢复”重排。</p>
+        </div>
+
         <div class="st-sec" v-if="scrapeCfg.backend==='sidecar'">
           <h4>sidecar 插件</h4>
           <div class="plugin-row">
@@ -867,6 +876,7 @@
             <div class="sj-list">
               <div class="sj-row" v-for="j in jobsFail" :key="j.id">
                 <span class="sj-code">{{ j.code }}</span>
+                <span class="sj-ek" v-if="j.errorKind" :class="j.errorKind === 'route_disabled' ? 'ek-severe' : ''" :title="'error_kind: ' + j.errorKind">{{ ekText(j.errorKind) }}</span>
                 <span class="sj-msg" :class="j.status === 'cancelled' ? 'cancelled' : 'err'" :title="j.message">{{ j.message }}</span>
                 <button class="icon-btn retry" @click="retryJob(j)" title="重新排队">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v5h-5"/></svg>
@@ -1049,6 +1059,10 @@
           <div class="scrape-input">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.88 18.09A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.29"/><path d="M8 17l4 4 4-4M12 12v9"/></svg>
             <input ref="scrapeInput" v-model.trim="scrape.code" placeholder="输入番号在线刮削，如 SSNI-111" @input="scrape.code = scrape.code.toUpperCase()" @keyup.enter="doScrape" :disabled="scrape.busy || saving">
+            <select class="sc-ct" v-model="scrape.ct" :disabled="scrape.busy || saving" title="指定内容类型则按该类型路由选源；留空 = 按番号自动推断">
+              <option value="">自动推断</option>
+              <option v-for="c in ctList" :key="c.k" :value="c.k">{{ c.v }}</option>
+            </select>
             <button class="btn primary small" :disabled="scrape.busy || saving || !scrape.code" @click="doScrape">
               {{ scrape.busy ? '刮削中…' : saving ? '保存中…' : '从 Amane 获取' }}
             </button>
@@ -1065,6 +1079,26 @@
               <span class="scrape-auto" v-if="modal.mode==='scrape' && scrape.found">{{ saving ? '自动保存中…' : '匹配后自动保存' }}</span>
             </template>
             <span class="err" v-else>{{ scrape.message }}</span>
+            <details class="sc-trace" v-if="scrape.trace" :open="!scrape.found">
+              <summary>刮削溯源<span class="sc-tr-meta" v-if="scrape.trace.ct">{{ scrape.trace.ct }}</span><span class="sc-tr-meta" v-if="scrape.trace.totalMs">{{ scrape.trace.totalMs }}ms</span></summary>
+              <div class="sc-tr-sec" v-if="scrape.trace.fields.length">
+                <h5>字段来源</h5>
+                <div class="sc-tr-fs">
+                  <span v-for="(f, i) in scrape.trace.fields" :key="i"><b>{{ f.name }}</b>←{{ f.site }}</span>
+                </div>
+              </div>
+              <div class="sc-tr-sec" v-if="scrape.trace.perSite.length">
+                <h5>每站报告</h5>
+                <div class="sc-tr-ps">
+                  <div v-for="(p, i) in scrape.trace.perSite" :key="i" class="sc-tr-ps-row" :class="'ps-' + p.status" :title="p.err || ''">
+                    <b class="ps-site">{{ p.site }}</b>
+                    <span class="ps-st">{{ siteStatusText(p.status) }}</span>
+                    <span class="ps-ms">{{ p.ms }}ms</span>
+                    <span class="ps-rsn" v-if="p.reason">{{ p.reason }}</span>
+                  </div>
+                </div>
+              </div>
+            </details>
           </div>
         </div>
         <template v-if="modal.mode!=='scrape'">

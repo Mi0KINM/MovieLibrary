@@ -6,6 +6,8 @@ function saveThumbVer(v) { try { localStorage.setItem('mlThumbVer', String(v)); 
 
 // 网络检测（只读）：sidecar /v1/sources 与 /v1/sources/health 的枚举值 → 中文文案
 const NET_CT = { censored: '有码', uncensored: '无码', fc2: 'FC2', chinese: '国产', amateur: '素人', western: '欧美', hentai: '动画' };
+const FIELD_CN = { title: '标题', plot: '简介', actors: '演员', directors: '导演', tags: '标签', series: '系列', release: '发行日', studio: '片商', publisher: '出版', label: '厂牌', runtime: '时长', rating: '评分', poster: '封面', thumb: '封套', trailer: '预告', extrafanart: '剧照', number: '番号', original_title: '原题' };
+const EK_CN = { not_found: '查无此号', route_disabled: '路由禁用', timeout: '超时', rate_limited: '限速', parse: '解析失败', network: '网络错误', unknown: '未知' };
 const NET_REASON = {
   cloudflare_challenge: 'Cloudflare 人机验证', cloudflare_blocked: 'Cloudflare 拦截', geo_restricted: '地域限制',
   ip_banned: 'IP 被封', age_verification: '需年龄验证', timeout: '超时', network: '网络错误', rate_limited: '限流',
@@ -112,9 +114,10 @@ const app = createApp({
         poster: '', posterFile: null, posterPreview: ''
       },
       tagInput: '', saving: false,
-      scrape: { code: '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [] },
+      scrape: { code: '', ct: '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [], trace: null },
       settingsTab: 'scrape',
-      scrapeCfg: { amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', concurrency: 4, backend: 'sidecar', busy: false, ok: null, msg: '' },
+      scrapeCfg: { amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', concurrency: 4, backend: 'sidecar', scrapeContentType: '', busy: false, ok: null, msg: '' },
+      ctList: Object.entries(NET_CT).map(([k, v]) => ({ k, v })),
       sidecar: { installed: false, venvReady: false, running: false, ownedByApp: false, pid: null, version: '', amane: '', runningVersion: '', runningAmane: '', drift: false, port: 0, baseUrl: '', dir: '', logTail: '', autoStart: true, busy: false },
       cropCfg: { rules: [], busy: false, ok: null, msg: '' },
       cropEd: { open: false, scope: 'movie', movieId: 0, code: '', prefix: '', samples: [], sampleIdx: 0, x0: 0.54, x1: 1, imgW: 0, imgH: 0, busy: false, ok: null, msg: '' },
@@ -1609,10 +1612,10 @@ const app = createApp({
       this.imp.job = null;
     },
     resetScrape(code) {
-      this.scrape = { code: code || '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [] };
+      this.scrape = { code: code || '', ct: '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [], trace: null };
     },
     async loadSettings() {
-      this.scrapeCfg = { amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', concurrency: 4, backend: 'sidecar', busy: false, ok: null, msg: '' };
+      this.scrapeCfg = { amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', concurrency: 4, backend: 'sidecar', scrapeContentType: '', busy: false, ok: null, msg: '' };
       try {
         const r = await api('/api/scrape/config');
         this.scrapeCfg.amaneBaseUrl = r.amaneBaseUrl || 'http://127.0.0.1:18000';
@@ -1620,6 +1623,7 @@ const app = createApp({
         this.scrapeCfg.amaneExe = r.amaneExe || '';
         this.scrapeCfg.concurrency = r.concurrency || 4;
         if (r.backend === 'amane' || r.backend === 'sidecar') this.scrapeCfg.backend = r.backend;
+        this.scrapeCfg.scrapeContentType = r.scrapeContentType || '';
       } catch (e) { this.scrapeCfg.msg = e.message; this.scrapeCfg.ok = false; }
       this.loadSidecar();
       this.cropCfg = { rules: [], busy: false, ok: null, msg: '' };
@@ -1863,7 +1867,7 @@ const app = createApp({
       this.scrapeCfg.busy = true;
       this.scrapeCfg.msg = '';
       try {
-        const r = await api('/api/scrape/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ backend: this.scrapeCfg.backend, amaneBaseUrl: this.scrapeCfg.amaneBaseUrl, amaneToken: this.scrapeCfg.amaneToken, amaneExe: this.scrapeCfg.amaneExe, concurrency: Number(this.scrapeCfg.concurrency) || 4 }) });
+        const r = await api('/api/scrape/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ backend: this.scrapeCfg.backend, amaneBaseUrl: this.scrapeCfg.amaneBaseUrl, amaneToken: this.scrapeCfg.amaneToken, amaneExe: this.scrapeCfg.amaneExe, concurrency: Number(this.scrapeCfg.concurrency) || 4, scrapeContentType: this.scrapeCfg.scrapeContentType || '' }) });
         this.scrapeCfg.ok = r.ok;
         this.scrapeCfg.msg = r.message;
         if (r.amaneBaseUrl) this.scrapeCfg.amaneBaseUrl = r.amaneBaseUrl;
@@ -2287,10 +2291,14 @@ const app = createApp({
       this.scrape.busy = true;
       this.scrape.done = false;
       this.scrape.found = false;
+      this.scrape.trace = null;
       try {
-        const r = await api('/api/scrape/lookup?code=' + encodeURIComponent(this.scrape.code), undefined, 180000);
+        let u = '/api/scrape/lookup?code=' + encodeURIComponent(this.scrape.code);
+        if (this.scrape.ct) u += '&content_type=' + encodeURIComponent(this.scrape.ct);
+        const r = await api(u, undefined, 180000);
         this.scrape.done = true;
         this.scrape.found = !!r.found;
+        this.scrape.trace = this.buildTrace(r);
         if (!r.found) { this.scrape.message = r.message || '未找到'; return; }
         this.applyScrape(r);
         if (this.modal.mode === 'scrape') await this.saveMovie();
@@ -2302,6 +2310,18 @@ const app = createApp({
         this.scrape.busy = false;
       }
     },
+    buildTrace(r) {
+      let rep = {};
+      let fs = {};
+      try { rep = JSON.parse(r.scrapeReport || '{}'); } catch (e) { rep = {}; }
+      try { fs = JSON.parse(r.fieldSources || '{}'); } catch (e) { fs = {}; }
+      const perSite = Array.isArray(rep.perSite) ? rep.perSite : [];
+      const fields = Object.entries(fs).filter(([, v]) => v).map(([k, v]) => ({ name: FIELD_CN[k] || k, site: v }));
+      if (!rep.contentType && !perSite.length && !fields.length) return null;
+      return { ct: NET_CT[rep.contentType] || rep.contentType || '', totalMs: rep.totalMs || 0, perSite, fields };
+    },
+    ekText(ek) { return EK_CN[ek] || ek; },
+    siteStatusText(st) { return st === 'ok' ? '成功' : st === 'empty' ? '无结果' : st === 'error' ? '失败' : st === 'unregistered' ? '未注册' : (st || '—'); },
     applyScrape(r) {
       const f = this.modal.form;
       if (r.title) f.title = r.title;

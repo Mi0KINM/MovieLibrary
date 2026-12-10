@@ -31,6 +31,22 @@ public static partial class Api
     private static string SidecarBase(Db db) =>
         NormalizeBase(db.GetSetting(SidecarBaseKey, "")) is { Length: > 0 } b ? b : SidecarDefaultBase;
 
+    // 请求级内容类型白名单：'' = 不覆盖（sidecar 按番号原生推断）；非法取值同样归 ''，绝不透传脏参数
+    internal static string NormalizeContentType(string? raw)
+    {
+        var v = (raw ?? "").Trim().ToLowerInvariant();
+        return v is "censored" or "uncensored" or "chinese" or "western" or "fc2" or "amateur" or "hentai" ? v : "";
+    }
+
+    // 显式覆盖（单条刮削选择）优先于全局批量覆盖（settings scrape_content_type），两者皆空则走推断
+    internal static string ContentTypeOrGlobal(Db db, string? contentType) =>
+        NormalizeContentType(contentType) is { Length: > 0 } c ? c : NormalizeContentType(db.GetSetting("scrape_content_type", ""));
+
+    // /v1/metadata 请求 URL：类型只在合法时拼入，避免 sidecar 吃非法值记 warning
+    internal static string BuildMetadataUrl(string sidecarBase, string code, string? contentType) =>
+        $"{sidecarBase}/v1/metadata?code={Uri.EscapeDataString(code)}" +
+        (NormalizeContentType(contentType) is { Length: > 0 } ct ? "&content_type=" + ct : "");
+
     // 健康结果缓存 10s，避免队列 worker 每单都探测
     private static DateTime _sidecarCheckedAt = DateTime.MinValue;
     private static bool _sidecarHealthy;
@@ -142,13 +158,13 @@ public static partial class Api
         { FieldSources = fieldSourcesJson };
     }
 
-    private static async Task<ScrapeLookupResult> SidecarLookupAsync(Db db, string q, CancellationToken tok = default)
+    private static async Task<ScrapeLookupResult> SidecarLookupAsync(Db db, string q, string contentType = "", CancellationToken tok = default)
     {
         var baseU = SidecarBase(db);
         JsonElement root;
         try
         {
-            using var resp = await SidecarHttp.GetAsync($"{baseU}/v1/metadata?code={Uri.EscapeDataString(q)}", tok);
+            using var resp = await SidecarHttp.GetAsync(BuildMetadataUrl(baseU, q, contentType), tok);
             if (!resp.IsSuccessStatusCode) return new ScrapeLookupResult(false, $"sidecar 返回 {(int)resp.StatusCode}") { ErrorKind = "network" };
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
             root = doc.RootElement.Clone();
@@ -161,9 +177,9 @@ public static partial class Api
         }
         if (!root.TryGetProperty("metadata", out var meta) || meta.ValueKind != JsonValueKind.Object)
             return new ScrapeLookupResult(false, "sidecar 未返回元数据") { ErrorKind = "unknown" };
-        // 路由编辑后可把某内容类型清空 = 禁用该类型刮削：给 not_found 类，批量"全部恢复"不会重排死单
+        // 路由编辑后可把某内容类型清空 = 禁用该类型刮削：独立归类，批量"全部恢复"与报告 retryable 都跳过它
         if (root.TryGetProperty("route_disabled", out var rd) && rd.ValueKind == JsonValueKind.True)
-            return new ScrapeLookupResult(false, "该内容类型的路由已被清空（刮削禁用），可在设置-源配置恢复") { ErrorKind = "not_found" };
+            return new ScrapeLookupResult(false, "该内容类型的路由已被清空（刮削禁用），可在设置-源配置恢复或改选内容类型") { ErrorKind = "route_disabled" };
         var report = BuildScrapeReport(root);
         var title = GetStr(meta, "title") ?? "";
         if (title.Length == 0)

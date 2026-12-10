@@ -1015,7 +1015,8 @@ public static partial class Api
                 concurrency = JobsConcurrency(db),
                 paused = JobsPaused,
                 backend = BackendOf(db),
-                sidecarBaseUrl = SidecarBase(db)
+                sidecarBaseUrl = SidecarBase(db),
+                scrapeContentType = NormalizeContentType(db.GetSetting(ScrapeContentTypeKey, ""))
             }));
 
         app.MapPut("/api/scrape/config", async (ScrapeConfigInput input) =>
@@ -1028,6 +1029,7 @@ public static partial class Api
             if (input.AmaneToken is not null) db.SetSetting(AmaneTokenKey, input.AmaneToken.Trim());
             if (input.AmaneExe is not null) db.SetSetting(AmaneExeKey, input.AmaneExe.Trim());
             if (input.Concurrency is int cq) db.SetSetting(JobsConcurrencyKey, Math.Clamp(cq, 1, MaxJobsConcurrency).ToString());
+            if (input.ScrapeContentType is not null) db.SetSetting(ScrapeContentTypeKey, NormalizeContentType(input.ScrapeContentType));
             var concurrency = JobsConcurrency(db);
             _amaneHealthyAt = DateTime.MinValue;
             _sidecarCheckedAt = DateTime.MinValue;
@@ -1181,17 +1183,17 @@ public static partial class Api
             return Results.Ok(new { ok = true, cropX = x, cropW = w, thumb = thumbUrl });
         });
 
-        app.MapGet("/api/scrape/lookup", async (string? code) =>
+        app.MapGet("/api/scrape/lookup", async (string? code, string? content_type) =>
         {
             var q = (code?.Trim() ?? "").ToUpperInvariant();
             if (q.Length < 2) return Results.BadRequest("请输入番号（至少 2 个字符）");
-            return Results.Ok(await LookupAsync(db, q));
+            return Results.Ok(await LookupAsync(db, q, ContentTypeOrGlobal(db, content_type)));
         });
 
         // 批量刮削单元：刮削 + 入库（同番号合并保留评分/简介/评论/旧封面）+ 封面 + 剧照，一次调用完成
         app.MapPost("/api/scrape/auto", async (ScrapeAutoInput input) =>
         {
-            var r = await ScrapeAutoAsync(db, NormCode(input.Code));
+            var r = await ScrapeAutoAsync(db, NormCode(input.Code), input.ContentType ?? "");
             return Results.Ok(new { ok = r.Ok, code = r.Code, title = r.Title, message = r.Message, samples = r.Samples, covers = r.Covers, updated = r.Updated });
         });
 
