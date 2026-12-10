@@ -31,7 +31,7 @@
       <span>刮削</span>
       <i class="side-badge" v-if="jobCounts.running + jobCounts.queued">{{ jobCounts.running + jobCounts.queued }}</i>
     </button>
-    <button class="side-item" @click="openScrapeConfig" title="设置">
+    <button class="side-item" :class="{on: section==='settings'}" @click="setSection('settings')" title="设置">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-2.7 1.1V21a2 2 0 1 1-4 0v-.1A1.6 1.6 0 0 0 7 19.4a1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.6 1.6 0 0 0 3 15H3a2 2 0 1 1 0-4h.1A1.6 1.6 0 0 0 4.6 9a1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.6 1.6 0 0 0 9 4.6V4a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 2.7 1.1l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.6 1.6 0 0 0 19.4 9H21a2 2 0 1 1 0 4z"/></svg>
       <span>设置</span>
     </button>
@@ -607,6 +607,99 @@
         </template>
       </template>
     </div>
+    <div v-if="section==='settings'" class="st-page">
+      <div class="st-top">
+        <span class="st-title">设置</span>
+        <div class="st-tabs">
+          <button :class="{on: settingsTab==='scrape'}" @click="setSettingsTab('scrape')">刮削</button>
+          <button :class="{on: settingsTab==='cover'}" @click="setSettingsTab('cover')">封面</button>
+        </div>
+      </div>
+
+      <div class="st-body" v-show="settingsTab==='scrape'">
+        <div class="st-sec">
+          <h4>刮削后端</h4>
+          <div class="seg">
+            <button type="button" class="seg-btn" :class="{ sel: scrapeCfg.backend==='sidecar' }" @click="scrapeCfg.backend='sidecar'">内置插件 sidecar</button>
+            <button type="button" class="seg-btn" :class="{ sel: scrapeCfg.backend==='amane' }" @click="scrapeCfg.backend='amane'">Amane 桌面应用</button>
+          </div>
+          <p class="imp-hint" v-if="scrapeCfg.backend==='sidecar'">刮削内核随程序目录分发，主程序按需自动拉起、退出时自动回收，不依赖 Amane 桌面应用。sidecar 不可用时本次刮削会自动回落 Amane。</p>
+          <p class="imp-hint" v-else>打开 Amane 桌面应用（默认地址 http://127.0.0.1:18000）。Token 默认自动读取 Amane 本机数据目录，通常无需填写。保存时会自动测试连接。刮削时若发现 Amane 未运行，会自动启动本机的 Amane.exe 并等待就绪。Amane 已刮削过的番号会命中缓存，秒级返回。</p>
+          <template v-if="scrapeCfg.backend==='amane'">
+            <div class="st-fields">
+              <div class="field">
+                <label>服务地址</label>
+                <input v-model.trim="scrapeCfg.amaneBaseUrl" placeholder="http://127.0.0.1:18000" @keyup.enter="saveScrapeConfig">
+              </div>
+              <div class="field-row">
+                <div class="field">
+                  <label>Token（可选）</label>
+                  <input v-model.trim="scrapeCfg.amaneToken" type="password" placeholder="留空 = 自动读取本机 token" @keyup.enter="saveScrapeConfig">
+                </div>
+                <div class="field">
+                  <label>程序路径（可选）</label>
+                  <input v-model.trim="scrapeCfg.amaneExe" placeholder="留空 = 自动探测 Amane.exe" @keyup.enter="saveScrapeConfig">
+                </div>
+              </div>
+            </div>
+          </template>
+        </div>
+
+        <div class="st-sec">
+          <h4>批量并发数<span class="st-sub">1-8</span></h4>
+          <input class="st-num" v-model.number="scrapeCfg.concurrency" type="number" min="1" max="8" step="1" @keyup.enter="saveScrapeConfig">
+          <p class="imp-hint">并发数指同时刮削的番号条数，受刮削内核自身并发与上游站点限速约束，建议 4 起步再逐步上调；对正在排队的批次，改完并发在下一批任务开始时生效。</p>
+        </div>
+
+        <div class="st-sec" v-if="scrapeCfg.backend==='sidecar'">
+          <h4>sidecar 插件</h4>
+          <div class="plugin-row">
+            <span class="plugin-state" :class="sidecar.running ? 'live' : 'idle'">{{ sidecar.running ? '运行中' : '未运行' }}</span>
+            <span class="plugin-meta" v-if="sidecar.version">sidecar {{ sidecar.version }} · amane {{ sidecar.amane }} · 端口 {{ sidecar.port }}<template v-if="sidecar.pid"> · pid {{ sidecar.pid }}</template></span>
+            <span class="plugin-meta" v-else-if="!sidecar.installed">未安装：缺少 {{ sidecar.dir }}\server.py</span>
+            <span class="plugin-meta" v-else-if="!sidecar.venvReady">缺运行环境：先运行 sidecar\setup.bat</span>
+            <span class="plugin-spacer"></span>
+            <button class="btn ghost" :disabled="sidecar.busy || sidecar.running || !sidecar.venvReady" @click="sidecarCtl('start')">{{ sidecar.busy ? '处理中…' : '启动' }}</button>
+            <button class="btn ghost" :disabled="sidecar.busy || !sidecar.ownedByApp"
+                    :title="sidecar.running && !sidecar.ownedByApp ? '外部启动的实例，请自行关闭' : '只回收由主程序拉起的进程'"
+                    @click="sidecarCtl('stop')">停止</button>
+            <button class="btn ghost" v-if="sidecar.ownedByApp" :disabled="sidecar.busy" title="停止后重新启动（升级 amane 内核后用它生效）" @click="sidecarRestart">重启</button>
+            <button class="btn ghost" @click="loadSidecar" title="重新探测">刷新</button>
+          </div>
+          <label class="plugin-follow"><input type="checkbox" v-model="sidecar.autoStart" @change="sidecarAutoStart"> 跟随主程序自动启动（刮削时若未运行则自动拉起，主程序退出时回收）</label>
+          <p class="imp-hint" v-if="sidecar.drift">运行中的内核是 amane {{ sidecar.runningAmane }}，目录里已是 {{ sidecar.amane }}：升级后旧进程还在跑，点“重启”生效。</p>
+          <pre class="plugin-log" v-if="sidecar.logTail">{{ sidecar.logTail }}</pre>
+        </div>
+
+        <div class="st-actions">
+          <p class="cfg-msg" :class="scrapeCfg.ok===false ? 'err' : 'ok'" v-if="scrapeCfg.msg">{{ scrapeCfg.msg }}</p>
+          <span class="st-spacer"></span>
+          <button class="btn primary" :disabled="scrapeCfg.busy" @click="saveScrapeConfig">{{ scrapeCfg.busy ? '测试中…' : '保存并测试' }}</button>
+        </div>
+      </div>
+
+      <div class="st-body" v-show="settingsTab==='cover'">
+        <div class="st-sec">
+          <h4>封面裁切规则</h4>
+          <p class="imp-hint">小 cover 只做横向裁切：完整封面（宽高比≥1.2）默认取右侧 0.46 宽（ABP-340 标准），竖版不裁。可为番号前缀自定义宽度比例（0~1，1 = 不裁），最长前缀优先；单片的自定义优先于前缀规则。保存后自动重新生成全部小 cover。</p>
+          <div class="crop-row" v-for="(r, i) in cropCfg.rules" :key="i">
+            <input v-model.trim="r.prefix" placeholder="番号前缀，如 FC2-PPV" @keyup.enter="saveCoverCrop">
+            <input class="ratio" v-model="r.w" type="number" min="0.05" max="1" step="0.01" placeholder="宽度" title="裁切宽度比例" @keyup.enter="saveCoverCrop">
+            <button class="btn ghost" title="可视化调整" @click="openCropEditor({ prefix: (r.prefix || '').trim().toUpperCase() })">可视化</button>
+            <button class="btn ghost" @click="cropCfg.rules.splice(i, 1)">删除</button>
+          </div>
+          <p class="st-empty" v-if="!cropCfg.rules.length">还没有前缀规则，全部走默认裁切。</p>
+          <button class="btn ghost crop-add" @click="cropCfg.rules.push({ prefix: '', w: 1, x: 0 })">+ 添加前缀规则</button>
+        </div>
+
+        <div class="st-actions">
+          <p class="cfg-msg" :class="cropCfg.ok===false ? 'err' : 'ok'" v-if="cropCfg.msg">{{ cropCfg.msg }}</p>
+          <span class="st-spacer"></span>
+          <button class="btn primary" :disabled="cropCfg.busy" @click="saveCoverCrop">{{ cropCfg.busy ? '生成中…' : '保存并重新生成小 cover' }}</button>
+        </div>
+      </div>
+    </div>
+
     <div v-if="section==='scrape'" class="sj-page">
       <div class="sj-top">
         <span class="sj-title">批量刮削</span>
@@ -802,7 +895,6 @@
   </transition>
 
   <transition name="fade">
-    <transition name="fade">
     <div v-if="cmp.open" class="overlay" @click.self="cmp.open=false">
       <div class="cmp-dialog">
         <div class="cmp-head">
@@ -851,8 +943,9 @@
         </div>
       </div>
     </div>
-    </transition>
+  </transition>
 
+  <transition name="fade">
     <div v-if="modal.open" class="overlay" @click.self="closeModal">
       <div class="modal">
         <h3>{{ modal.mode==='scrape' ? '刮削作品' : modal.mode==='add' ? '手动输入' : '编辑作品' }}</h3>
@@ -863,7 +956,7 @@
             <button class="btn primary small" :disabled="scrape.busy || saving || !scrape.code" @click="doScrape">
               {{ scrape.busy ? '刮削中…' : saving ? '保存中…' : '从 Amane 获取' }}
             </button>
-            <button class="scrape-cfg" title="配置刮削后端连接" @click="openScrapeConfig">
+            <button class="scrape-cfg" title="配置刮削后端连接" @click="gotoSettings('scrape')">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-2.7 1.1V21a2 2 0 1 1-4 0v-.1A1.6 1.6 0 0 0 7 19.4a1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.6 1.6 0 0 0 3 15H3a2 2 0 1 1 0-4h.1A1.6 1.6 0 0 0 4.6 9a1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.6 1.6 0 0 0 9 4.6V4a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 2.7 1.1l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.6 1.6 0 0 0 19.4 9H21a2 2 0 1 1 0 4z"/></svg>
             </button>
           </div>
@@ -1039,81 +1132,6 @@
             </button>
           </div>
         </template>
-      </div>
-    </div>
-  </transition>
-
-  <transition name="fade">
-    <div v-if="scrapeCfg.open" class="overlay" @click.self="scrapeCfg.open=false">
-      <div class="modal cfg-modal">
-        <h3>设置</h3>
-        <div class="field">
-          <label>刮削后端</label>
-          <div class="seg">
-            <button type="button" class="seg-btn" :class="{ sel: scrapeCfg.backend==='sidecar' }" @click="scrapeCfg.backend='sidecar'">内置插件 sidecar</button>
-            <button type="button" class="seg-btn" :class="{ sel: scrapeCfg.backend==='amane' }" @click="scrapeCfg.backend='amane'">Amane 桌面应用</button>
-          </div>
-        </div>
-        <p class="imp-hint" v-if="scrapeCfg.backend==='sidecar'">刮削内核随程序目录分发，主程序按需自动拉起、退出时自动回收，不依赖 Amane 桌面应用。sidecar 不可用时本次刮削会自动回落 Amane。</p>
-        <p class="imp-hint" v-else>打开 Amane 桌面应用（默认地址 http://127.0.0.1:18000）。Token 默认自动读取 Amane 本机数据目录，通常无需填写。保存时会自动测试连接。刮削时若发现 Amane 未运行，会自动启动本机的 Amane.exe 并等待就绪。Amane 已刮削过的番号会命中缓存，秒级返回。</p>
-        <template v-if="scrapeCfg.backend==='amane'">
-        <div class="field">
-          <label>服务地址</label>
-          <input v-model.trim="scrapeCfg.amaneBaseUrl" placeholder="http://127.0.0.1:18000" @keyup.enter="saveScrapeConfig">
-        </div>
-        <div class="field">
-          <label>Token（可选）</label>
-          <input v-model.trim="scrapeCfg.amaneToken" type="password" placeholder="留空 = 自动读取本机 token" @keyup.enter="saveScrapeConfig">
-        </div>
-        <div class="field">
-          <label>程序路径（可选）</label>
-          <input v-model.trim="scrapeCfg.amaneExe" placeholder="留空 = 自动在 Downloads / 常见安装目录探测 Amane.exe" @keyup.enter="saveScrapeConfig">
-        </div>
-        </template>
-        <div class="field">
-          <label>批量并发数（1-8）</label>
-          <input v-model.number="scrapeCfg.concurrency" type="number" min="1" max="8" step="1" @keyup.enter="saveScrapeConfig">
-        </div>
-        <p class="imp-hint">并发数指同时刮削的番号条数，受刮削内核自身并发与上游站点限速约束，建议 4 起步再逐步上调；对正在排队的批次，改完并发在下一批任务开始时生效。</p>
-        <div class="cfg-plugin" v-if="scrapeCfg.backend==='sidecar'">
-          <h4>sidecar 插件</h4>
-          <div class="plugin-row">
-            <span class="plugin-state" :class="sidecar.running ? 'live' : 'idle'">{{ sidecar.running ? '运行中' : '未运行' }}</span>
-            <span class="plugin-meta" v-if="sidecar.version">sidecar {{ sidecar.version }} · amane {{ sidecar.amane }} · 端口 {{ sidecar.port }}<template v-if="sidecar.pid"> · pid {{ sidecar.pid }}</template></span>
-            <span class="plugin-meta" v-else-if="!sidecar.installed">未安装：缺少 {{ sidecar.dir }}\server.py</span>
-            <span class="plugin-meta" v-else-if="!sidecar.venvReady">缺运行环境：先运行 sidecar\setup.bat</span>
-            <span class="plugin-spacer"></span>
-            <button class="btn ghost" :disabled="sidecar.busy || sidecar.running || !sidecar.venvReady" @click="sidecarCtl('start')">{{ sidecar.busy ? '处理中…' : '启动' }}</button>
-            <button class="btn ghost" :disabled="sidecar.busy || !sidecar.ownedByApp"
-                    :title="sidecar.running && !sidecar.ownedByApp ? '外部启动的实例，请自行关闭' : '只回收由主程序拉起的进程'"
-                    @click="sidecarCtl('stop')">停止</button>
-            <button class="btn ghost" v-if="sidecar.ownedByApp" :disabled="sidecar.busy" title="停止后重新启动（升级 amane 内核后用它生效）" @click="sidecarRestart">重启</button>
-            <button class="btn ghost" @click="loadSidecar" title="重新探测">刷新</button>
-          </div>
-          <label class="plugin-follow"><input type="checkbox" v-model="sidecar.autoStart" @change="sidecarAutoStart"> 跟随主程序自动启动（刮削时若未运行则自动拉起，主程序退出时回收）</label>
-          <p class="imp-hint" v-if="sidecar.drift">运行中的内核是 amane {{ sidecar.runningAmane }}，目录里已是 {{ sidecar.amane }}：升级后旧进程还在跑，点“重启”生效。</p>
-          <pre class="plugin-log" v-if="sidecar.logTail">{{ sidecar.logTail }}</pre>
-        </div>
-        <p class="cfg-msg" :class="scrapeCfg.ok===false ? 'err' : 'ok'" v-if="scrapeCfg.msg">{{ scrapeCfg.msg }}</p>
-        <div class="modal-btns">
-          <button class="btn ghost" @click="scrapeCfg.open=false">取消</button>
-          <button class="btn primary" :disabled="scrapeCfg.busy" @click="saveScrapeConfig">{{ scrapeCfg.busy ? '测试中…' : '保存并测试' }}</button>
-        </div>
-        <div class="cfg-crop">
-          <h4>封面裁切规则</h4>
-          <p class="imp-hint">小 cover 只做横向裁切：完整封面（宽高比≥1.2）默认取右侧 0.46 宽（ABP-340 标准），竖版不裁。可为番号前缀自定义宽度比例（0~1，1 = 不裁），最长前缀优先；单片的自定义优先于前缀规则。保存后自动重新生成全部小 cover。</p>
-          <div class="crop-row" v-for="(r, i) in cropCfg.rules" :key="i">
-            <input v-model.trim="r.prefix" placeholder="番号前缀，如 FC2-PPV" @keyup.enter="saveCoverCrop">
-            <input class="ratio" v-model="r.w" type="number" min="0.05" max="1" step="0.01" placeholder="宽度" title="裁切宽度比例" @keyup.enter="saveCoverCrop">
-            <button class="btn ghost" title="可视化调整" @click="openCropEditor({ prefix: (r.prefix || '').trim().toUpperCase() })">可视化</button>
-            <button class="btn ghost" @click="cropCfg.rules.splice(i, 1)">删除</button>
-          </div>
-          <button class="btn ghost crop-add" @click="cropCfg.rules.push({ prefix: '', w: 1, x: 0 })">+ 添加前缀规则</button>
-          <p class="cfg-msg" :class="cropCfg.ok===false ? 'err' : 'ok'" v-if="cropCfg.msg">{{ cropCfg.msg }}</p>
-          <div class="modal-btns">
-            <button class="btn primary" :disabled="cropCfg.busy" @click="saveCoverCrop">{{ cropCfg.busy ? '生成中…' : '保存并重新生成小 cover' }}</button>
-          </div>
-        </div>
       </div>
     </div>
   </transition>

@@ -15,6 +15,7 @@
 - `Db.cs`：建表 + 启动迁移（ALTER 补列）+ 全部 DTO record。加字段要同时改建表、迁移列表、DTO、ReadMovies 映射。
 - `Program.cs` / `MainForm.cs`：入口与 WebView2 壳，很少动。
 - `wwwroot/app.js`（Vue 应用）、`index.html`、`style.css`。
+- `index.html` 里每个 overlay 弹窗**必须各自独立包一层 `<transition name="fade">`**：Vue 的 Transition 只渲染单个子节点，嵌套或共用会让后面的兄弟弹窗整块不渲染（66f8379 把对比来源套进了影片弹窗的 transition，导致刮削/手动输入/编辑弹窗点了没反应，2026-12-10 修复）。改弹窗结构后数一遍 transition 开合是否配平。
 - `build.sh`：一键构建部署。
 - `make-demo-db.py`：从 v2 真实库生成脱敏演示库（文本等长示例化、占位封面、剥离 Amane 配置）。
 
@@ -36,7 +37,7 @@ cd MovieLibrary
 
 ## sidecar 刮削插件（免 bat）
 - 直接双击 `MovieLibrary.exe` 即可：需要刮削时 `Api.Plugin.cs::EnsureSidecarRunningAsync` 探活 `/v1/health`，已在跑就认领（绝不 taskkill 别人的 python），否则用 `<实例>/sidecar/.venv/Scripts/python.exe server.py` 拉起（注入 `SIDECAR_PORT` 与 `SIDECAR_LOG`、清空代理变量），1 秒间隔轮询就绪、上限 90 秒（实测约 6 秒）；只回收本进程拉起的子进程。
-- 端点：`GET /api/plugin/sidecar`（状态/版本/端口/pid/日志尾/版本漂移）、`POST .../start`、`POST .../stop`、`PUT .../autostart`（settings `sidecar_autostart`，默认开）。设置面板“刮削后端”分段按钮 + 插件区块（启停/重启/跟随主程序）。
+- 端点：`GET /api/plugin/sidecar`（状态/版本/端口/pid/日志尾/版本漂移）、`POST .../start`、`POST .../stop`、`PUT .../autostart`（settings `sidecar_autostart`，默认开）。设置页（2026-12-10 起是整页 `section==='settings'` + 顶部胶囊分页，不再是弹窗）「刮削」分页内有“刮削后端”分段按钮 + 插件区块（启停/重启/跟随主程序），「封面」分页放裁切前缀规则。
 - 版本漂移：运行中进程 `/v1/health` 回显的 amane 版本与目录内 `version.json` 不一致（升级内核后旧进程没重启）→ 状态里 `drift=true`，面板给“重启”按钮，5 分钟内只 Warn 一次。
 - 子进程入 Windows Job Object（`KILL_ON_JOB_CLOSE`）：主程序被 `taskkill /F` 或崩溃时，sidecar 整棵树（含 venv stub 转发出的真实解释器）一起回收，不会留下占着 18999 却不再应答的僵尸。
 - 日志不走管道：`SIDECAR_LOG` 让 sidecar 自己追加写 `<实例>/sidecar/sidecar.log`（server.py 内限制 512KB），主程序按需读尾部 12 行进状态接口。父进程消失导致管道读端关闭、请求线程写日志卡死——这是僵尸的成因，别再改回重定向。

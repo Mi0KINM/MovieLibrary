@@ -1,5 +1,19 @@
 # 更新日志
 
+## 2026-12-10（修复：嵌套 transition 吞掉影片弹窗）
+
+- 用户实测顶栏「刮削」点了没反应。根因：对比来源弹窗被包进了影片弹窗外层 `<transition name="fade">` 的**内层**（66f8379 引入的嵌套），Vue 的 Transition 只渲染单个子节点，于是 `modal.open=true` 时影片弹窗（刮削 / 手动输入 / 编辑三用）整块不渲染，`#app` 下只剩 sidebar 与 main-wrap。修法：删掉内层那行 `<transition>`，在影片弹窗前另起一个，两个弹窗各自独立包一层（transition 总数 8 不变，配平校验通过）。
+- 排查教训：先前把「弹窗不渲染」归因于隐藏标签页 rAF 冻结，打了 rAF polyfill 复测仍不渲染才排除环境因素；再用 `git blame` 定位到内层 transition 是当天 66f8379 加的、外层自 1bcfa47 就在。transition 类问题先做两件事：polyfill rAF 复测 + blame 结构行。
+- 验证（v2 真实库，只读、零写入）：build.sh sha256 三处一致 `03939f61e6b0`，v2 重启后 DOM 级实测——刮削弹窗正常渲染（h3「刮削作品」+ 番号输入框 + 齿轮）、齿轮点击后弹窗关闭并跳到设置页「刮削」分页（侧栏高亮、三块内容齐）、手动输入弹窗正常、对比来源 overlay 独立渲染与关闭正常、全部关闭后 `#app` 无残留 overlay。
+
+## 2026-12-10（设置改为整页 + 顶部胶囊分页）
+
+- 设置从弹窗改整页：侧栏「设置」不再调 `openScrapeConfig` 弹 `.cfg-modal`，改为一级 section（`section==='settings'`，带选中高亮）；`openScrapeConfig` 更名 `loadSettings`（进入 section 自动拉 `/api/scrape/config` + `/api/plugin/sidecar` + `/api/cover-crop`），新增 `gotoSettings(tab)`（刮削弹窗里的齿轮改为关弹窗 + 跳设置页对应分页）与 `setSettingsTab(tab)`（切分页清掉上一页的行内提示）。删除 `scrapeCfg.open` 与「保存成功 700ms 自动关弹窗」逻辑，提示改为行内 `.cfg-msg` 常驻。
+- 顶部横向胶囊分页两页：**刮削**（后端分段 sidecar/Amane、Amane 服务地址/Token/程序路径仅在该分支出现、批量并发数、sidecar 插件区块：状态/启停/重启/刷新/跟随主程序/日志尾）与**封面**（裁切前缀规则增删改 + 可视化入口 + 空态提示 + 保存并重生成小 cover）。可视化裁切编辑器仍是弹窗（需大图拖拽），覆盖在设置页之上。
+- 样式：新增 `.st-page/.st-top/.st-tabs/.st-body/.st-sec/.st-fields/.st-num/.st-actions/.st-empty/.st-sub/.st-spacer`（白卡 `--panel`、860px 居中、12px 圆角、胶囊沿用琥珀渐变），删除废弃的 `.cfg-modal/.cfg-crop/.cfg-plugin`；裁切规则输入框原先吃浏览器默认样式，补成与 `.field input` 一致（`--surface` 底 + 9px 圆角 + focus 琥珀描边）。后端 API 与数据结构未动。
+- 验证：build.sh sha256 三处一致（`ad1a436a0736`），publish-dev 与 publish-v2 均已部署。dev 实例跑通全链路——分页切换、Amane 分支三字段出现且插件区块隐藏、「保存并测试」回 `sidecar 连接成功` 且页面不再自动关闭、插件区块实时显示运行中 + pid、非法宽度比例触发行内红字校验、可视化弹窗进出、切分页清提示，全程无控制台报错。v2（真实库）只做只读校验：设置页 860×640 在 1068px 内容区居中（左右各 104px）、刮削分页回显 backend=sidecar / 并发 4 / sidecar 1.0.0·amane 0.33.0·端口 18999（未运行，符合按需拉起）、封面分页回显 FC2-PPV w=1，未做任何写入。
+- 环境限制与遗留隐患：内置浏览器后台标签页 rAF 冻结、指针通道不可用，故验证走 DOM 事件驱动且无法截图；该环境下影片（刮削/编辑）弹窗渲染不出来——当时判断与本次改动无关，事后证明是真回归（嵌套 `<transition>` 吞掉兄弟弹窗），见上方「修复：嵌套 transition 吞掉影片弹窗」一条。
+
 ## 2026-12-10（sidecar 批量刮削加固 P4：批前在线备份 + 批次度量报告）
 
 - 批前在线备份（新增 `Api.Backup.cs`）：POST `/api/scrape/jobs` 在插入任务前同步调 `BackupBeforeBatch`，用 SQLite online backup API（`SqliteConnection.BackupDatabase`，服务不停）把 `movies.db` 快照到 `<实例>/backups/batch-<时间戳>/movies.db`；产物经 `wal_checkpoint(TRUNCATE)` + `journal_mode=DELETE` + 末道删 `-wal/-shm/-journal` 收敛成**独立单文件库**（可直接 sqlite 直读，不残留半日志文件），随后 `PRAGMA integrity_check` 非 ok 即丢弃，随行 `manifest.txt` 记 backup_at/source/movies/batch_codes 便于对账。阈值与开关走 settings（`prebatch_backup` 默认开、`prebatch_backup_min` 默认 20），`_backupInFlight` 防并发，失败只 Warn 绝不阻断刮削。`Db` 暴露 `DbPath` 供定位实例目录。
