@@ -585,3 +585,167 @@ async def fetch_image(url: str, referer: str | None = None, proxy: str | None = 
         return b"", "application/octet-stream", f"{type(exc).__name__}: {str(exc)[:200]}"
     finally:
         await web.close()
+
+
+# ── 网络检测(只读): 源能力清单 + 连通性探测 ──────────────────────────────────────
+# 零修改 amane: 逐源探测直接复用 ConnectivityChecker._check_one(含取实例保护、异常归类、
+# 计时), 本层只补并发上限、外层超时兜底与 60s 结果缓存. 探测范围与 amane 自己的
+# _configured_ids 一致: 各内容类型 content_routes 并集 ∪ 演员 profile/image 源, 去重.
+
+_HEALTH_TTL_S = 60.0
+_PROBE_CONCURRENCY = 8
+_health_guard = threading.Lock()
+_health_items: dict[str, dict] = {}   # source_id -> 最近一次探测条目(序列化)
+_health_ts: dict[str, float] = {}     # source_id -> monotonic 写入时刻
+
+
+def _now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
+
+
+def source_catalog() -> dict:
+    """源能力清单, 取自 amane 源注册表与默认路由(不加载用户配置文件).
+
+    content_types 由 content_routes 反推(来源本身不声明类型, 类型→站点映射在配置层);
+    needs_credential 取 amane 唯一配了 api_token 的站点名单(theporndb).
+    """
+    from amane.config import HotSettings
+    from amane.crawlers.registry import registry
+
+    hot = HotSettings()
+    routes = {str(ct): [str(s) for s in sites] for ct, sites in hot.scraping.content_routes.items()}
+    types_by_site: dict[str, list[str]] = {}
+    for ct, sites in routes.items():
+        for s in sites:
+            types_by_site.setdefault(s, []).append(ct)
+    profile_sites = [str(s) for s in hot.actor_scraping.profile_sites]
+    image_sites = [str(s) for s in hot.actor_scraping.image_sites]
+
+    def entry(site: str, kind: str, prof: Any) -> dict:
+        return {
+            "site": site,
+            "kind": kind,
+            "base_url": str(getattr(prof, "base_url", "") or ""),
+            "capabilities": sorted(str(c) for c in (prof.effective_capabilities() if prof else [])),
+            "traits": sorted(str(t) for t in (getattr(prof, "traits", None) or frozenset())),
+            "content_types": types_by_site.get(site, []),
+            "actor_profile": site in profile_sites,
+            "actor_image": site in image_sites,
+            "needs_credential": site == "theporndb",
+            "use_browser": (
+                str(hot.scraping.site_config[site].use_browser) if site in hot.scraping.site_config else "auto"
+            ),
+        }
+
+    def profile_of(cls: Any) -> Any:
+        try:
+            return cls.profile() if cls is not None else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    film_sites = sorted(str(s) for s in registry.sites())
+    actor_sites = {str(s) for s in actor_registry.sites()}
+    sources = []
+    for s in film_sites:
+        prof = profile_of(registry.get(s))
+        # 双注册站归 film, 与 ConnectivityChecker._identify 的取实例路径一致
+        sources.append(entry(s, "film", prof))
+    for s in sorted(actor_sites - set(film_sites)):
+        sources.append(entry(s, "actor", profile_of(actor_registry.get(s))))
+    return {
+        "ok": True,
+        "sources": sources,
+        "routes": routes,
+        "actor_profile_sites": profile_sites,
+        "actor_image_sites": image_sites,
+        "generated_at": _now_iso(),
+    }
+
+
+def _entry_from_check(sc: Any) -> dict:
+    o = sc.outcome
+    return {
+        "site": sc.source_id,
+        "name": sc.name,
+        "kind": str(sc.kind),
+        "status": str(o.status),
+        "reason": str(o.reason) if o.reason is not None else None,
+        "skip_reason": str(o.skip_reason) if o.skip_reason is not None else None,
+        "http_status": o.http_status,
+        "detail": o.detail,
+        "elapsed_ms": sc.elapsed_ms,
+    }
+
+
+async def sources_health(proxy: str | None = None, refresh: bool = False,
+                         only: list[str] | None = None) -> dict:
+    """并发探测源连通性, 结果按源缓存 60s; refresh/only 触发重测并覆盖对应条目."""
+    from amane.config import HotSettings
+    from amane.crawlers.connectivity import ConnectivityChecker
+
+    hot = HotSettings()
+    http, web = build_http(proxy)
+    try:
+        checker = ConnectivityChecker(CrawlerFactory(http), hot)
+        all_ids = checker._configured_ids()
+        if only:
+            wanted = {str(s).strip() for s in only if str(s).strip()}
+            targets = [s for s in all_ids if s in wanted]
+            unknown = sorted(wanted - set(targets))
+        else:
+            targets, unknown = list(all_ids), []
+        now = time.monotonic()
+        if only:
+            pending = list(targets)                      # 单源重测: 指定源无视缓存直接重测
+        elif refresh:
+            pending = list(all_ids)                      # 全量重测
+        else:
+            pending = [s for s in all_ids if now - _health_ts.get(s, 0.0) > _HEALTH_TTL_S]
+
+        http_budget = HTTP_TIMEOUT + 5.0
+        browser_budget = float(hot.network.browser.timeout) / 1000.0 + 5.0
+
+        def budget_for(site: str) -> float:
+            cfg = hot.scraping.site_config.get(site)
+            return browser_budget if (cfg is not None and str(cfg.use_browser) == "always") else http_budget
+
+        sem = asyncio.Semaphore(_PROBE_CONCURRENCY)
+
+        async def probe(sid: str) -> None:
+            async with sem:
+                t0 = time.monotonic()
+                try:
+                    sc = await asyncio.wait_for(checker._check_one(sid), budget_for(sid))
+                    item = _entry_from_check(sc)
+                except asyncio.TimeoutError:
+                    item = {"site": sid, "name": sid, "kind": "", "status": "failed",
+                            "reason": str(FailureReason.TIMEOUT), "skip_reason": None,
+                            "http_status": None, "detail": "outer probe timeout",
+                            "elapsed_ms": round((time.monotonic() - t0) * 1000)}
+                except Exception as exc:  # noqa: BLE001
+                    item = {"site": sid, "name": sid, "kind": "", "status": "failed",
+                            "reason": "unexpected", "skip_reason": None,
+                            "http_status": None, "detail": type(exc).__name__,
+                            "elapsed_ms": round((time.monotonic() - t0) * 1000)}
+                with _health_guard:
+                    _health_items[sid] = item
+                    _health_ts[sid] = time.monotonic()
+
+        await asyncio.gather(*(probe(s) for s in pending))
+
+        with _health_guard:
+            # 一律按全量清单返回(重测源已覆盖缓存), 前端整表重渲染即可
+            items = [dict(_health_items[s]) for s in all_ids if s in _health_items]
+            missing = [s for s in all_ids if s not in _health_items]
+        counts = {k: sum(1 for i in items if i.get("status") == k) for k in ("ok", "failed", "skipped")}
+        return {
+            "ok": True,
+            "totals": {"total": len(all_ids), **counts, "missing": len(missing)},
+            "rechecked": sorted(pending),
+            "unknown_sources": unknown,
+            "ttl_s": _HEALTH_TTL_S,
+            "checked_at": _now_iso(),
+            "items": items,
+        }
+    finally:
+        await web.close()

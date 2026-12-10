@@ -7,6 +7,9 @@
                                      可选 content_type=censored|uncensored|fc2|chinese|amateur|western|hentai
   GET  /v1/actor?name=X[&sites=]     演员资料聚合 (多站合并, sites 可选限定站点)
   GET  /v1/image?url=...[&referer=]  图片代理 (自动注入防盗链 Referer)
+  GET  /v1/sources                   源能力清单 (registry + content_routes 推导)
+  GET  /v1/sources/health            源连通性探测 (缓存60s; ?refresh=1 全量重测, ?source=x 单源重测)
+                                     [?source= 支持逗号分隔多值]
 
 标准库 ThreadingHTTPServer, 每请求独立事件循环与会话; 无 FastAPI/uvicorn 依赖.
 env: SIDECAR_PORT(默认 18999) SIDECAR_PROXY(可选上游代理) SIDECAR_LOG(可选, 日志改写入该文件)
@@ -36,6 +39,8 @@ from scrape_core import (  # noqa: E402
     compare_code,
     scrape_actor,
     scrape_code,
+    source_catalog,
+    sources_health,
 )
 
 PORT = int(os.environ.get("SIDECAR_PORT", "18999"))
@@ -81,6 +86,8 @@ FEATURES = {
     "field_priority": True,
     "field_blacklist": True,
     "field_prefer_default": {k: list(v) for k, v in FIELD_PREFER.items()},
+    "sources": True,
+    "sources_health": True,
     # 尚未实现(见 amane-scrape-source-switching-report.md 的 S5/S6/S7)
     "reaggregate": False,
     "merge": False,
@@ -146,6 +153,21 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(502, {"error": err})
                 return
             self._send_bytes(200, b, mime, {"Cache-Control": "private, max-age=86400"})
+            return
+        if path == "/v1/sources":
+            try:
+                self._send_json(200, source_catalog())
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(500, {"error": f"{type(exc).__name__}: {str(exc)[:300]}"})
+            return
+        if path == "/v1/sources/health":
+            refresh = (q.get("refresh") or [""])[0].strip() in ("1", "true", "yes")
+            src = (q.get("source") or [""])[0].strip()
+            only = [s.strip() for s in src.split(",") if s.strip()] or None
+            try:
+                self._send_json(200, asyncio.run(sources_health(proxy=PROXY, refresh=refresh, only=only)))
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(500, {"error": f"{type(exc).__name__}: {str(exc)[:300]}"})
             return
         if path == "/v1/compare":
             code = (q.get("code") or [""])[0].strip()

@@ -4,6 +4,20 @@ const { createApp, nextTick } = Vue;
 function loadThumbVer() { try { return Number(localStorage.getItem('mlThumbVer')) || 0; } catch (e) { return 0; } }
 function saveThumbVer(v) { try { localStorage.setItem('mlThumbVer', String(v)); } catch (e) { } }
 
+// 网络检测（只读）：sidecar /v1/sources 与 /v1/sources/health 的枚举值 → 中文文案
+const NET_CT = { censored: '有码', uncensored: '无码', fc2: 'FC2', chinese: '国产', amateur: '素人', western: '欧美', hentai: '动画' };
+const NET_REASON = {
+  cloudflare_challenge: 'Cloudflare 人机验证', cloudflare_blocked: 'Cloudflare 拦截', geo_restricted: '地域限制',
+  ip_banned: 'IP 被封', age_verification: '需年龄验证', timeout: '超时', network: '网络错误', rate_limited: '限流',
+  server_error: '服务器错误', http_error: 'HTTP 错误', api_error: '接口错误', empty_response: '空响应',
+  not_found: '查无此文', no_usable_metadata: '无可用元数据', parse_error: '解析失败',
+  crawler_unavailable: '爬虫不可用', unexpected: '未知错误'
+};
+const NET_SKIP = {
+  missing_credential: '缺凭据', unknown_source: '源未启用', no_http_upstream: '非 HTTP 源',
+  undeclared: '未声明探测地址', no_url: '无探测地址'
+};
+
 const StarDisplay = {
   props: { rating: { type: Number, default: 0 }, size: { type: Number, default: 13 } },
   computed: {
@@ -104,6 +118,7 @@ const app = createApp({
       sidecar: { installed: false, venvReady: false, running: false, ownedByApp: false, pid: null, version: '', amane: '', runningVersion: '', runningAmane: '', drift: false, port: 0, baseUrl: '', dir: '', logTail: '', autoStart: true, busy: false },
       cropCfg: { rules: [], busy: false, ok: null, msg: '' },
       cropEd: { open: false, scope: 'movie', movieId: 0, code: '', prefix: '', samples: [], sampleIdx: 0, x0: 0.54, x1: 1, imgW: 0, imgH: 0, busy: false, ok: null, msg: '' },
+      net: { loading: false, err: '', catalog: null, health: null, loaded: false, recheckSite: '' },
       thumbVer: loadThumbVer(),
       scrapeJobs: [], jobCounts: { running: 0, queued: 0, hold: 0, done: 0, fail: 0 }, jobTotal: 0,
       jobsPaused: false, jobsBusy: false,
@@ -338,7 +353,44 @@ const app = createApp({
       if (!q) return list;
       return list.filter(f => f.name.toLowerCase().includes(q));
     },
-    wm() { return this.workKind === 'series' ? this.seriesMgr : this.workKind === 'comp' ? this.compMgr : this.tagMgr; }
+    wm() { return this.workKind === 'series' ? this.seriesMgr : this.workKind === 'comp' ? this.compMgr : this.tagMgr; },
+    netRows() {
+      const cat = (this.net.catalog && this.net.catalog.sources) || [];
+      const items = {};
+      for (const it of ((this.net.health && this.net.health.items) || [])) items[it.site] = it;
+      const rows = cat.map(s => {
+        const it = items[s.site] || null;
+        const types = (s.content_types || []).map(c => NET_CT[c] || c);
+        if (s.actor_profile || s.actor_image) types.push('演员');
+        return {
+          site: s.site,
+          kind: s.kind,
+          status: it ? it.status : 'none',
+          hasItem: !!it,
+          reason: it ? it.reason : null,
+          skipReason: it ? it.skip_reason : null,
+          httpStatus: it ? it.http_status : null,
+          detail: it ? it.detail : null,
+          elapsedMs: it ? it.elapsed_ms : null,
+          typesText: types.join(' '),
+          cred: !!s.needs_credential,
+          browser: s.use_browser === 'always'
+        };
+      });
+      const order = { failed: 0, skipped: 1, ok: 2, none: 3 };
+      rows.sort((a, b) => (order[a.status] - order[b.status]) || a.site.localeCompare(b.site));
+      return rows;
+    },
+    netTotals() {
+      const t = { total: 0, ok: 0, failed: 0, unprobe: 0 };
+      for (const r of this.netRows) {
+        t.total++;
+        if (r.status === 'ok') t.ok++;
+        else if (r.status === 'failed') t.failed++;
+        else t.unprobe++;
+      }
+      return t;
+    }
   },
   watch: {
     detail(v) { if (!v) this.lightbox.open = false; }
@@ -616,8 +668,9 @@ const app = createApp({
       if (this.section === 'library') this.reload();
     },
     setSection(s) { this.flushMeta(false); this.section = s; this.actorReturn = null; if (s === 'tags') this.facetTab = 'tags'; if (s === 'actors') { this.actorPage = 1; this.actorDetail = null; this.actorInfoEdit = null; } if (s === 'library') this.reload(); if (s === 'settings') this.loadSettings(); },
-    gotoSettings(tab) { this.settingsTab = tab || 'scrape'; this.closeModal(); this.setSection('settings'); },
-    setSettingsTab(tab) { this.settingsTab = tab; this.scrapeCfg.msg = ''; this.cropCfg.msg = ''; },
+    gotoSettings(tab) { this.settingsTab = tab || 'scrape'; this.closeModal(); this.setSection('settings'); this.enterSettingsTab(); },
+    setSettingsTab(tab) { this.settingsTab = tab; this.scrapeCfg.msg = ''; this.cropCfg.msg = ''; this.enterSettingsTab(); },
+    enterSettingsTab() { if (this.settingsTab === 'net' && !this.net.loaded && !this.net.loading) this.loadNet(false); },
     filterByActor(name) {
       this.actorDetail = null; this.actorInfoEdit = null; this.actorReturn = null;
       this.filters.cast = name;
@@ -1836,6 +1889,40 @@ const app = createApp({
       try {
         await api('/api/plugin/sidecar/autostart', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enable: !!this.sidecar.autoStart }) });
       } catch (e) { this.scrapeCfg.msg = e.message; }
+    },
+    // ── 网络检测（阶段1 只读）：透传 sidecar /v1/sources 与 /v1/sources/health ──
+    async loadNet(force) {
+      if (this.net.loading) return;
+      this.net.loading = true;
+      this.net.err = '';
+      try {
+        if (!this.net.catalog) this.net.catalog = await api('/api/scrape/sources');
+        // 首次/强制全量探测 26 源实测 8-10s，浏览器源兜底预算下留足余量
+        this.net.health = await api('/api/scrape/sources/health' + (force ? '?refresh=1' : ''), undefined, 210000);
+        this.net.loaded = true;
+      } catch (e) { this.net.err = e.message; }
+      finally { this.net.loading = false; }
+    },
+    async recheckNetSource(site) {
+      if (this.net.loading || this.net.recheckSite) return;
+      this.net.recheckSite = site;
+      this.net.err = '';
+      try {
+        this.net.health = await api('/api/scrape/sources/health?source=' + encodeURIComponent(site), undefined, 210000);
+      } catch (e) { this.net.err = e.message; }
+      finally { this.net.recheckSite = ''; }
+    },
+    netStatusText(s) { return { ok: '可访问', failed: '不可访问', skipped: '无法探测', none: '未纳入探测' }[s] || s; },
+    netReasonText(r) {
+      const base = NET_REASON[r.reason] || r.reason || '失败';
+      const extra = [];
+      if (r.httpStatus) extra.push('HTTP ' + r.httpStatus);
+      if (r.detail) extra.push(String(r.detail).slice(0, 80));
+      return base + (extra.length ? '（' + extra.join('，') + '）' : '');
+    },
+    netSkipText(r) {
+      const base = NET_SKIP[r.skipReason] || r.skipReason || '无法探测';
+      return base + (r.detail ? '（' + String(r.detail).slice(0, 60) + '）' : '');
     },
     async loadJobs() {
       try {

@@ -1,5 +1,6 @@
 using System.Net.Http;
 using System.Text.Json;
+using Microsoft.AspNetCore.Http;
 
 namespace MovieLibrary;
 
@@ -268,5 +269,27 @@ public static partial class Api
         var (updated, lockedSkipped, avatarUrl) = ApplyAmaneActor(db, name, actor, avatarBytes is { Length: > 0 } ? avatarBytes : null, avatarExt);
         var msg = $"已刮削（sidecar），更新 {updated.Count} 个字段" + (lockedSkipped.Count > 0 ? $"；{lockedSkipped.Count} 个已锁字段保留原值" : "");
         return new ActorScrapeResult(true, msg, null, updated, lockedSkipped, avatarUrl, false, null);
+    }
+
+    // ── 网络检测透传（阶段1 只读）：/api/scrape/sources 与 /api/scrape/sources/health ──
+    // sidecar 未运行时按插件方式拉起后重试；原样透传 sidecar JSON 给设置页，不在 C# 定义 DTO。
+    private static async Task<IResult> SidecarPassthroughAsync(Db db, string pathAndQuery)
+    {
+        var startErr = await EnsureSidecarRunningAsync(db);
+        if (startErr is not null)
+            return Results.Ok(new { ok = false, message = startErr });
+        try
+        {
+            using var resp = await SidecarHttp.GetAsync(SidecarBase(db) + pathAndQuery);
+            var body = await resp.Content.ReadAsStringAsync();
+            if (!resp.IsSuccessStatusCode)
+                return Results.Ok(new { ok = false, message = $"sidecar 返回 {(int)resp.StatusCode}", raw = body });
+            return Results.Content(body, "application/json; charset=utf-8");
+        }
+        catch (Exception ex)
+        {
+            _sidecarCheckedAt = DateTime.MinValue;
+            return Results.Ok(new { ok = false, message = "无法连接 sidecar：" + RootMsg(ex) });
+        }
     }
 }

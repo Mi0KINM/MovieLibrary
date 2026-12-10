@@ -524,6 +524,33 @@ input, select, textarea { font-family: inherit; }
 .st-actions { display: flex; align-items: center; gap: 12px; padding-top: 16px; border-top: 1px solid var(--border-soft); }
 .st-actions .cfg-msg { flex: 1; min-width: 0; margin-top: 0; }
 .st-spacer { flex: 1; }
+/* 网络检测（只读） */
+.st-net-sum { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+.st-net-cell { min-width: 88px; padding: 8px 14px; border: 1px solid var(--border-soft); border-radius: 10px; background: var(--surface); text-align: center; }
+.st-net-cell b { display: block; font-size: 18px; font-weight: 700; color: var(--text); }
+.st-net-cell span { font-size: 11.5px; color: var(--faint); }
+.st-net-cell.ok b { color: var(--success); }
+.st-net-cell.bad b { color: var(--danger); }
+.st-net-cell.mute b { color: var(--muted); }
+.st-net-time { font-size: 12px; color: var(--faint); margin-left: 4px; }
+.st-net-bar { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+.st-net-bar .cfg-msg { flex: 1; min-width: 0; margin-top: 0; }
+.st-net-loading { margin-top: 10px; font-size: 12.5px; color: var(--accent-deep); }
+.st-net-list { margin-top: 12px; border: 1px solid var(--border-soft); border-radius: 10px; overflow: hidden; }
+.st-net-row { display: grid; grid-template-columns: 76px 128px 122px minmax(0, 1fr) 74px 64px; gap: 10px; align-items: center; padding: 8px 12px; font-size: 12.5px; border-bottom: 1px solid var(--border-soft); }
+.st-net-row:last-child { border-bottom: 0; }
+.st-net-row:nth-child(odd) { background: color-mix(in srgb, var(--surface) 55%, transparent); }
+.st-net-badge { padding: 2px 9px; border-radius: 999px; font-weight: 700; font-size: 11.5px; text-align: center; white-space: nowrap; }
+.st-net-badge.b-ok { background: color-mix(in srgb, var(--success) 14%, transparent); color: var(--success); }
+.st-net-badge.b-failed { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+.st-net-badge.b-skipped { background: rgba(120, 128, 143, .16); color: var(--muted); }
+.st-net-badge.b-none { background: var(--surface2); color: var(--faint); }
+.st-net-site { font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.st-net-flag { font-style: normal; margin-left: 5px; padding: 1px 5px; border-radius: 5px; font-size: 10px; font-weight: 500; background: var(--surface2); color: var(--faint); }
+.st-net-types { color: var(--faint); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.st-net-reason { color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.st-net-ms { text-align: right; color: var(--faint); font-variant-numeric: tabular-nums; }
+.st-net-act { text-align: right; }
 /* 裁切可视化编辑器 */
 .crop-modal { width: min(780px, 96vw); }
 .crop-ed-top { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; font-size: 13px; }

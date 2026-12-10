@@ -613,6 +613,7 @@
         <div class="st-tabs">
           <button :class="{on: settingsTab==='scrape'}" @click="setSettingsTab('scrape')">刮削</button>
           <button :class="{on: settingsTab==='cover'}" @click="setSettingsTab('cover')">封面</button>
+          <button :class="{on: settingsTab==='net'}" @click="setSettingsTab('net')">网络检测</button>
         </div>
       </div>
 
@@ -696,6 +697,43 @@
           <p class="cfg-msg" :class="cropCfg.ok===false ? 'err' : 'ok'" v-if="cropCfg.msg">{{ cropCfg.msg }}</p>
           <span class="st-spacer"></span>
           <button class="btn primary" :disabled="cropCfg.busy" @click="saveCoverCrop">{{ cropCfg.busy ? '生成中…' : '保存并重新生成小 cover' }}</button>
+        </div>
+      </div>
+
+      <div class="st-body" v-show="settingsTab==='net'">
+        <div class="st-sec">
+          <h4>网络检测<span class="st-sub">刮削源连通性（只读）</span></h4>
+          <p class="imp-hint">对当前刮削路由与演员资料用到的各源站做直连探测，检查本机网络下能否访问。结果按源缓存 60 秒，期内「刷新」走缓存；「全部重测」强制重新探测。本页仅诊断，不修改任何刮削配置。</p>
+          <div class="st-net-sum">
+            <div class="st-net-cell"><b>{{ netTotals.total }}</b><span>源总数</span></div>
+            <div class="st-net-cell ok"><b>{{ netTotals.ok }}</b><span>可访问</span></div>
+            <div class="st-net-cell bad"><b>{{ netTotals.failed }}</b><span>不可访问</span></div>
+            <div class="st-net-cell mute"><b>{{ netTotals.unprobe }}</b><span>无法探测</span></div>
+            <div class="st-net-time" v-if="net.health">上次检测 {{ net.health.checked_at }}<template v-if="net.health.rechecked && net.health.rechecked.length"> · 本次重测 {{ net.health.rechecked.length }} 源</template></div>
+          </div>
+          <div class="st-net-bar">
+            <p class="cfg-msg err" v-if="net.err">{{ net.err }}</p>
+            <span class="st-spacer"></span>
+            <button class="btn ghost" :disabled="net.loading" @click="loadNet(false)">刷新</button>
+            <button class="btn primary" :disabled="net.loading" @click="loadNet(true)">{{ net.loading ? '探测中…' : '全部重测' }}</button>
+          </div>
+          <p class="st-net-loading" v-if="net.loading">正在并发探测全部源，约需十秒…</p>
+          <div class="st-net-list" v-if="netRows.length">
+            <div class="st-net-row" v-for="r in netRows" :key="r.site">
+              <span class="st-net-badge" :class="'b-' + r.status">{{ netStatusText(r.status) }}</span>
+              <span class="st-net-site">{{ r.site }}<i v-if="r.cred" class="st-net-flag">凭据</i><i v-if="r.browser" class="st-net-flag">浏览器</i></span>
+              <span class="st-net-types">{{ r.typesText }}</span>
+              <span class="st-net-reason">
+                <template v-if="r.status === 'failed'">{{ netReasonText(r) }}</template>
+                <template v-else-if="r.status === 'skipped'">{{ netSkipText(r) }}</template>
+                <template v-else-if="r.status === 'ok'">正常<template v-if="r.httpStatus"> · HTTP {{ r.httpStatus }}</template></template>
+                <template v-else>未纳入探测清单（不在内容路由与演员源中）</template>
+              </span>
+              <span class="st-net-ms">{{ r.elapsedMs != null ? r.elapsedMs + ' ms' : '—' }}</span>
+              <span class="st-net-act"><button class="btn ghost small" v-if="r.hasItem" :disabled="net.loading || !!net.recheckSite" @click="recheckNetSource(r.site)">{{ net.recheckSite === r.site ? '探测…' : '重测' }}</button></span>
+            </div>
+          </div>
+          <p class="st-empty" v-else-if="!net.loading && !net.err">暂无源清单，请确认 sidecar 插件已启动（刮削页）。</p>
         </div>
       </div>
     </div>

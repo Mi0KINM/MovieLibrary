@@ -1063,6 +1063,16 @@ public static partial class Api
             }
         });
 
+        app.MapGet("/api/scrape/sources", async () => await SidecarPassthroughAsync(db, "/v1/sources"));
+        app.MapGet("/api/scrape/sources/health", async (HttpRequest req) =>
+        {
+            var qs = "";
+            if (req.Query["refresh"].ToString() is "1" or "true" or "yes") qs += "?refresh=1";
+            var src = new string(req.Query["source"].ToString().Where(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.' or ',').ToArray());
+            if (src.Length > 0) qs += (qs.Length > 0 ? "&" : "?") + "source=" + src;
+            return await SidecarPassthroughAsync(db, "/v1/sources/health" + qs);
+        });
+
         MapSidecarPlugin(app, db);
         MapBatchEndpoints(app, db);
 
