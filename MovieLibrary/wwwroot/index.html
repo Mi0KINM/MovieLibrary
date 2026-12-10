@@ -17,9 +17,9 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>
       <span>演员</span>
     </button>
-    <button class="side-item" :class="{on: section==='companies'}" @click="setSection('companies')" title="厂牌">
+    <button class="side-item" :class="{on: section==='companies'}" @click="setSection('companies')" title="发行商">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="5.5"/><path d="M15.2 12.6 17 21l-5-2.8L7 21l1.8-8.4"/></svg>
-      <span>厂牌</span>
+      <span>发行商</span>
     </button>
     <button class="side-item" :class="{on: section==='tags'}" @click="setSection('tags')" title="分类">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><circle cx="7" cy="7" r="1.5"/></svg>
@@ -54,7 +54,7 @@
     </button>
     <div class="search">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
-      <input v-model="filters.q" @input="onSearch" :placeholder="section==='actors' ? '搜索演员…' : section==='companies' ? '搜索厂牌…' : '搜索片名 / 导演 / 主演 / 公司 / 系列…'">
+      <input v-model="filters.q" @input="onSearch" :placeholder="section==='actors' ? '搜索演员…' : section==='companies' ? '搜索发行商…' : '搜索片名 / 导演 / 主演 / 制作商 / 系列…'">
       <button v-if="filters.q" class="clear-q" @click="clearSearch">×</button>
     </div>
     <button class="icon-btn top" @click="openImport" title="导入文件夹（封面+预览图）">
@@ -71,7 +71,7 @@
   <div class="filterbar" v-show="section==='library'">
     <div class="active-filters">
       <span class="chip on" v-if="filters.cast" @click="filters.cast='';reload()" title="点击清除演员筛选">演员：{{ filters.cast }} ×</span>
-      <span class="chip on" v-if="filters.label" @click="filters.label='';reload()" title="点击清除厂牌筛选">厂牌：{{ filters.label }} ×</span>
+      <span class="chip on" v-if="filters.label" @click="filters.label='';reload()" title="点击清除发行商筛选">发行商：{{ filters.label }} ×</span>
       <span class="chip on" v-for="t in filters.tags" :key="t" @click="toggleTag(t)" title="点击清除该标签筛选">{{ t }} ×</span>
     </div>
     <div class="filter-right">
@@ -323,7 +323,7 @@
         </div>
       </template>
       <div v-if="section==='companies'" class="actor-grid">
-        <button class="actor-card" :class="{focus: facetFocus===f.name}" v-for="f in companyFiltered" :key="f.name" @click="pickLabelFacet(f.name)" title="点击按此厂牌筛选片库">
+        <button class="actor-card" :class="{focus: facetFocus===f.name}" v-for="f in companyFiltered" :key="f.name" @click="pickLabelFacet(f.name)" title="点击按此发行商筛选片库">
           <div class="actor-cover">
             <div class="poster-ph actor-ph" :class="labelPhClass(f.name)" :style="labelPhColor(f.name)">
               <span v-if="labelPhClass(f.name)==='lp-h'" v-for="(w,i) in labelWords(f.name)" :key="i" :class="{off: i%2===1}">{{ w }}</span>
@@ -728,8 +728,8 @@
               <div class="drow"><span class="k">导演</span><span class="v">{{ detail.director || '—' }}</span></div>
               <div class="drow" v-if="detail.duration"><span class="k">时长</span><span class="v">{{ detail.duration }} 分钟</span></div>
               <div class="drow" v-if="detail.releaseDate"><span class="k">发行日</span><span class="v">{{ detail.releaseDate }}</span></div>
-              <div class="drow" v-if="detail.company"><span class="k">公司</span><span class="v">{{ detail.company }}</span></div>
-              <div class="drow" v-if="detail.label"><span class="k">厂牌</span><span class="v"><a @click="goLabel(detail.label)" title="按此厂牌筛选片库">{{ detail.label }}</a></span></div>
+              <div class="drow" v-if="detail.company"><span class="k">制作商</span><span class="v">{{ detail.company }}</span></div>
+              <div class="drow" v-if="detail.label"><span class="k">发行商</span><span class="v"><a @click="goLabel(detail.label)" title="按此发行商筛选片库">{{ detail.label }}</a></span></div>
               <div class="drow" v-if="detail.series"><span class="k">系列</span><span class="v"><a @click="pickSeriesView(detail.series);detail=null" title="按系列筛选">{{ detail.series }}</a></span></div>
               <div class="drow" v-if="detail.source"><span class="k">来源</span><span class="v">{{ detail.source }}</span></div>
             </div>
@@ -827,18 +827,18 @@
           </section>
           <section class="cmp-compare">
             <h4>Compare</h4>
-            <div class="cmp-group" v-for="g in cmpGroups" :key="'c'+g.key">
+            <div class="cmp-group" v-for="g in cmpGroups.filter(x => !x.hideCmp)" :key="'c'+g.key">
               <div class="cmp-glabel">{{ g.label }}</div>
-              <div v-for="(row, i) in g.rows" :key="i" class="cmp-cand" :class="{ on: cmp.selections[g.key] === row.key }" @click="cmpSelect(g, row)">
-                <span class="cmp-sites">{{ row.sites.join(', ') }}</span>
-                <span class="cmp-val">{{ row.display }}</span>
-                <svg v-if="cmp.selections[g.key] === row.key" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M4 12.5l5 5L20 6.5"/></svg>
-              </div>
-              <div v-if="g.media && cmp.loadAll" class="cmp-media">
-                <div v-for="(row, i) in g.rows" :key="'m'+i" class="cmp-media-row">
+              <template v-for="(row, i) in g.rows" :key="i">
+                <div class="cmp-cand" :class="{ on: cmp.selections[g.key] === row.key, union: row.union }" @click="cmpSelect(g, row)">
+                  <span class="cmp-sites">{{ row.sites.join(', ') }}</span>
+                  <span class="cmp-val">{{ row.display }}</span>
+                  <svg v-if="cmp.selections[g.key] === row.key" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M4 12.5l5 5L20 6.5"/></svg>
+                </div>
+                <div v-if="g.media && cmp.loadAll" class="cmp-media-row">
                   <img v-for="(u, j) in row.urls.slice(0, 4)" :key="j" :src="'/api/imgproxy?url=' + encodeURIComponent(u)" loading="lazy" :class="{ on: cmp.selections[g.key] === row.key }">
                 </div>
-              </div>
+              </template>
             </div>
           </section>
         </div>
@@ -903,7 +903,7 @@
         </div>
         <div class="field-row">
           <div class="field">
-            <label>公司</label>
+            <label>制作商</label>
             <input v-model.trim="modal.form.company" placeholder="华纳兄弟">
           </div>
           <div class="field">
@@ -923,7 +923,7 @@
         </div>
         <div class="field-row">
           <div class="field">
-            <label>厂牌</label>
+            <label>发行商</label>
             <input v-model.trim="modal.form.label" placeholder="レーベル（刮削自动填充）">
           </div>
           <div class="field">

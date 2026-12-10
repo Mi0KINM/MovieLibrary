@@ -369,6 +369,8 @@ input, select, textarea { font-family: inherit; }
 .cmp-cand:hover { border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
 .cmp-cand.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--surface)); }
 .cmp-cand .cmp-sites { flex: 0 0 96px; color: var(--faint); overflow-wrap: anywhere; }
+.cmp-cand.union { border-style: dashed; }
+.cmp-cand.union .cmp-sites { color: var(--accent-deep); }
 .cmp-cand .cmp-val { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .cmp-cand svg { flex: 0 0 auto; width: 14px; height: 14px; color: var(--accent-deep); margin-top: 2px; }
 .cmp-media-row { display: flex; gap: 6px; margin: 0 0 6px 106px; flex-wrap: wrap; }

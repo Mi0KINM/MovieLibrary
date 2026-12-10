@@ -139,7 +139,7 @@ const app = createApp({
       return this.filters.q || this.filters.tags.length || this.filters.series || this.filters.cast || this.filters.label || this.filters.minRate > 0 || this.filters.year;
     },
     facetTitle() {
-      return { actors: '演员', tags: '分类', companies: '厂牌' }[this.section] || '';
+      return { actors: '演员', tags: '分类', companies: '发行商' }[this.section] || '';
     },
     groupNameList() {
       return this.orderedGroupNames.filter(g => g !== '未分组');
@@ -216,6 +216,8 @@ const app = createApp({
         ['directors', '导演', 'join'], ['scores', '评分', 'score'],
         ['cover', '封面', 'media'], ['extrafanart', '剧照', 'media'],
       ];
+      // Compare 栏不展示这些字段（用户指定），Result 栏保留全量
+      const noCmp = new Set(['title', 'release', 'runtime', 'scores', 'directors', 'studio', 'publisher']);
       const raw = this.cmp.raw || {};
       const order = (this.cmp.route || []).length ? this.cmp.route : Object.keys(raw);
       const groups = [];
@@ -247,15 +249,25 @@ const app = createApp({
             value = s.score;
           } else {
             const v = d[key];
-            if (!v || typeof v !== 'string') continue;
-            display = v;
-            value = v;
+            // 时长(runtime)等字段是数字，一并纳入文本对比
+            if (v === null || v === undefined || v === '') continue;
+            display = String(v);
+            value = display;
           }
           const vk = String(value);
           if (!byVal.has(vk)) byVal.set(vk, { key: vk, sites: [], display, value, urls });
           byVal.get(vk).sites.push(site);
         }
-        if (byVal.size) groups.push({ key, label, kind, media: kind === 'media', rows: [...byVal.values()] });
+        // 标签各站不一致时补一行并集候选（按路由顺序去重），供一键合并全部站的标签
+        if (kind === 'tags' && byVal.size > 1) {
+          const union = [];
+          for (const site of order)
+            for (const x of ((raw[site] && raw[site][key]) || []))
+              if (x && !union.includes(x)) union.push(x);
+          const vk = union.join(', ');
+          if (vk && !byVal.has(vk)) byVal.set(vk, { key: vk, sites: ['各站并集'], display: vk, value: vk, urls: null, union: true });
+        }
+        if (byVal.size) groups.push({ key, label, kind, media: kind === 'media', hideCmp: noCmp.has(key), rows: [...byVal.values()] });
       }
       return groups;
     },
