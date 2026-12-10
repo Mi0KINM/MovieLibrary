@@ -566,6 +566,18 @@ input, select, textarea { font-family: inherit; }
 .st-rt-idx { font-style: normal; font-size: 10.5px; min-width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; border-radius: 5px; background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent-deep); }
 .st-rt-dim { font-style: normal; margin-left: 2px; color: var(--border); }
 .st-rt-foot { margin-top: 14px; font-size: 12px; color: var(--faint); }
+.cfg-msg.warn { color: var(--amber, #b45309); }
+.st-rt-badge { font-style: normal; margin-left: 8px; font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 12%, var(--surface)); color: var(--accent-deep); border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); vertical-align: 2px; }
+.st-rt-tabs button.off i { color: var(--danger); opacity: 1; }
+.st-rt-chip.add { cursor: pointer; }
+.st-rt-chip.add:hover { border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: color-mix(in srgb, var(--accent) 10%, var(--surface)); }
+.st-rt-chip.sel { cursor: grab; }
+.st-rt-chip.sel:active { cursor: grabbing; }
+.st-rt-chip.drag { opacity: .45; border-style: dashed; }
+.st-rt-plus { font-style: normal; margin-left: 2px; font-weight: 700; color: var(--accent-deep); }
+.st-rt-x { font-weight: 700; margin-left: 3px; font-size: 13px; line-height: 1; color: var(--faint); cursor: pointer; padding: 0 2px; border-radius: 4px; }
+.st-rt-x:hover { color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, transparent); }
+.st-rt-dirty { font-size: 12px; color: var(--amber, #b45309); font-weight: 600; }
 /* 裁切可视化编辑器 */
 .crop-modal { width: min(780px, 96vw); }
 .crop-ed-top { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; font-size: 13px; }

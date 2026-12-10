@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import sys
@@ -234,9 +235,9 @@ def parse_content_type(raw: str | None) -> ContentType | None:
 
 
 def route_for_code(code: str, content_type: str | None = None) -> list[str]:
-    """番号(+可选覆盖) → 默认有序路由."""
+    """番号(+可选覆盖) → 生效有序路由(含 routes.json 自定义覆盖, 见"路由编辑"节)."""
     ct = parse_content_type(content_type) or content_type_for_code(code)
-    return [str(s) for s in _DEFAULT_CONTENT_ROUTES[ct]]
+    return effective_routes().get(str(ct), [])
 
 
 def _needs_partial(crawler: Any) -> bool:
@@ -358,20 +359,33 @@ async def scrape_code(code: str, proxy: str | None = None, sites: list[str] | No
                       content_type: str | None = None,
                       field_priority: dict | None = None,
                       field_blacklist: dict | None = None) -> dict:
+    warnings: list[str] = []
+    ct = parse_content_type(content_type)
+    if content_type and ct is None:
+        warnings.append(f"content_type={content_type!r} 不是合法类型, 已按番号推断")
+    ct = ct or content_type_for_code(code)
+    default_route = [str(s) for s in _DEFAULT_CONTENT_ROUTES[ct]]
+    route = ([s.strip() for s in sites if s and s.strip()] if sites
+             else [s for s in effective_routes().get(str(ct), []) if s.strip()])
+    if sites:
+        outside = [s for s in route if s not in default_route]
+        if outside:
+            warnings.append(f"指定源 {','.join(outside)} 不在 {ct.value} 默认路由内")
+    if not route:
+        # 生效路由为空 = 该类型在设置页被清空(禁用刮削), 不发任何网络请求直接返回
+        warnings.append(f"{ct.value} 的路由为空: 该类型刮削已被禁用, 可在设置-源配置恢复")
+        return {
+            "found": False, "has_title": False, "has_any": False,
+            "code": code, "content_type": ct.value,
+            "route": [], "default_route": default_route, "route_disabled": True,
+            "deferred_sites": [], "field_priority": {}, "field_blacklist": {},
+            "total_ms": 0, "metadata": {}, "sites_queried": [], "failed_sites": [],
+            "per_site": [], "warnings": warnings,
+        }
+
     http, web = build_http(proxy)
     try:
         factory = CrawlerFactory(http)
-        warnings: list[str] = []
-        ct = parse_content_type(content_type)
-        if content_type and ct is None:
-            warnings.append(f"content_type={content_type!r} 不是合法类型, 已按番号推断")
-        ct = ct or content_type_for_code(code)
-        default_route = [str(s) for s in _DEFAULT_CONTENT_ROUTES[ct]]
-        route = [s.strip() for s in sites if s and s.strip()] if sites else default_route
-        if sites:
-            outside = [s for s in route if s not in default_route]
-            if outside:
-                warnings.append(f"指定源 {','.join(outside)} 不在 {ct.value} 默认路由内")
 
         # report 以站名为键, 最后按 route 顺序还原 —— TimedCrawler 是完成时写入,
         # 直接用列表会让 per_site 顺序随网络快慢每次不同, UI 无法对照
@@ -408,6 +422,7 @@ async def scrape_code(code: str, proxy: str | None = None, sites: list[str] | No
             "content_type": ct.value,
             "route": route,
             "default_route": default_route,
+            "route_disabled": False,
             "deferred_sites": sorted(deferred),
             "field_priority": {k: list(v) for k, v in prefer.items()},
             "field_blacklist": {k: list(v) for k, v in exclude.items()},
@@ -434,7 +449,12 @@ async def compare_code(code: str, proxy: str | None = None, sites: list[str] | N
         factory = CrawlerFactory(http)
         ct = parse_content_type(content_type) or content_type_for_code(code)
         default_route = [str(s) for s in _DEFAULT_CONTENT_ROUTES[ct]]
-        route = [s.strip() for s in sites if s and s.strip()] if sites else default_route
+        route = ([s.strip() for s in sites if s and s.strip()] if sites
+                 else [s for s in effective_routes().get(str(ct), []) if s.strip()])
+        if not route:
+            return {"code": code, "content_type": ct.value, "route": [],
+                    "default_route": default_route, "route_disabled": True,
+                    "total_ms": 0, "raw": {}, "per_site": []}
         report: dict[str, dict] = {}
         crawlers: dict[str, TimedCrawler] = {}
         for idx, name in enumerate(route):
@@ -454,6 +474,7 @@ async def compare_code(code: str, proxy: str | None = None, sites: list[str] | N
             "content_type": ct.value,
             "route": route,
             "default_route": default_route,
+            "route_disabled": False,
             "total_ms": total_ms,
             "raw": raw,
             "per_site": [report[n] for n in route if n in report],
@@ -587,7 +608,7 @@ async def fetch_image(url: str, referer: str | None = None, proxy: str | None = 
         await web.close()
 
 
-# ── 网络检测(只读): 源能力清单 + 内容路由 + 连通性探测 ──────────────────────────
+# ── 网络检测 + 路由编辑: 源能力清单 + 内容路由(读/写) + 连通性探测 ─────────────────
 # 零修改 amane: 逐源探测直接复用 ConnectivityChecker._check_one(含取实例保护、异常归类、
 # 计时), 本层只补并发上限、外层超时兜底与 60s 结果缓存. 默认探测集为 content_routes 并集
 # ∪ 演员注册表源(阶段②起替代 _configured_ids, 与日常抓取真正用到的源对齐), scope=all 覆盖全部已注册源.
@@ -613,7 +634,7 @@ def source_catalog() -> dict:
     from amane.crawlers.registry import registry
 
     hot = HotSettings()
-    routes = {str(ct): [str(s) for s in sites] for ct, sites in hot.scraping.content_routes.items()}
+    routes = effective_routes()
     types_by_site: dict[str, list[str]] = {}
     for ct, sites in routes.items():
         for s in sites:
@@ -662,9 +683,9 @@ def source_catalog() -> dict:
     }
 
 
-def _used_source_ids(hot: Any) -> set[str]:
-    """日常抓取实际用到的源: content_routes 并集 ∪ 演员注册表全部源, 供 health 默认探测集."""
-    ids = {str(s) for sites in hot.scraping.content_routes.values() for s in sites}
+def _used_source_ids() -> set[str]:
+    """日常抓取实际用到的源: 生效 content_routes 并集 ∪ 演员注册表全部源, 供 health 默认探测集."""
+    ids = {str(s) for sites in effective_routes().values() for s in sites}
     ids |= {str(s) for s in actor_registry.sites()}
     return ids
 
@@ -674,35 +695,159 @@ def _all_source_ids() -> set[str]:
     return {str(s) for s in registry.sites()} | {str(s) for s in actor_registry.sites()}
 
 
-def routes_catalog() -> dict:
-    """内容类型路由(只读): 每类型已选源(按配置顺序) + 全量源池.
+# ── 路由编辑(阶段③): 实例本地 routes.json 覆盖层, 零改 amane、不动桌面版 config.toml ──
+# 生效路由 = routes.json 里出现的类型用文件值, 缺失类型回退 amane 内置默认; 空数组=禁用该类型刮削.
+# 校验通过的完整 7 类型映射才落盘(temp+os.replace 原子替换), 文件损坏时整体回退默认绝不阻断刮削.
 
-    未配置的类型返回空列表; default_routes 取 amane 内置路由表(后续恢复默认/能力对账用).
-    源池复用 source_catalog 的 entry 形态, content_types 改为「配置路由 ∪ 默认路由」反推并集,
+ROUTES_FILE = HERE / "routes.json"
+_routes_guard = threading.Lock()
+_routes_cache: tuple[int, dict[str, list[str]] | None] = (-1, None)  # (mtime_ns, 解析结果; -1=文件不存在)
+
+
+def _type_slugs() -> list[str]:
+    return [str(ct) for ct in ContentType]
+
+
+def _default_routes_table() -> dict[str, list[str]]:
+    return {str(ct): [str(s) for s in _DEFAULT_CONTENT_ROUTES.get(ct, [])] for ct in ContentType}
+
+
+def _routes_override() -> dict[str, list[str]] | None:
+    """按 mtime 失效缓存读 routes.json; 无文件/不可解析返回 None(整体回退内置默认)."""
+    global _routes_cache
+    try:
+        mtime = ROUTES_FILE.stat().st_mtime_ns
+    except OSError:
+        mtime = -1
+    with _routes_guard:
+        if _routes_cache[0] == mtime:
+            return _routes_cache[1]
+    parsed: dict[str, list[str]] | None = None
+    if mtime != -1:
+        try:
+            raw = json.loads(ROUTES_FILE.read_text(encoding="utf-8"))
+            routes = raw.get("routes") if isinstance(raw, dict) else None
+            if isinstance(routes, dict):
+                parsed = {str(k): [str(s).strip() for s in v if str(s).strip()]
+                          if isinstance(v, list) else [] for k, v in routes.items()}
+            else:
+                parsed = None
+        except Exception:  # noqa: BLE001
+            parsed = None
+    with _routes_guard:
+        _routes_cache = (mtime if parsed is not None else -2, parsed)
+    return parsed
+
+
+def _routes_file_updated_at() -> str | None:
+    try:
+        raw = json.loads(ROUTES_FILE.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    return str(raw.get("updated_at") or "") or None if isinstance(raw, dict) else None
+
+
+def effective_routes() -> dict[str, list[str]]:
+    """全部 7 内容类型的生效路由(有序): 覆盖文件优先, 缺失类型回退 amane 内置."""
+    ov = _routes_override()
+    defaults = _default_routes_table()
+    if ov is None:
+        return defaults
+    return {t: (list(ov[t]) if t in ov else defaults[t]) for t in defaults}
+
+
+def _supported_types_table() -> dict[str, set[str]]:
+    """site → 支持的内容类型集合: 内置默认路由 ∪ 当前生效路由反推并集(源本身不声明类型)."""
+    table: dict[str, set[str]] = {}
+    for routes in (_default_routes_table(), effective_routes()):
+        for t, sites in routes.items():
+            for s in sites:
+                table.setdefault(s, set()).add(t)
+    return table
+
+
+def validate_routes(routes: Any) -> tuple[bool, str]:
+    """PUT /v1/routes 校验: 必须完整 7 类型、值为字符串数组、类型内无重复、源已注册且支持该类型.
+
+    空数组合法(语义=禁用该类型刮削); 任何不合法项直接给出可展示给用户的中文原因.
+    """
+    if not isinstance(routes, dict):
+        return False, "routes 必须是 {内容类型: [源]} 对象"
+    slugs = _type_slugs()
+    unknown = [t for t in routes if t not in slugs]
+    if unknown:
+        return False, "未知内容类型: " + ",".join(str(t) for t in unknown)
+    missing = [t for t in slugs if t not in routes]
+    if missing:
+        return False, "缺少内容类型: " + ",".join(missing)
+    sup = _supported_types_table()
+    known = _all_source_ids()
+    for t, v in routes.items():
+        if not isinstance(v, list):
+            return False, f"{t} 的路由必须是数组"
+        seen: set[str] = set()
+        for s in v:
+            if not isinstance(s, str) or not s.strip():
+                return False, f"{t} 的路由含空或非法源名"
+            s = s.strip()
+            if s in seen:
+                return False, f"{t} 的路由含重复源: {s}"
+            seen.add(s)
+            if s not in known:
+                return False, f"源不存在(未注册于爬虫/演员注册表): {s}"
+            if t not in sup.get(s, set()):
+                return False, f"源 {s} 不支持内容类型 {t}"
+    return True, ""
+
+
+def save_routes(routes: Any) -> tuple[bool, str, dict]:
+    """校验 → 整表原子写 routes.json(temp+os.replace) → 失效覆盖缓存. 返回 (ok, 错误原因, 落盘路由)."""
+    ok, err = validate_routes(routes)
+    if not ok:
+        return False, err, {}
+    full = {t: [str(s).strip() for s in routes[t]] for t in _type_slugs()}
+    payload = {"version": 1, "updated_at": _now_iso(), "routes": full}
+    tmp = ROUTES_FILE.with_name(f"routes.json.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, ROUTES_FILE)
+    except OSError as exc:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return False, f"写入 routes.json 失败: {type(exc).__name__}: {exc}", {}
+    with _routes_guard:
+        _routes_cache = (-2, None)
+    return True, "", full
+
+
+def routes_catalog() -> dict:
+    """内容类型路由(可编辑回读): 每类型已选源(生效顺序) + 全量源池 + 默认路由.
+
+    routes 为生效路由(routes.json 覆盖后), default_routes 为 amane 内置(恢复默认用);
+    customized=覆盖文件存在, disabled_types=被清空的类型(该类型刮削禁用).
+    源池复用 source_catalog 的 entry 形态, content_types 为「配置路由 ∪ 默认路由」反推并集,
     免得某源被移出路由后连它支持什么类型都看不出来.
     """
-    from amane.config import HotSettings
-
-    hot = HotSettings()
-    types = [str(ct) for ct in ContentType]
-    routes = {str(ct): [str(s) for s in hot.scraping.content_routes.get(ct, [])] for ct in ContentType}
-    defaults = {str(ct): [str(s) for s in _DEFAULT_CONTENT_ROUTES.get(ct, [])]
-                for ct in _DEFAULT_CONTENT_ROUTES}
-    supported: dict[str, set[str]] = {}
-    for table in (routes, defaults):
-        for ct, sites in table.items():
-            for s in sites:
-                supported.setdefault(str(s), set()).add(str(ct))
+    types = _type_slugs()
+    routes = effective_routes()
+    defaults = _default_routes_table()
+    supported = _supported_types_table()
     cat = source_catalog()
     order = {t: i for i, t in enumerate(types)}
     for src in cat["sources"]:
         sup = set(src["content_types"]) | supported.get(src["site"], set())
         src["content_types"] = sorted(sup, key=lambda t: order.get(t, 99))
+    customized = _routes_override() is not None
     return {
         "ok": True,
         "types": types,
         "routes": routes,
         "default_routes": defaults,
+        "customized": customized,
+        "updated_at": _routes_file_updated_at() if customized else None,
+        "disabled_types": [t for t in types if not routes.get(t)],
         "sources": cat["sources"],
         "actor_used": sorted(str(s) for s in actor_registry.sites()),
         "generated_at": _now_iso(),
@@ -740,7 +885,7 @@ async def sources_health(proxy: str | None = None, refresh: bool = False,
         checker = ConnectivityChecker(CrawlerFactory(http), hot)
         registered = _all_source_ids()
         universe = sorted(registered) if scope == "all" else sorted(
-            s for s in _used_source_ids(hot) if s in registered)
+            s for s in _used_source_ids() if s in registered)
         if only:
             wanted = {str(s).strip() for s in only if str(s).strip()}
             targets = sorted(s for s in wanted if s in registered)

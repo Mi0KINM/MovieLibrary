@@ -742,34 +742,51 @@
 
       <div class="st-body" v-show="settingsTab==='routes'">
         <div class="st-sec">
-          <h4>源配置<span class="st-sub">内容类型路由（只读）</span></h4>
-          <p class="imp-hint">展示刮削内核当前的内容类型路由：每个类型按顺序尝试已选源，后面的源作为字段补充与兜底。本页只读，不提供编辑；源池列出全部已注册源及其支持的内容类型。</p>
+          <h4>源配置<span class="st-sub">内容类型路由（可编辑）</span><i class="st-rt-badge" v-if="routesCfg.data && routesCfg.data.customized">已自定义</i></h4>
+          <p class="imp-hint">每个类型按已选源顺序尝试（顺序即默认字段优先级，可拖拽调整）；源池仅支持该类型的源可添加；清空某类型路由 = 禁用该类型刮削。保存写入刮削内核本地 routes.json，sidecar 重启后保持。</p>
           <p class="cfg-msg err" v-if="routesCfg.err">{{ routesCfg.err }}</p>
+          <p class="cfg-msg ok" v-else-if="routesCfg.ok">{{ routesCfg.ok }}</p>
+          <p class="cfg-msg warn" v-else-if="routesCfg.data && routesCfg.data.disabled_types && routesCfg.data.disabled_types.length">已禁用类型：{{ routesCfg.data.disabled_types.map(t => ({censored:'有码',uncensored:'无码',chinese:'国产',western:'欧美',fc2:'FC2',amateur:'素人',hentai:'动画'}[t] || t)).join('、') }}</p>
           <p class="st-net-loading" v-if="routesCfg.loading">正在读取路由配置…</p>
           <template v-if="routesCfg.data">
             <div class="st-rt-tabs">
-              <button v-for="t in routeTypes" :key="t.slug" :class="{on: routesCfg.type===t.slug}" @click="routesCfg.type = t.slug">
+              <button v-for="t in routeTypes" :key="t.slug" :class="{on: routesCfg.type===t.slug, off: !t.selected.length}" @click="routesCfg.type = t.slug">
                 {{ t.name }}<i>{{ t.selected.length }}</i>
               </button>
             </div>
             <div class="st-rt-block">
-              <div class="st-rt-label">已选源（按尝试顺序）</div>
+              <div class="st-rt-label">已选源（按尝试顺序，拖拽排序，点 × 移除）</div>
               <div class="st-rt-chips">
-                <span class="st-rt-chip sel" v-for="(s, i) in (routeTypes.find(t => t.slug === routesCfg.type) || { selected: [] }).selected" :key="s" :title="(routesCfg.data.sources.find(x => x.site === s) || {}).base_url">
-                  <i class="st-rt-idx">{{ i + 1 }}</i>{{ s }}
+                <span class="st-rt-chip sel" draggable="true"
+                  v-for="(s, i) in curRouteType.selected" :key="s"
+                  :class="{ drag: routesCfg.drag && routesCfg.drag.t === routesCfg.type && routesCfg.drag.i === i }"
+                  :title="(routesCfg.data.sources.find(x => x.site === s) || {}).base_url"
+                  @dragstart="rtDragStart(routesCfg.type, i, $event)"
+                  @dragover="rtDragOver(routesCfg.type, $event)"
+                  @drop="rtDrop(routesCfg.type, i, $event)"
+                  @dragend="rtDragEnd()">
+                  <i class="st-rt-idx">{{ i + 1 }}</i>{{ s }}<b class="st-rt-x" title="移除" @click.stop="rtRemove(routesCfg.type, i)">×</b>
                 </span>
-                <span class="st-empty" v-if="!(routeTypes.find(t => t.slug === routesCfg.type) || { selected: [] }).selected.length">该类型未配置路由</span>
+                <span class="st-empty" v-if="!curRouteType.selected.length">该类型路由为空：刮削已禁用，可从下方源池添加或「恢复默认」</span>
               </div>
             </div>
             <div class="st-rt-block">
-              <div class="st-rt-label">源池（未选入本类型，支持本类型的排前）</div>
+              <div class="st-rt-label">源池（点击添加进本类型；支持本类型的排前，灰点表示不支持）</div>
               <div class="st-rt-chips">
-                <span class="st-rt-chip" :class="{ sup: p.sup }" v-for="p in (routeTypes.find(t => t.slug === routesCfg.type) || { pool: [] }).pool" :key="p.site" :title="p.types ? '支持: ' + p.types : '未在任何类型路由中出现'">
-                  {{ p.site }}<i v-if="!p.sup" class="st-rt-dim">·</i>
+                <span class="st-rt-chip" :class="{ sup: p.sup, add: p.sup }" v-for="p in curRouteType.pool" :key="p.site"
+                  :title="p.sup ? '点击添加到本类型' : (p.types ? '仅支持: ' + p.types : '未在任何类型路由中出现')"
+                  @click="p.sup && rtAdd(routesCfg.type, p.site)">
+                  {{ p.site }}<i v-if="p.sup" class="st-rt-plus">+</i><i v-else class="st-rt-dim">·</i>
                 </span>
               </div>
             </div>
             <p class="st-rt-foot" v-if="routesCfg.data.actor_used && routesCfg.data.actor_used.length">演员资料源：{{ routesCfg.data.actor_used.join('、') }}</p>
+            <div class="st-net-bar">
+              <span class="st-spacer"></span>
+              <span class="st-rt-dirty" v-if="routesDirty">未保存的修改</span>
+              <button class="btn ghost" :disabled="routesCfg.saving" @click="rtRestore()">恢复默认</button>
+              <button class="btn" :disabled="!routesDirty || routesCfg.saving" @click="rtSave()">{{ routesCfg.saving ? '保存中…' : '保存' }}</button>
+            </div>
           </template>
           <div class="st-net-bar" v-else-if="!routesCfg.loading">
             <span class="st-spacer"></span>

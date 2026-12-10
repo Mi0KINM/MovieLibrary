@@ -119,7 +119,7 @@ const app = createApp({
       cropCfg: { rules: [], busy: false, ok: null, msg: '' },
       cropEd: { open: false, scope: 'movie', movieId: 0, code: '', prefix: '', samples: [], sampleIdx: 0, x0: 0.54, x1: 1, imgW: 0, imgH: 0, busy: false, ok: null, msg: '' },
       net: { loading: false, err: '', catalog: null, health: null, loaded: false, recheckSite: '' },
-      routesCfg: { loading: false, err: '', data: null, loaded: false, type: '' },
+      routesCfg: { loading: false, err: '', ok: '', data: null, loaded: false, type: '', draft: {}, saving: false, drag: null },
       thumbVer: loadThumbVer(),
       scrapeJobs: [], jobCounts: { running: 0, queued: 0, hold: 0, done: 0, fail: 0 }, jobTotal: 0,
       jobsPaused: false, jobsBusy: false,
@@ -396,18 +396,27 @@ const app = createApp({
     routeTypes() {
       const d = this.routesCfg.data;
       if (!d) return [];
+      const draft = this.routesCfg.draft || {};
       const sel = {};
-      for (const [t, list] of Object.entries(d.routes || {})) sel[t] = new Set(list);
+      for (const [t, list] of Object.entries(draft)) sel[t] = new Set(list);
       return (d.types || []).map(t => ({
         slug: t,
         name: NET_CT[t] || t,
-        selected: (d.routes && d.routes[t]) || [],
+        selected: draft[t] || [],
         pool: (d.sources || []).filter(s => !sel[t].has(s.site)).map(s => ({
           site: s.site,
           sup: (s.content_types || []).includes(t),
           types: (s.content_types || []).map(c => NET_CT[c] || c).join(' ')
         })).sort((a, b) => (Number(b.sup) - Number(a.sup)) || a.site.localeCompare(b.site))
       }));
+    },
+    routesDirty() {
+      const d = this.routesCfg.data;
+      if (!d || !d.routes) return false;
+      return JSON.stringify(d.routes) !== JSON.stringify(this.routesCfg.draft);
+    },
+    curRouteType() {
+      return this.routeTypes.find(t => t.slug === this.routesCfg.type) || { selected: [], pool: [] };
     }
   },
   watch: {
@@ -687,7 +696,7 @@ const app = createApp({
     },
     setSection(s) { this.flushMeta(false); this.section = s; this.actorReturn = null; if (s === 'tags') this.facetTab = 'tags'; if (s === 'actors') { this.actorPage = 1; this.actorDetail = null; this.actorInfoEdit = null; } if (s === 'library') this.reload(); if (s === 'settings') this.loadSettings(); },
     gotoSettings(tab) { this.settingsTab = tab || 'scrape'; this.closeModal(); this.setSection('settings'); this.enterSettingsTab(); },
-    setSettingsTab(tab) { this.settingsTab = tab; this.scrapeCfg.msg = ''; this.cropCfg.msg = ''; this.net.err = ''; this.routesCfg.err = ''; this.enterSettingsTab(); },
+    setSettingsTab(tab) { this.settingsTab = tab; this.scrapeCfg.msg = ''; this.cropCfg.msg = ''; this.net.err = ''; this.routesCfg.err = ''; this.routesCfg.ok = ''; this.enterSettingsTab(); },
     enterSettingsTab() {
       if (this.settingsTab === 'net' && !this.net.loaded && !this.net.loading) this.loadNet(false);
       if (this.settingsTab === 'routes' && !this.routesCfg.loaded && !this.routesCfg.loading) this.loadRoutes();
@@ -1948,20 +1957,87 @@ const app = createApp({
       const base = NET_SKIP[r.skipReason] || r.skipReason || '无法探测';
       return base + (r.detail ? '（' + String(r.detail).slice(0, 60) + '）' : '');
     },
-    // ── 源配置（阶段2 只读）：透传 sidecar /v1/routes ──
+    // ── 源配置（阶段3 可编辑）：GET/PUT sidecar /v1/routes，draft 为编辑副本 ──
     async loadRoutes() {
       if (this.routesCfg.loading) return;
       this.routesCfg.loading = true;
       this.routesCfg.err = '';
+      this.routesCfg.ok = '';
       try {
         const r = await api('/api/scrape/routes');
         if (!r || r.ok === false) throw new Error(r && r.message ? r.message : '未返回路由数据');
         this.routesCfg.data = r;
         if (!r.types || !r.types.length) throw new Error('路由数据缺少内容类型清单');
+        this.routesCfg.draft = this.rtSnapshot(r.routes || {});
         if (!r.types.includes(this.routesCfg.type)) this.routesCfg.type = r.types[0];
         this.routesCfg.loaded = true;
       } catch (e) { this.routesCfg.err = e.message; }
       finally { this.routesCfg.loading = false; }
+    },
+    rtSnapshot(routes) {
+      const d = this.routesCfg.data;
+      const types = (d && d.types) || Object.keys(routes);
+      const o = {};
+      for (const t of types) o[t] = [...(routes[t] || [])];
+      return o;
+    },
+    rtAdd(t, site) {
+      const arr = this.routesCfg.draft[t];
+      if (arr && !arr.includes(site)) arr.push(site);
+      this.routesCfg.ok = '';
+    },
+    rtRemove(t, i) {
+      const arr = this.routesCfg.draft[t];
+      if (arr) arr.splice(i, 1);
+      this.routesCfg.ok = '';
+    },
+    rtDragStart(t, i, e) {
+      this.routesCfg.drag = { t, i };
+      if (e.dataTransfer) { e.dataTransfer.effectAllowed = 'move'; try { e.dataTransfer.setData('text/plain', String(i)); } catch {} }
+    },
+    rtDragOver(t, e) {
+      const d = this.routesCfg.drag;
+      if (!d || d.t !== t) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    },
+    rtDrop(t, i, e) {
+      if (e.dataTransfer) e.preventDefault();
+      const d = this.routesCfg.drag;
+      this.routesCfg.drag = null;
+      if (!d || d.t !== t || d.i === i) return;
+      const arr = this.routesCfg.draft[t];
+      if (!arr) return;
+      const [m] = arr.splice(d.i, 1);
+      arr.splice(i, 0, m);
+      this.routesCfg.ok = '';
+    },
+    rtDragEnd() { this.routesCfg.drag = null; },
+    rtRestore() {
+      const d = this.routesCfg.data;
+      if (!d) return;
+      this.routesCfg.draft = this.rtSnapshot(d.default_routes || {});
+      this.routesCfg.err = '';
+      this.routesCfg.ok = '已回填 amane 默认路由，点击「保存」后才会写入';
+    },
+    async rtSave() {
+      if (this.routesCfg.saving) return;
+      this.routesCfg.saving = true;
+      this.routesCfg.err = '';
+      this.routesCfg.ok = '';
+      try {
+        const r = await api('/api/scrape/routes', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ routes: this.routesCfg.draft })
+        }, 30000);
+        if (!r || r.ok === false) throw new Error(r && r.message ? r.message : '保存失败');
+        this.routesCfg.data = Object.assign(this.routesCfg.data, { routes: this.rtSnapshot(r.routes || this.routesCfg.draft), customized: true, disabled_types: r.disabled_types || [] });
+        this.routesCfg.draft = this.rtSnapshot(this.routesCfg.data.routes);
+        const n = (r.disabled_types || []).length;
+        this.routesCfg.ok = '已保存并写入 sidecar' + (n ? '；' + n + ' 个类型路由为空（该类型刮削已禁用）' : '');
+      } catch (e) { this.routesCfg.err = e.message; }
+      finally { this.routesCfg.saving = false; }
     },
     async loadJobs() {
       try {

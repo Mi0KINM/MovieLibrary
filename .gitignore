@@ -29,3 +29,7 @@ publish-v3/
 # Python 缓存
 __pycache__/
 *.pyc
+
+# sidecar 路由覆盖实例运行时文件
+sidecar/routes.json
+sidecar/routes.json.*.tmp

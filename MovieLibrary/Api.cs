@@ -1068,6 +1068,13 @@ public static partial class Api
         app.MapGet("/api/scrape/sources/health", async (HttpRequest req) =>
             await SidecarPassthroughAsync(db, "/v1/sources/health" +
                 BuildSourcesHealthQuery(req.Query["refresh"], req.Query["source"], req.Query["scope"])));
+        app.MapPut("/api/scrape/routes", async (HttpRequest req) =>
+        {
+            using var reader = new StreamReader(req.Body);
+            var forward = BuildRoutesForwardBody(await reader.ReadToEndAsync(), out var err);
+            if (forward is null) return Results.Json(new { ok = false, message = err }, statusCode: 400);
+            return await SidecarPutRoutesAsync(db, forward);
+        });
 
         MapSidecarPlugin(app, db);
         MapBatchEndpoints(app, db);

@@ -1,4 +1,5 @@
 using System.Net.Http;
+using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 
@@ -160,6 +161,9 @@ public static partial class Api
         }
         if (!root.TryGetProperty("metadata", out var meta) || meta.ValueKind != JsonValueKind.Object)
             return new ScrapeLookupResult(false, "sidecar 未返回元数据") { ErrorKind = "unknown" };
+        // 路由编辑后可把某内容类型清空 = 禁用该类型刮削：给 not_found 类，批量"全部恢复"不会重排死单
+        if (root.TryGetProperty("route_disabled", out var rd) && rd.ValueKind == JsonValueKind.True)
+            return new ScrapeLookupResult(false, "该内容类型的路由已被清空（刮削禁用），可在设置-源配置恢复") { ErrorKind = "not_found" };
         var report = BuildScrapeReport(root);
         var title = GetStr(meta, "title") ?? "";
         if (title.Length == 0)
@@ -295,6 +299,82 @@ public static partial class Api
             var body = await resp.Content.ReadAsStringAsync();
             if (!resp.IsSuccessStatusCode)
                 return Results.Ok(new { ok = false, message = $"sidecar 返回 {(int)resp.StatusCode}", raw = body });
+            return Results.Content(body, "application/json; charset=utf-8");
+        }
+        catch (Exception ex)
+        {
+            _sidecarCheckedAt = DateTime.MinValue;
+            return Results.Ok(new { ok = false, message = "无法连接 sidecar：" + RootMsg(ex) });
+        }
+    }
+
+    // ── 路由编辑透传（阶段③）：PUT /api/scrape/routes ──
+    private static readonly string[] RouteTypeSlugs =
+        ["censored", "uncensored", "chinese", "western", "fc2", "amateur", "hentai"];
+
+    // 白名单重建请求体：只留 routes 对象、7 个类型 slug 键（其余键丢弃）、字符串数组值，
+    // 源名 trim+小写+剥离白名单外字符。结构非法返回 null 并给中文原因；语义校验（源存在/
+    // 类型支持/重复）由 sidecar 完成，400 原样透传。
+    internal static string? BuildRoutesForwardBody(string rawJson, out string? error)
+    {
+        error = null;
+        if (string.IsNullOrWhiteSpace(rawJson)) { error = "请求体为空"; return null; }
+        if (rawJson.Length > 65536) { error = "请求体过大"; return null; }
+        JsonDocument doc;
+        try { doc = JsonDocument.Parse(rawJson); }
+        catch (JsonException) { error = "请求体不是合法 JSON"; return null; }
+        using (doc)
+        {
+            if (doc.RootElement.ValueKind != JsonValueKind.Object ||
+                !doc.RootElement.TryGetProperty("routes", out var routes) ||
+                routes.ValueKind != JsonValueKind.Object)
+            { error = "请求体须为 {\"routes\": {内容类型: [源]}}"; return null; }
+            var dict = new Dictionary<string, List<string>>();
+            foreach (var p in routes.EnumerateObject())
+            {
+                if (!RouteTypeSlugs.Contains(p.Name)) continue;
+                if (p.Value.ValueKind != JsonValueKind.Array) { error = $"routes.{p.Name} 必须是数组"; return null; }
+                var list = new List<string>();
+                foreach (var e in p.Value.EnumerateArray())
+                {
+                    if (e.ValueKind != JsonValueKind.String) { error = $"routes.{p.Name} 含非字符串源"; return null; }
+                    var s = new string((e.GetString() ?? "").Trim().ToLowerInvariant()
+                        .Where(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.').ToArray());
+                    if (s.Length == 0) { error = $"routes.{p.Name} 含空源名"; return null; }
+                    list.Add(s);
+                }
+                dict[p.Name] = list;
+            }
+            if (dict.Count == 0) { error = "没有可转发的内容类型字段"; return null; }
+            return JsonSerializer.Serialize(new { routes = dict });
+        }
+    }
+
+    // PUT 转发：sidecar 400 时把 error 提升为 message 透传状态码（前端 api() 按 message 展示），
+    // 其余非 200 与连接失败归 ok:false；成功后覆盖缓存让后续健康判定重探
+    private static async Task<IResult> SidecarPutRoutesAsync(Db db, string json)
+    {
+        var startErr = await EnsureSidecarRunningAsync(db);
+        if (startErr is not null) return Results.Ok(new { ok = false, message = startErr });
+        try
+        {
+            using var content = new StringContent(json, Encoding.UTF8, "application/json");
+            using var resp = await SidecarHttp.PutAsync(SidecarBase(db) + "/v1/routes", content);
+            var body = await resp.Content.ReadAsStringAsync();
+            var status = (int)resp.StatusCode;
+            if (status == 400)
+            {
+                try
+                {
+                    using var d = JsonDocument.Parse(body);
+                    if (d.RootElement.TryGetProperty("error", out var e) && e.ValueKind == JsonValueKind.String)
+                        return Results.Json(new { ok = false, message = e.GetString() }, statusCode: 400);
+                }
+                catch (JsonException) { }
+                return Results.Content(body, "application/json; charset=utf-8", statusCode: 400);
+            }
+            if (status != 200)
+                return Results.Ok(new { ok = false, message = $"sidecar 返回 {status}", raw = body });
             return Results.Content(body, "application/json; charset=utf-8");
         }
         catch (Exception ex)

@@ -8,7 +8,9 @@
   GET  /v1/actor?name=X[&sites=]     演员资料聚合 (多站合并, sites 可选限定站点)
   GET  /v1/image?url=...[&referer=]  图片代理 (自动注入防盗链 Referer)
   GET  /v1/sources                   源能力清单 (registry + content_routes 推导)
-  GET  /v1/routes                    内容类型路由(只读): 每类型已选源(配置顺序) + 全量源池 + 默认路由
+  GET  /v1/routes                    内容类型路由: 生效路由(含 routes.json 覆盖) + 默认路由 + 全量源池
+  PUT  /v1/routes                    保存 7 类完整路由映射 {"routes":{type:[sites]}}; 空数组=禁用该类型刮削
+                                     校验失败返回 400 {ok:false,error,message}; 成功原子写 routes.json
   GET  /v1/sources/health            源连通性探测 (缓存60s; ?refresh=1 全量重测, ?source=x 单源重测)
                                      [?source= 支持逗号分隔多值] [?scope=all 探测全部已注册源, 默认只测路由∪演员源]
 
@@ -39,6 +41,7 @@ from scrape_core import (  # noqa: E402
     fetch_image,
     compare_code,
     routes_catalog,
+    save_routes,
     scrape_actor,
     scrape_code,
     source_catalog,
@@ -91,6 +94,7 @@ FEATURES = {
     "sources": True,
     "sources_health": True,
     "routes": True,
+    "routes_put": True,
     "health_scope": True,
     # 尚未实现(见 amane-scrape-source-switching-report.md 的 S5/S6/S7)
     "reaggregate": False,
@@ -219,6 +223,29 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(500, {"error": f"{type(exc).__name__}: {str(exc)[:300]}"})
             return
         self._send_json(404, {"error": "not found"})
+
+    def do_PUT(self) -> None:  # noqa: N802
+        path, _ = self._query()
+        if path != "/v1/routes":
+            self._send_json(404, {"error": "not found"})
+            return
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n <= 0 or n > 256 * 1024:
+                self._send_json(400, {"ok": False, "error": f"请求体大小非法: {n}",
+                                      "message": f"请求体大小非法: {n}"})
+                return
+            body = json.loads(self.rfile.read(n) or b"{}")
+            routes = body.get("routes") if isinstance(body, dict) else None
+            ok, err, full = save_routes(routes)
+            if not ok:
+                self._send_json(400, {"ok": False, "error": err, "message": err})
+                return
+            self._send_json(200, {"ok": True, "routes": full, "disabled_types":
+                                  [t for t, v in full.items() if not v]})
+        except Exception as exc:  # noqa: BLE001
+            msg = f"{type(exc).__name__}: {str(exc)[:300]}"
+            self._send_json(400, {"ok": False, "error": msg, "message": msg})
 
     def do_POST(self) -> None:  # noqa: N802
         path, _ = self._query()
