@@ -273,6 +273,17 @@ public static partial class Api
 
     // ── 网络检测透传（阶段1 只读）：/api/scrape/sources 与 /api/scrape/sources/health ──
     // sidecar 未运行时按插件方式拉起后重试；原样透传 sidecar JSON 给设置页，不在 C# 定义 DTO。
+    // health 查询串组装：refresh 只认 1/true/yes，scope 只认 all，source 剥离白名单外字符
+    internal static string BuildSourcesHealthQuery(string? refresh, string? source, string? scope)
+    {
+        var qs = "";
+        if (refresh is "1" or "true" or "yes") qs += "?refresh=1";
+        if (scope == "all") qs += (qs.Length > 0 ? "&" : "?") + "scope=all";
+        var src = new string((source ?? "").Where(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.' or ',').ToArray());
+        if (src.Length > 0) qs += (qs.Length > 0 ? "&" : "?") + "source=" + src;
+        return qs;
+    }
+
     private static async Task<IResult> SidecarPassthroughAsync(Db db, string pathAndQuery)
     {
         var startErr = await EnsureSidecarRunningAsync(db);

@@ -119,6 +119,7 @@ const app = createApp({
       cropCfg: { rules: [], busy: false, ok: null, msg: '' },
       cropEd: { open: false, scope: 'movie', movieId: 0, code: '', prefix: '', samples: [], sampleIdx: 0, x0: 0.54, x1: 1, imgW: 0, imgH: 0, busy: false, ok: null, msg: '' },
       net: { loading: false, err: '', catalog: null, health: null, loaded: false, recheckSite: '' },
+      routesCfg: { loading: false, err: '', data: null, loaded: false, type: '' },
       thumbVer: loadThumbVer(),
       scrapeJobs: [], jobCounts: { running: 0, queued: 0, hold: 0, done: 0, fail: 0 }, jobTotal: 0,
       jobsPaused: false, jobsBusy: false,
@@ -382,14 +383,31 @@ const app = createApp({
       return rows;
     },
     netTotals() {
-      const t = { total: 0, ok: 0, failed: 0, unprobe: 0 };
+      const t = { total: 0, ok: 0, failed: 0, skipped: 0, unprobed: 0 };
       for (const r of this.netRows) {
         t.total++;
         if (r.status === 'ok') t.ok++;
         else if (r.status === 'failed') t.failed++;
-        else t.unprobe++;
+        else if (r.status === 'skipped') t.skipped++;
+        else t.unprobed++;
       }
       return t;
+    },
+    routeTypes() {
+      const d = this.routesCfg.data;
+      if (!d) return [];
+      const sel = {};
+      for (const [t, list] of Object.entries(d.routes || {})) sel[t] = new Set(list);
+      return (d.types || []).map(t => ({
+        slug: t,
+        name: NET_CT[t] || t,
+        selected: (d.routes && d.routes[t]) || [],
+        pool: (d.sources || []).filter(s => !sel[t].has(s.site)).map(s => ({
+          site: s.site,
+          sup: (s.content_types || []).includes(t),
+          types: (s.content_types || []).map(c => NET_CT[c] || c).join(' ')
+        })).sort((a, b) => (Number(b.sup) - Number(a.sup)) || a.site.localeCompare(b.site))
+      }));
     }
   },
   watch: {
@@ -669,8 +687,11 @@ const app = createApp({
     },
     setSection(s) { this.flushMeta(false); this.section = s; this.actorReturn = null; if (s === 'tags') this.facetTab = 'tags'; if (s === 'actors') { this.actorPage = 1; this.actorDetail = null; this.actorInfoEdit = null; } if (s === 'library') this.reload(); if (s === 'settings') this.loadSettings(); },
     gotoSettings(tab) { this.settingsTab = tab || 'scrape'; this.closeModal(); this.setSection('settings'); this.enterSettingsTab(); },
-    setSettingsTab(tab) { this.settingsTab = tab; this.scrapeCfg.msg = ''; this.cropCfg.msg = ''; this.enterSettingsTab(); },
-    enterSettingsTab() { if (this.settingsTab === 'net' && !this.net.loaded && !this.net.loading) this.loadNet(false); },
+    setSettingsTab(tab) { this.settingsTab = tab; this.scrapeCfg.msg = ''; this.cropCfg.msg = ''; this.net.err = ''; this.routesCfg.err = ''; this.enterSettingsTab(); },
+    enterSettingsTab() {
+      if (this.settingsTab === 'net' && !this.net.loaded && !this.net.loading) this.loadNet(false);
+      if (this.settingsTab === 'routes' && !this.routesCfg.loaded && !this.routesCfg.loading) this.loadRoutes();
+    },
     filterByActor(name) {
       this.actorDetail = null; this.actorInfoEdit = null; this.actorReturn = null;
       this.filters.cast = name;
@@ -1891,14 +1912,17 @@ const app = createApp({
       } catch (e) { this.scrapeCfg.msg = e.message; }
     },
     // ── 网络检测（阶段1 只读）：透传 sidecar /v1/sources 与 /v1/sources/health ──
-    async loadNet(force) {
+    async loadNet(force, scope) {
       if (this.net.loading) return;
       this.net.loading = true;
       this.net.err = '';
       try {
         if (!this.net.catalog) this.net.catalog = await api('/api/scrape/sources');
+        let q = '';
+        if (force) q += '?refresh=1';
+        if (scope === 'all') q += (q ? '&' : '?') + 'scope=all';
         // 首次/强制全量探测 26 源实测 8-10s，浏览器源兜底预算下留足余量
-        this.net.health = await api('/api/scrape/sources/health' + (force ? '?refresh=1' : ''), undefined, 210000);
+        this.net.health = await api('/api/scrape/sources/health' + q, undefined, 210000);
         this.net.loaded = true;
       } catch (e) { this.net.err = e.message; }
       finally { this.net.loading = false; }
@@ -1923,6 +1947,21 @@ const app = createApp({
     netSkipText(r) {
       const base = NET_SKIP[r.skipReason] || r.skipReason || '无法探测';
       return base + (r.detail ? '（' + String(r.detail).slice(0, 60) + '）' : '');
+    },
+    // ── 源配置（阶段2 只读）：透传 sidecar /v1/routes ──
+    async loadRoutes() {
+      if (this.routesCfg.loading) return;
+      this.routesCfg.loading = true;
+      this.routesCfg.err = '';
+      try {
+        const r = await api('/api/scrape/routes');
+        if (!r || r.ok === false) throw new Error(r && r.message ? r.message : '未返回路由数据');
+        this.routesCfg.data = r;
+        if (!r.types || !r.types.length) throw new Error('路由数据缺少内容类型清单');
+        if (!r.types.includes(this.routesCfg.type)) this.routesCfg.type = r.types[0];
+        this.routesCfg.loaded = true;
+      } catch (e) { this.routesCfg.err = e.message; }
+      finally { this.routesCfg.loading = false; }
     },
     async loadJobs() {
       try {

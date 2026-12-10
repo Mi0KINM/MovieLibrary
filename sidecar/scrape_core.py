@@ -587,10 +587,10 @@ async def fetch_image(url: str, referer: str | None = None, proxy: str | None = 
         await web.close()
 
 
-# ── 网络检测(只读): 源能力清单 + 连通性探测 ──────────────────────────────────────
+# ── 网络检测(只读): 源能力清单 + 内容路由 + 连通性探测 ──────────────────────────
 # 零修改 amane: 逐源探测直接复用 ConnectivityChecker._check_one(含取实例保护、异常归类、
-# 计时), 本层只补并发上限、外层超时兜底与 60s 结果缓存. 探测范围与 amane 自己的
-# _configured_ids 一致: 各内容类型 content_routes 并集 ∪ 演员 profile/image 源, 去重.
+# 计时), 本层只补并发上限、外层超时兜底与 60s 结果缓存. 默认探测集为 content_routes 并集
+# ∪ 演员注册表源(阶段②起替代 _configured_ids, 与日常抓取真正用到的源对齐), scope=all 覆盖全部已注册源.
 
 _HEALTH_TTL_S = 60.0
 _PROBE_CONCURRENCY = 8
@@ -662,6 +662,53 @@ def source_catalog() -> dict:
     }
 
 
+def _used_source_ids(hot: Any) -> set[str]:
+    """日常抓取实际用到的源: content_routes 并集 ∪ 演员注册表全部源, 供 health 默认探测集."""
+    ids = {str(s) for sites in hot.scraping.content_routes.values() for s in sites}
+    ids |= {str(s) for s in actor_registry.sites()}
+    return ids
+
+
+def _all_source_ids() -> set[str]:
+    from amane.crawlers.registry import registry
+    return {str(s) for s in registry.sites()} | {str(s) for s in actor_registry.sites()}
+
+
+def routes_catalog() -> dict:
+    """内容类型路由(只读): 每类型已选源(按配置顺序) + 全量源池.
+
+    未配置的类型返回空列表; default_routes 取 amane 内置路由表(后续恢复默认/能力对账用).
+    源池复用 source_catalog 的 entry 形态, content_types 改为「配置路由 ∪ 默认路由」反推并集,
+    免得某源被移出路由后连它支持什么类型都看不出来.
+    """
+    from amane.config import HotSettings
+
+    hot = HotSettings()
+    types = [str(ct) for ct in ContentType]
+    routes = {str(ct): [str(s) for s in hot.scraping.content_routes.get(ct, [])] for ct in ContentType}
+    defaults = {str(ct): [str(s) for s in _DEFAULT_CONTENT_ROUTES.get(ct, [])]
+                for ct in _DEFAULT_CONTENT_ROUTES}
+    supported: dict[str, set[str]] = {}
+    for table in (routes, defaults):
+        for ct, sites in table.items():
+            for s in sites:
+                supported.setdefault(str(s), set()).add(str(ct))
+    cat = source_catalog()
+    order = {t: i for i, t in enumerate(types)}
+    for src in cat["sources"]:
+        sup = set(src["content_types"]) | supported.get(src["site"], set())
+        src["content_types"] = sorted(sup, key=lambda t: order.get(t, 99))
+    return {
+        "ok": True,
+        "types": types,
+        "routes": routes,
+        "default_routes": defaults,
+        "sources": cat["sources"],
+        "actor_used": sorted(str(s) for s in actor_registry.sites()),
+        "generated_at": _now_iso(),
+    }
+
+
 def _entry_from_check(sc: Any) -> dict:
     o = sc.outcome
     return {
@@ -678,8 +725,12 @@ def _entry_from_check(sc: Any) -> dict:
 
 
 async def sources_health(proxy: str | None = None, refresh: bool = False,
-                         only: list[str] | None = None) -> dict:
-    """并发探测源连通性, 结果按源缓存 60s; refresh/only 触发重测并覆盖对应条目."""
+                         only: list[str] | None = None, scope: str = "used") -> dict:
+    """并发探测源连通性, 结果按源缓存 60s; refresh/only 触发重测并覆盖对应条目.
+
+    scope=used(默认) 只探测 content_routes ∪ 演员用到的源; scope=all 探测全部已注册源(手动全量入口).
+    单源重测(only)不受 scope 限制, 任何已注册源都可单独测.
+    """
     from amane.config import HotSettings
     from amane.crawlers.connectivity import ConnectivityChecker
 
@@ -687,20 +738,22 @@ async def sources_health(proxy: str | None = None, refresh: bool = False,
     http, web = build_http(proxy)
     try:
         checker = ConnectivityChecker(CrawlerFactory(http), hot)
-        all_ids = checker._configured_ids()
+        registered = _all_source_ids()
+        universe = sorted(registered) if scope == "all" else sorted(
+            s for s in _used_source_ids(hot) if s in registered)
         if only:
             wanted = {str(s).strip() for s in only if str(s).strip()}
-            targets = [s for s in all_ids if s in wanted]
-            unknown = sorted(wanted - set(targets))
+            targets = sorted(s for s in wanted if s in registered)
+            unknown = sorted(wanted - registered)
         else:
-            targets, unknown = list(all_ids), []
+            targets, unknown = universe, []
         now = time.monotonic()
         if only:
             pending = list(targets)                      # 单源重测: 指定源无视缓存直接重测
         elif refresh:
-            pending = list(all_ids)                      # 全量重测
+            pending = list(universe)                     # 全量重测(按 scope)
         else:
-            pending = [s for s in all_ids if now - _health_ts.get(s, 0.0) > _HEALTH_TTL_S]
+            pending = [s for s in universe if now - _health_ts.get(s, 0.0) > _HEALTH_TTL_S]
 
         http_budget = HTTP_TIMEOUT + 5.0
         browser_budget = float(hot.network.browser.timeout) / 1000.0 + 5.0
@@ -734,13 +787,14 @@ async def sources_health(proxy: str | None = None, refresh: bool = False,
         await asyncio.gather(*(probe(s) for s in pending))
 
         with _health_guard:
-            # 一律按全量清单返回(重测源已覆盖缓存), 前端整表重渲染即可
-            items = [dict(_health_items[s]) for s in all_ids if s in _health_items]
-            missing = [s for s in all_ids if s not in _health_items]
+            # 一律按当前 scope 清单返回(重测源已覆盖缓存), 前端整表重渲染即可
+            items = [dict(_health_items[s]) for s in universe if s in _health_items]
+            missing = [s for s in universe if s not in _health_items]
         counts = {k: sum(1 for i in items if i.get("status") == k) for k in ("ok", "failed", "skipped")}
         return {
             "ok": True,
-            "totals": {"total": len(all_ids), **counts, "missing": len(missing)},
+            "scope": scope,
+            "totals": {"total": len(universe), **counts, "missing": len(missing)},
             "rechecked": sorted(pending),
             "unknown_sources": unknown,
             "ttl_s": _HEALTH_TTL_S,

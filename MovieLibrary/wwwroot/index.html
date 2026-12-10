@@ -614,6 +614,7 @@
           <button :class="{on: settingsTab==='scrape'}" @click="setSettingsTab('scrape')">刮削</button>
           <button :class="{on: settingsTab==='cover'}" @click="setSettingsTab('cover')">封面</button>
           <button :class="{on: settingsTab==='net'}" @click="setSettingsTab('net')">网络检测</button>
+          <button :class="{on: settingsTab==='routes'}" @click="setSettingsTab('routes')">源配置</button>
         </div>
       </div>
 
@@ -703,18 +704,20 @@
       <div class="st-body" v-show="settingsTab==='net'">
         <div class="st-sec">
           <h4>网络检测<span class="st-sub">刮削源连通性（只读）</span></h4>
-          <p class="imp-hint">对当前刮削路由与演员资料用到的各源站做直连探测，检查本机网络下能否访问。结果按源缓存 60 秒，期内「刷新」走缓存；「全部重测」强制重新探测。本页仅诊断，不修改任何刮削配置。</p>
+          <p class="imp-hint">对内容路由与演员抓取用到的源做直连探测（「探测全部源」可覆盖全部已注册源），检查本机网络下能否访问。结果按源缓存 60 秒，期内「刷新」走缓存；「全部重测」强制重新探测。本页仅诊断，不修改任何刮削配置。</p>
           <div class="st-net-sum">
             <div class="st-net-cell"><b>{{ netTotals.total }}</b><span>源总数</span></div>
             <div class="st-net-cell ok"><b>{{ netTotals.ok }}</b><span>可访问</span></div>
             <div class="st-net-cell bad"><b>{{ netTotals.failed }}</b><span>不可访问</span></div>
-            <div class="st-net-cell mute"><b>{{ netTotals.unprobe }}</b><span>无法探测</span></div>
+            <div class="st-net-cell mute"><b>{{ netTotals.skipped }}</b><span>已跳过</span></div>
+            <div class="st-net-cell mute"><b>{{ netTotals.unprobed }}</b><span>未探测</span></div>
             <div class="st-net-time" v-if="net.health">上次检测 {{ net.health.checked_at }}<template v-if="net.health.rechecked && net.health.rechecked.length"> · 本次重测 {{ net.health.rechecked.length }} 源</template></div>
           </div>
           <div class="st-net-bar">
             <p class="cfg-msg err" v-if="net.err">{{ net.err }}</p>
             <span class="st-spacer"></span>
             <button class="btn ghost" :disabled="net.loading" @click="loadNet(false)">刷新</button>
+            <button class="btn ghost" :disabled="net.loading" title="探测全部已注册源（含未纳入路由与演员用的）" @click="loadNet(true, 'all')">探测全部源</button>
             <button class="btn primary" :disabled="net.loading" @click="loadNet(true)">{{ net.loading ? '探测中…' : '全部重测' }}</button>
           </div>
           <p class="st-net-loading" v-if="net.loading">正在并发探测全部源，约需十秒…</p>
@@ -734,6 +737,44 @@
             </div>
           </div>
           <p class="st-empty" v-else-if="!net.loading && !net.err">暂无源清单，请确认 sidecar 插件已启动（刮削页）。</p>
+        </div>
+      </div>
+
+      <div class="st-body" v-show="settingsTab==='routes'">
+        <div class="st-sec">
+          <h4>源配置<span class="st-sub">内容类型路由（只读）</span></h4>
+          <p class="imp-hint">展示刮削内核当前的内容类型路由：每个类型按顺序尝试已选源，后面的源作为字段补充与兜底。本页只读，不提供编辑；源池列出全部已注册源及其支持的内容类型。</p>
+          <p class="cfg-msg err" v-if="routesCfg.err">{{ routesCfg.err }}</p>
+          <p class="st-net-loading" v-if="routesCfg.loading">正在读取路由配置…</p>
+          <template v-if="routesCfg.data">
+            <div class="st-rt-tabs">
+              <button v-for="t in routeTypes" :key="t.slug" :class="{on: routesCfg.type===t.slug}" @click="routesCfg.type = t.slug">
+                {{ t.name }}<i>{{ t.selected.length }}</i>
+              </button>
+            </div>
+            <div class="st-rt-block">
+              <div class="st-rt-label">已选源（按尝试顺序）</div>
+              <div class="st-rt-chips">
+                <span class="st-rt-chip sel" v-for="(s, i) in (routeTypes.find(t => t.slug === routesCfg.type) || { selected: [] }).selected" :key="s" :title="(routesCfg.data.sources.find(x => x.site === s) || {}).base_url">
+                  <i class="st-rt-idx">{{ i + 1 }}</i>{{ s }}
+                </span>
+                <span class="st-empty" v-if="!(routeTypes.find(t => t.slug === routesCfg.type) || { selected: [] }).selected.length">该类型未配置路由</span>
+              </div>
+            </div>
+            <div class="st-rt-block">
+              <div class="st-rt-label">源池（未选入本类型，支持本类型的排前）</div>
+              <div class="st-rt-chips">
+                <span class="st-rt-chip" :class="{ sup: p.sup }" v-for="p in (routeTypes.find(t => t.slug === routesCfg.type) || { pool: [] }).pool" :key="p.site" :title="p.types ? '支持: ' + p.types : '未在任何类型路由中出现'">
+                  {{ p.site }}<i v-if="!p.sup" class="st-rt-dim">·</i>
+                </span>
+              </div>
+            </div>
+            <p class="st-rt-foot" v-if="routesCfg.data.actor_used && routesCfg.data.actor_used.length">演员资料源：{{ routesCfg.data.actor_used.join('、') }}</p>
+          </template>
+          <div class="st-net-bar" v-else-if="!routesCfg.loading">
+            <span class="st-spacer"></span>
+            <button class="btn ghost" @click="loadRoutes()">重试</button>
+          </div>
         </div>
       </div>
     </div>

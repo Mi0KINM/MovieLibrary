@@ -8,8 +8,9 @@
   GET  /v1/actor?name=X[&sites=]     演员资料聚合 (多站合并, sites 可选限定站点)
   GET  /v1/image?url=...[&referer=]  图片代理 (自动注入防盗链 Referer)
   GET  /v1/sources                   源能力清单 (registry + content_routes 推导)
+  GET  /v1/routes                    内容类型路由(只读): 每类型已选源(配置顺序) + 全量源池 + 默认路由
   GET  /v1/sources/health            源连通性探测 (缓存60s; ?refresh=1 全量重测, ?source=x 单源重测)
-                                     [?source= 支持逗号分隔多值]
+                                     [?source= 支持逗号分隔多值] [?scope=all 探测全部已注册源, 默认只测路由∪演员源]
 
 标准库 ThreadingHTTPServer, 每请求独立事件循环与会话; 无 FastAPI/uvicorn 依赖.
 env: SIDECAR_PORT(默认 18999) SIDECAR_PROXY(可选上游代理) SIDECAR_LOG(可选, 日志改写入该文件)
@@ -37,6 +38,7 @@ from scrape_core import (  # noqa: E402
     SITE_TIMEOUT,
     fetch_image,
     compare_code,
+    routes_catalog,
     scrape_actor,
     scrape_code,
     source_catalog,
@@ -88,6 +90,8 @@ FEATURES = {
     "field_prefer_default": {k: list(v) for k, v in FIELD_PREFER.items()},
     "sources": True,
     "sources_health": True,
+    "routes": True,
+    "health_scope": True,
     # 尚未实现(见 amane-scrape-source-switching-report.md 的 S5/S6/S7)
     "reaggregate": False,
     "merge": False,
@@ -160,12 +164,20 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001
                 self._send_json(500, {"error": f"{type(exc).__name__}: {str(exc)[:300]}"})
             return
+        if path == "/v1/routes":
+            try:
+                self._send_json(200, routes_catalog())
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(500, {"error": f"{type(exc).__name__}: {str(exc)[:300]}"})
+            return
         if path == "/v1/sources/health":
             refresh = (q.get("refresh") or [""])[0].strip() in ("1", "true", "yes")
             src = (q.get("source") or [""])[0].strip()
             only = [s.strip() for s in src.split(",") if s.strip()] or None
+            scope = "all" if (q.get("scope") or [""])[0].strip() == "all" else "used"
             try:
-                self._send_json(200, asyncio.run(sources_health(proxy=PROXY, refresh=refresh, only=only)))
+                self._send_json(200, asyncio.run(sources_health(proxy=PROXY, refresh=refresh,
+                                                                only=only, scope=scope)))
             except Exception as exc:  # noqa: BLE001
                 self._send_json(500, {"error": f"{type(exc).__name__}: {str(exc)[:300]}"})
             return

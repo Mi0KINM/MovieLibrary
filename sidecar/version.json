@@ -1,5 +1,5 @@
 {
-  "version": "1.1.0",
+  "version": "1.2.0",
   "amane": "0.33.0",
   "api": [
     "/v1/health",
@@ -7,7 +7,9 @@
     "/v1/actor",
     "/v1/image",
     "/v1/sources",
-    "/v1/sources/health"
+    "/v1/sources/health",
+    "/v1/routes",
+    "/v1/compare"
   ],
-  "notes": "sidecar 独立版本(1.0.0 = 免 bat 插件化转正); amane 内核版本由 update-amane.sh 写入(实例内的 version.json 才是运行事实源); 能力开关见 /v1/health 的 features"
+  "notes": "sidecar 独立版本(1.0.0 = 免 bat 插件化转正; 1.1.0 = 网络检测; 1.2.0 = 内容路由只读与 health scope 探测集); amane 内核版本由 update-amane.sh 写入(实例内的 version.json 才是运行事实源); 能力开关见 /v1/health 的 features"
 }

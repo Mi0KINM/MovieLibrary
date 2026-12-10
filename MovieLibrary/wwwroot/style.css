@@ -551,6 +551,21 @@ input, select, textarea { font-family: inherit; }
 .st-net-reason { color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .st-net-ms { text-align: right; color: var(--faint); font-variant-numeric: tabular-nums; }
 .st-net-act { text-align: right; }
+/* 源配置（只读） */
+.st-rt-tabs { display: flex; gap: 7px; flex-wrap: wrap; margin-top: 14px; }
+.st-rt-tabs button { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; font-weight: 600; padding: 5px 14px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--muted); cursor: pointer; transition: color .15s, background .15s, border-color .15s; }
+.st-rt-tabs button:hover { color: var(--accent-deep); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.st-rt-tabs button.on { background: linear-gradient(135deg, var(--amber-hi), var(--accent)); color: var(--accent-ink); border-color: transparent; }
+.st-rt-tabs button i { font-style: normal; font-size: 11px; opacity: .75; }
+.st-rt-block { margin-top: 14px; }
+.st-rt-label { font-size: 12px; font-weight: 600; color: var(--faint); margin-bottom: 7px; }
+.st-rt-chips { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
+.st-rt-chip { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; padding: 4px 11px; border-radius: 8px; border: 1px solid var(--border-soft); background: var(--surface); color: var(--faint); }
+.st-rt-chip.sup { color: var(--text); border-color: var(--border); background: var(--panel); }
+.st-rt-chip.sel { color: var(--accent-deep); font-weight: 600; border-color: color-mix(in srgb, var(--accent) 45%, transparent); background: color-mix(in srgb, var(--accent) 8%, var(--surface)); }
+.st-rt-idx { font-style: normal; font-size: 10.5px; min-width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; border-radius: 5px; background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent-deep); }
+.st-rt-dim { font-style: normal; margin-left: 2px; color: var(--border); }
+.st-rt-foot { margin-top: 14px; font-size: 12px; color: var(--faint); }
 /* 裁切可视化编辑器 */
 .crop-modal { width: min(780px, 96vw); }
 .crop-ed-top { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; font-size: 13px; }
