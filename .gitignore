@@ -15,6 +15,9 @@ Amane-v0.29.0-windows-x64/
 Amane/
 amane-src/
 
+# 根目录临时调研报告（正式文档走 docs/）
+FC2_scraping_research.md
+
 # 系统与编辑器杂项
 Thumbs.db
 Desktop.ini
