@@ -11,6 +11,10 @@
   GET  /v1/routes                    内容类型路由: 生效路由(含 routes.json 覆盖) + 默认路由 + 全量源池
   PUT  /v1/routes                    保存 7 类完整路由映射 {"routes":{type:[sites]}}; 空数组=禁用该类型刮削
                                      校验失败返回 400 {ok:false,error,message}; 成功原子写 routes.json
+  GET  /v1/site-config               站点凭证回读: 已配字段名 + cookie 键名/数量(绝不回显 cookie 值) + 全量源池
+  PUT  /v1/site-config               增量按站合并保存凭证 {site, cookie?, rate_limit?, proxy?, clear?}; 原子写 site_config.json
+                                     cookie 容错(整条头/document.cookie/Copy as cURL); 校验失败 400 {ok:false,error,message}
+  POST /v1/site-config/test          用已配凭证实刮探测番号 {site, code?}, 判定是否仍 login_required(cookie 是否生效)
   GET  /v1/sources/health            源连通性探测 (缓存60s; ?refresh=1 全量重测, ?source=x 单源重测)
                                      [?source= 支持逗号分隔多值] [?scope=all 探测全部已注册源, 默认只测路由∪演员源]
 
@@ -38,15 +42,19 @@ from scrape_core import (  # noqa: E402
     HTTP_RETRIES,
     HTTP_TIMEOUT,
     SITE_TIMEOUT,
+    UNSET,
     fetch_image,
     compare_code,
     routes_catalog,
     save_routes,
+    save_site_config,
     scrape_actor,
     scrape_code,
+    site_config_catalog,
     site_config_summary,
     source_catalog,
     sources_health,
+    test_site_config,
 )
 
 PORT = int(os.environ.get("SIDECAR_PORT", "18999"))
@@ -97,6 +105,8 @@ FEATURES = {
     "routes": True,
     "routes_put": True,
     "site_config": True,
+    "site_config_write": True,
+    "site_config_test": True,
     "health_scope": True,
     # 尚未实现(见 amane-scrape-source-switching-report.md 的 S5/S6/S7)
     "reaggregate": False,
@@ -176,6 +186,12 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001
                 self._send_json(500, {"error": f"{type(exc).__name__}: {str(exc)[:300]}"})
             return
+        if path == "/v1/site-config":
+            try:
+                self._send_json(200, site_config_catalog())
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(500, {"error": f"{type(exc).__name__}: {str(exc)[:300]}"})
+            return
         if path == "/v1/sources/health":
             refresh = (q.get("refresh") or [""])[0].strip() in ("1", "true", "yes")
             src = (q.get("source") or [""])[0].strip()
@@ -228,9 +244,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self) -> None:  # noqa: N802
         path, _ = self._query()
-        if path != "/v1/routes":
-            self._send_json(404, {"error": "not found"})
+        if path == "/v1/routes":
+            self._put_routes()
             return
+        if path == "/v1/site-config":
+            self._put_site_config()
+            return
+        self._send_json(404, {"error": "not found"})
+
+    def _put_routes(self) -> None:
         try:
             n = int(self.headers.get("Content-Length") or 0)
             if n <= 0 or n > 256 * 1024:
@@ -249,8 +271,38 @@ class Handler(BaseHTTPRequestHandler):
             msg = f"{type(exc).__name__}: {str(exc)[:300]}"
             self._send_json(400, {"ok": False, "error": msg, "message": msg})
 
+    def _put_site_config(self) -> None:
+        # 凭证按站增量合并; cookie 值原样接收(主程序已限长), 绝不落日志.
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n <= 0 or n > 64 * 1024:
+                self._send_json(400, {"ok": False, "error": f"请求体大小非法: {n}",
+                                      "message": f"请求体大小非法: {n}"})
+                return
+            body = json.loads(self.rfile.read(n) or b"{}")
+            if not isinstance(body, dict):
+                self._send_json(400, {"ok": False, "error": "请求体须为对象", "message": "请求体须为对象"})
+                return
+            ok, err, cat = save_site_config(
+                body.get("site"),
+                cookie=body.get("cookie", UNSET),
+                rate_limit=body.get("rate_limit", UNSET),
+                proxy=body.get("proxy", UNSET),
+                clear=bool(body.get("clear")),
+            )
+            if not ok:
+                self._send_json(400, {"ok": False, "error": err, "message": err})
+                return
+            self._send_json(200, {"ok": True, **cat})
+        except Exception as exc:  # noqa: BLE001
+            msg = f"{type(exc).__name__}: {str(exc)[:300]}"
+            self._send_json(400, {"ok": False, "error": msg, "message": msg})
+
     def do_POST(self) -> None:  # noqa: N802
         path, _ = self._query()
+        if path == "/v1/site-config/test":
+            self._post_site_config_test()
+            return
         if path != "/v1/metadata":
             self._send_json(404, {"error": "not found"})
             return
@@ -268,6 +320,19 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, asyncio.run(scrape_code(code, proxy=PROXY, sites=sites,
                                                          content_type=ctype, field_priority=fprio,
                                                          field_blacklist=fblack)))
+        except Exception as exc:  # noqa: BLE001
+            self._send_json(500, {"error": f"{type(exc).__name__}: {str(exc)[:300]}"})
+
+    def _post_site_config_test(self) -> None:
+        # 用已配凭证实刮探测番号, 判定 cookie 是否生效; 只读 body 的 site/code, 不含 cookie 值.
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}") if n > 0 else {}
+            if not isinstance(body, dict):
+                body = {}
+            site = str(body.get("site") or "").strip()
+            code = str(body.get("code") or "").strip() or None
+            self._send_json(200, asyncio.run(test_site_config(site, code, proxy=PROXY)))
         except Exception as exc:  # noqa: BLE001
             self._send_json(500, {"error": f"{type(exc).__name__}: {str(exc)[:300]}"})
 

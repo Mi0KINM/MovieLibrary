@@ -549,6 +549,23 @@ input, select, textarea { font-family: inherit; }
 .st-actions { display: flex; align-items: center; gap: 12px; padding-top: 16px; border-top: 1px solid var(--border-soft); }
 .st-actions .cfg-msg { flex: 1; min-width: 0; margin-top: 0; }
 .st-spacer { flex: 1; }
+/* 站点凭证（Cookie）注入 */
+.sc-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-top: 12px; }
+.sc-site { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
+.sc-input { background: var(--surface); border: 1px solid var(--border); border-radius: 9px; color: var(--text); padding: 8px 11px; font-size: 13px; outline: none; transition: border-color .15s, box-shadow .15s; }
+.sc-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent); }
+.sc-input::placeholder { color: var(--faint); }
+.sc-site .sc-input { width: 168px; }
+.sc-state { font-size: 12px; color: var(--faint); }
+.sc-state.on { color: var(--success); font-weight: 600; }
+.sc-cookie { display: block; width: 100%; box-sizing: border-box; margin-top: 10px; background: var(--surface); border: 1px solid var(--border); border-radius: 9px; color: var(--text); padding: 9px 11px; font-size: 12px; line-height: 1.5; font-family: ui-monospace, Consolas, monospace; resize: vertical; outline: none; transition: border-color .15s, box-shadow .15s; }
+.sc-cookie:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent); }
+.sc-cookie::placeholder { color: var(--faint); font-family: inherit; }
+.sc-names { margin-top: 8px; font-size: 11.5px; color: var(--muted); word-break: break-all; }
+.sc-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+.sc-sep { width: 1px; align-self: stretch; background: var(--border-soft); margin: 0 2px; }
+.sc-testcode { flex: 1; min-width: 200px; }
+.sc-foot { margin-top: 10px; font-size: 11.5px; color: var(--faint); }
 /* 网络检测（只读） */
 .st-net-sum { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
 .st-net-cell { min-width: 88px; padding: 8px 14px; border: 1px solid var(--border-soft); border-radius: 10px; background: var(--surface); text-align: center; }

@@ -126,6 +126,7 @@ const app = createApp({
       cropEd: { open: false, scope: 'movie', movieId: 0, code: '', prefix: '', samples: [], sampleIdx: 0, x0: 0.54, x1: 1, imgW: 0, imgH: 0, busy: false, ok: null, msg: '' },
       net: { loading: false, err: '', catalog: null, health: null, loaded: false, recheckSite: '' },
       routesCfg: { loading: false, err: '', ok: '', data: null, loaded: false, type: '', draft: {}, saving: false, drag: null },
+      siteCfg: { loading: false, loaded: false, err: '', ok: '', configs: {}, sites: [], site: 'javdb', cookie: '', testCode: '', saving: false, testing: false, testResult: null, updated_at: null },
       thumbVer: loadThumbVer(),
       scrapeJobs: [], jobCounts: { running: 0, queued: 0, hold: 0, done: 0, fail: 0 }, jobTotal: 0,
       jobsPaused: false, jobsBusy: false,
@@ -423,6 +424,10 @@ const app = createApp({
     },
     curRouteType() {
       return this.routeTypes.find(t => t.slug === this.routesCfg.type) || { selected: [], pool: [] };
+    },
+    scCur() {
+      const s = (this.siteCfg.site || '').trim().toLowerCase();
+      return (s && this.siteCfg.configs[s]) || null;
     }
   },
   watch: {
@@ -707,10 +712,11 @@ const app = createApp({
     },
     setSection(s) { this.flushMeta(false); this.section = s; this.actorReturn = null; if (s === 'tags') this.facetTab = 'tags'; if (s === 'actors') { this.actorPage = 1; this.actorDetail = null; this.actorInfoEdit = null; } if (s === 'library') this.reload(); if (s === 'settings') this.loadSettings(); },
     gotoSettings(tab) { this.settingsTab = tab || 'scrape'; this.closeModal(); this.setSection('settings'); this.enterSettingsTab(); },
-    setSettingsTab(tab) { this.settingsTab = tab; this.scrapeCfg.msg = ''; this.cropCfg.msg = ''; this.net.err = ''; this.routesCfg.err = ''; this.routesCfg.ok = ''; this.enterSettingsTab(); },
+    setSettingsTab(tab) { this.settingsTab = tab; this.scrapeCfg.msg = ''; this.cropCfg.msg = ''; this.net.err = ''; this.routesCfg.err = ''; this.routesCfg.ok = ''; this.siteCfg.err = ''; this.siteCfg.ok = ''; this.enterSettingsTab(); },
     enterSettingsTab() {
       if (this.settingsTab === 'net' && !this.net.loaded && !this.net.loading) this.loadNet(false);
       if (this.settingsTab === 'routes' && !this.routesCfg.loaded && !this.routesCfg.loading) this.loadRoutes();
+      if (this.settingsTab === 'scrape' && !this.siteCfg.loaded && !this.siteCfg.loading) this.loadSiteConfig();
     },
     filterByActor(name) {
       this.actorDetail = null; this.actorInfoEdit = null; this.actorReturn = null;
@@ -2089,6 +2095,76 @@ const app = createApp({
         this.routesCfg.ok = '已保存并写入 sidecar' + (n ? '；' + n + ' 个类型路由为空（该类型刮削已禁用）' : '');
       } catch (e) { this.routesCfg.err = e.message; }
       finally { this.routesCfg.saving = false; }
+    },
+    async loadSiteConfig() {
+      if (this.siteCfg.loading) return;
+      this.siteCfg.loading = true;
+      this.siteCfg.err = '';
+      try {
+        const r = await api('/api/scrape/site-config', undefined, 30000);
+        if (!r || r.ok === false) throw new Error(r && r.message ? r.message : '读取失败');
+        this.siteCfg.configs = r.configs || {};
+        this.siteCfg.sites = r.sites || [];
+        this.siteCfg.updated_at = r.updated_at || null;
+        this.siteCfg.loaded = true;
+      } catch (e) { this.siteCfg.err = e.message; }
+      finally { this.siteCfg.loading = false; }
+    },
+    async scSave() {
+      const site = (this.siteCfg.site || '').trim();
+      if (!site) { this.siteCfg.err = '请填写站点名'; return; }
+      if (this.siteCfg.saving) return;
+      this.siteCfg.saving = true;
+      this.siteCfg.err = ''; this.siteCfg.ok = ''; this.siteCfg.testResult = null;
+      try {
+        const r = await api('/api/scrape/site-config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ site, cookie: this.siteCfg.cookie })
+        }, 30000);
+        if (!r || r.ok === false) throw new Error(r && r.message ? r.message : '保存失败');
+        this.siteCfg.configs = r.configs || this.siteCfg.configs;
+        this.siteCfg.sites = r.sites || this.siteCfg.sites;
+        this.siteCfg.updated_at = r.updated_at || null;
+        const c = this.siteCfg.configs[site];
+        this.siteCfg.ok = '已保存 ' + site + (c && c.cookie_count ? '（cookie ' + c.cookie_count + ' 项）' : '') + '，写入本机 sidecar/site_config.json';
+        this.siteCfg.cookie = '';  // 敏感值不留在 DOM
+      } catch (e) { this.siteCfg.err = e.message; }
+      finally { this.siteCfg.saving = false; }
+    },
+    async scClear() {
+      const site = (this.siteCfg.site || '').trim();
+      if (!site || this.siteCfg.saving) return;
+      this.siteCfg.saving = true;
+      this.siteCfg.err = ''; this.siteCfg.ok = ''; this.siteCfg.testResult = null;
+      try {
+        const r = await api('/api/scrape/site-config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ site, clear: true })
+        }, 30000);
+        if (!r || r.ok === false) throw new Error(r && r.message ? r.message : '清除失败');
+        this.siteCfg.configs = r.configs || {};
+        this.siteCfg.updated_at = r.updated_at || null;
+        this.siteCfg.ok = '已清除 ' + site + ' 的凭证';
+        this.siteCfg.cookie = '';
+      } catch (e) { this.siteCfg.err = e.message; }
+      finally { this.siteCfg.saving = false; }
+    },
+    async scTest() {
+      const site = (this.siteCfg.site || '').trim();
+      if (!site || this.siteCfg.testing) return;
+      this.siteCfg.testing = true;
+      this.siteCfg.err = ''; this.siteCfg.testResult = null;
+      try {
+        const r = await api('/api/scrape/site-config/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ site, code: (this.siteCfg.testCode || '').trim() })
+        }, 90000);
+        this.siteCfg.testResult = r;
+      } catch (e) { this.siteCfg.err = e.message; }
+      finally { this.siteCfg.testing = false; }
     },
     async loadJobs() {
       try {

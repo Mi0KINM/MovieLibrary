@@ -1083,6 +1083,22 @@ public static partial class Api
             return await SidecarPutRoutesAsync(db, forward);
         });
 
+        app.MapGet("/api/scrape/site-config", async () => await SidecarPassthroughAsync(db, "/v1/site-config"));
+        app.MapPut("/api/scrape/site-config", async (HttpRequest req) =>
+        {
+            using var reader = new StreamReader(req.Body);
+            var forward = BuildSiteConfigForwardBody(await reader.ReadToEndAsync(), out var err);
+            if (forward is null) return Results.Json(new { ok = false, message = err }, statusCode: 400);
+            return await SidecarPutSiteConfigAsync(db, forward);
+        });
+        app.MapPost("/api/scrape/site-config/test", async (HttpRequest req) =>
+        {
+            using var reader = new StreamReader(req.Body);
+            var forward = BuildSiteConfigTestBody(await reader.ReadToEndAsync(), out var err);
+            if (forward is null) return Results.Json(new { ok = false, message = err }, statusCode: 400);
+            return await SidecarTestSiteConfigAsync(db, forward);
+        });
+
         MapSidecarPlugin(app, db);
         MapBatchEndpoints(app, db);
 

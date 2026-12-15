@@ -327,6 +327,183 @@ def site_config_summary() -> dict[str, list[str]]:
     return out
 
 
+# ── 站点凭证写入/回读/实测(设置页「站点凭证」区块的后端) ──
+# 与 routes 整表替换不同: 凭证按站增量合并(今天配 javdb、明天配 airav, 不重发整表).
+# cookie 值绝不出现在任何回显/日志里: 回读只给字段名与 cookie 键名(标准名, 非密值).
+
+UNSET = object()  # 区分"字段省略=保留原值"与"字段传 null/空=删除该字段"
+_CURL_COOKIE_H = re.compile(r"""-H\s+\$?(['"])\s*cookie:\s*(.*?)\1""", re.I | re.S)
+_CURL_COOKIE_B = re.compile(r"""(?:--cookie|-b)\s+\$?(['"])(.*?)\1""", re.I | re.S)
+_SITE_RE = re.compile(r"[a-z0-9._-]+")
+
+
+def _extract_cookie(raw: Any) -> dict[str, str]:
+    """容错抠 cookie: 整条 Cookie 头 / document.cookie 串 / 浏览器「Copy as cURL」整段 → {name: value}.
+
+    cURL 整段里混着 -H 'accept: ...' 等无关头, 直接按分号拆会污染, 故先识别 cURL 形态、
+    只用正则抠出 cookie 头(-H 'cookie: ...')或 -b/--cookie 参数; 识别为 cURL 却抠不到则返回空
+    (不退回裸解析). 普通串再去掉可能残留的 "cookie:" 前缀后按 _parse_cookie 拆.
+    """
+    if isinstance(raw, dict):
+        return {str(k): str(v) for k, v in raw.items() if str(k).strip()}
+    if not isinstance(raw, str):
+        return {}
+    s = raw.strip()
+    if not s:
+        return {}
+    looks_curl = (re.search(r"(?i)\bcurl\b", s) or "-H " in s or "--compressed" in s
+                  or re.search(r"(?m)^\s*-b\s", s))
+    if looks_curl:
+        m = _CURL_COOKIE_H.search(s) or _CURL_COOKIE_B.search(s)
+        if not m:
+            return {}
+        s = m.group(2).strip()
+    s = re.sub(r"(?i)^\s*cookie\s*:\s*", "", s.strip())
+    return _parse_cookie(s)
+
+
+def _read_site_config_raw() -> dict:
+    try:
+        cur = json.loads(SITE_CONFIG_FILE.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001  缺失/损坏 → 当作空表(绝不阻断写入)
+        return {}
+    return cur if isinstance(cur, dict) else {}
+
+
+def _site_config_updated_at() -> str | None:
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(SITE_CONFIG_FILE.stat().st_mtime))
+    except OSError:
+        return None
+
+
+def save_site_config(site: Any, cookie: Any = UNSET, rate_limit: Any = UNSET,
+                     proxy: Any = UNSET, clear: bool = False) -> tuple[bool, str, dict]:
+    """增量按站合并 → 校验 → 整文件原子写 site_config.json(temp+os.replace) → 失效读缓存.
+
+    cookie/rate_limit/proxy 省略(UNSET)=保留原值; 传 null/空串=删除该字段; clear=True 删整站.
+    cookie 入参经 _extract_cookie 容错解析后以 {name:value} 规范化落盘. 返回 (ok, 错误原因, catalog).
+    """
+    site = str(site or "").strip().lower()
+    if not _SITE_RE.fullmatch(site):
+        return False, "站点名非法(只允许小写字母/数字与 . _ -)", {}
+    if site not in _all_source_ids():
+        return False, f"未知站点: {site}(不在已注册源池, 检查拼写)", {}
+    raw = _read_site_config_raw()
+    cur_entry = raw.get(site)
+    entry: dict = dict(cur_entry) if isinstance(cur_entry, dict) else {}
+    if clear:
+        raw.pop(site, None)
+    else:
+        if cookie is not UNSET:
+            if cookie is None or (isinstance(cookie, str) and not cookie.strip()):
+                entry.pop("cookie", None)
+            else:
+                parsed = _extract_cookie(cookie)
+                if not parsed:
+                    return False, "未能从输入解析出任何 cookie 键值(确认粘贴完整, 或改用整条 Cookie 头)", {}
+                entry["cookie"] = parsed
+        if rate_limit is not UNSET:
+            if rate_limit is None or rate_limit == "":
+                entry.pop("rate_limit", None)
+            else:
+                try:
+                    rl = float(rate_limit)
+                except (TypeError, ValueError):
+                    return False, "rate_limit 必须是数字", {}
+                if not 0.1 <= rl <= 100:
+                    return False, "rate_limit 需在 0.1 ~ 100 之间", {}
+                entry["rate_limit"] = rl
+        if proxy is not UNSET:
+            if proxy is None or (isinstance(proxy, str) and not proxy.strip()):
+                entry.pop("proxy", None)
+            else:
+                entry["proxy"] = str(proxy).strip()
+        if _build_site_config(entry) is None:  # 合并后无任何有效字段 → 等价删除该站
+            raw.pop(site, None)
+        else:
+            raw[site] = entry
+    tmp = SITE_CONFIG_FILE.with_name(f"site_config.json.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, SITE_CONFIG_FILE)
+    except OSError as exc:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return False, f"写入 site_config.json 失败: {type(exc).__name__}: {exc}", {}
+    global _sitecfg_cache
+    with _sitecfg_guard:
+        _sitecfg_cache = (-2, {})  # 强制下次 load 重读(写后立即可用)
+    return True, "", site_config_catalog()
+
+
+def site_config_catalog() -> dict:
+    """已配凭证站点回读(供设置页展示): 每站生效字段名 + cookie 键名清单与数量, 绝不回显 cookie 值.
+
+    sites 为全量已注册源 id(前端站点下拉/datalist 用); cookie_names 是标准键名(cf_clearance 等),
+    非密值, 展示出来便于用户确认粘对了没有.
+    """
+    configs: dict[str, dict] = {}
+    for site, sc in load_site_configs().items():
+        fields = [n for n in ("cookie", "rate_limit", "proxy") if n in sc.model_fields_set]
+        item: dict = {"fields": fields}
+        ck = getattr(sc, "cookie", None)
+        if isinstance(ck, dict) and ck:
+            item["cookie_count"] = len(ck)
+            item["cookie_names"] = sorted(str(k) for k in ck)
+        if "rate_limit" in sc.model_fields_set:
+            item["rate_limit"] = sc.rate_limit
+        if "proxy" in sc.model_fields_set:
+            item["has_proxy"] = True
+        configs[site] = item
+    return {"ok": True, "configs": configs, "sites": sorted(_all_source_ids()),
+            "updated_at": _site_config_updated_at(), "generated_at": _now_iso()}
+
+
+# 各站内置探测番号: 保存 cookie 后用它实刮一次, 看是否仍 login_required. 无内置的站需用户自填番号.
+SITE_PROBE_CODES: dict[str, str] = {"javdb": "ABP-340"}
+
+
+async def test_site_config(site: Any, code: str | None = None, proxy: str | None = None) -> dict:
+    """用已配凭证实刮一个探测番号, 判定 cookie 是否生效(关键信号: 是否仍 login_required).
+
+    只发该站(sites=[site])一次刮削; login_required=站点整页弹登录面板(cookie 无效/过期/未配),
+    其余(命中/未命中/解析失败)都说明已通过登录校验. 不记录、不回显 cookie 值.
+    """
+    site = str(site or "").strip().lower()
+    if site not in _all_source_ids():
+        return {"ok": False, "message": f"未知站点: {site}"}
+    cfgs = load_site_configs()
+    has_cookie = site in cfgs and "cookie" in cfgs[site].model_fields_set
+    probe = (str(code).strip() if code else "") or SITE_PROBE_CODES.get(site, "")
+    if not probe:
+        return {"ok": False, "message": "该站无内置探测番号, 请在测试框填一个该站存在的番号再测"}
+    try:
+        res = await scrape_code(probe, proxy=proxy, sites=[site])
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "message": f"探测失败: {type(exc).__name__}: {str(exc)[:200]}"}
+    ps = (res.get("per_site") or [{}])[0]
+    reason = ps.get("reason")
+    status = ps.get("status")
+    found = bool(res.get("found"))
+    login_required = reason == str(FailureReason.LOGIN_REQUIRED)
+    if login_required:
+        msg = ("仍要求登录: cookie 无效或已过期, 请重新获取后保存" if has_cookie
+               else "该站要求登录, 但尚未配置 cookie")
+    elif found or status == "ok":
+        msg = (f"cookie 生效: 成功抓到 {probe}" if has_cookie
+               else f"连通正常: 成功抓到 {probe}(该站未配 cookie 也可用)")
+    elif reason in (str(FailureReason.NOT_FOUND), str(FailureReason.NO_USABLE_METADATA)):
+        msg = (f"已通过登录校验(cookie 生效), 但探测番号 {probe} 在本站未命中, 可换一个番号复测"
+               if has_cookie else f"连通正常, 但 {probe} 在本站未命中")
+    else:
+        msg = f"已连接({reason or status}), 未见登录拦截"
+    return {"ok": True, "site": site, "code": probe, "status": status, "reason": reason,
+            "found": found, "login_required": login_required, "has_cookie": has_cookie, "message": msg}
+
+
 # ── sidecar 原生兜底源: 不经 amane registry/CrawlerFactory, 路由含其名时由 _native_crawler 直接实例化 ──
 # 对上游坚持零修改, 故新源写在这里而不是塞进 amane。继承 Crawler 且不覆写 fetch →
 # TimedCrawler._can_split 为真, 自动获得 not_found(搜索未命中)/parse_error(命中却解析不出) 拆分。

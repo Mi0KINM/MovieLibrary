@@ -399,4 +399,143 @@ public static partial class Api
             return Results.Ok(new { ok = false, message = "无法连接 sidecar：" + RootMsg(ex) });
         }
     }
+
+    // ── 站点凭证(Cookie)注入透传：PUT/POST /api/scrape/site-config ──
+    // 与 routes 不同：cookie 值原样转发(不剥字符, 含 % = + / 等)，仅站点名归一+白名单字符；
+    // 语义校验(站点存在/cookie 可解析/合并后有效)由 sidecar 完成，400 原样透传。
+    internal static string? BuildSiteConfigForwardBody(string rawJson, out string? error)
+    {
+        error = null;
+        if (string.IsNullOrWhiteSpace(rawJson)) { error = "请求体为空"; return null; }
+        if (rawJson.Length > 65536) { error = "请求体过大"; return null; }
+        JsonDocument doc;
+        try { doc = JsonDocument.Parse(rawJson); }
+        catch (JsonException) { error = "请求体不是合法 JSON"; return null; }
+        using (doc)
+        {
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) { error = "请求体须为对象"; return null; }
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("site", out var siteEl) || siteEl.ValueKind != JsonValueKind.String)
+            { error = "缺少 site 字段"; return null; }
+            var site = new string((siteEl.GetString() ?? "").Trim().ToLowerInvariant()
+                .Where(c => char.IsLetterOrDigit(c) || c is '.' or '_' or '-').ToArray());
+            if (site.Length == 0 || site.Length > 64) { error = "站点名非法"; return null; }
+            var outObj = new Dictionary<string, object?> { ["site"] = site };
+            bool clear = root.TryGetProperty("clear", out var clearEl) &&
+                (clearEl.ValueKind == JsonValueKind.True ||
+                 (clearEl.ValueKind == JsonValueKind.String && clearEl.GetString() == "true"));
+            if (clear) outObj["clear"] = true;
+            if (root.TryGetProperty("cookie", out var ckEl))
+            {
+                if (ckEl.ValueKind == JsonValueKind.String)
+                {
+                    var ck = ckEl.GetString() ?? "";
+                    if (ck.Length > 8192) { error = "cookie 过长"; return null; }
+                    outObj["cookie"] = ck;  // 原样转发, 不剥字符不改大小写
+                }
+                else if (ckEl.ValueKind == JsonValueKind.Null) outObj["cookie"] = null;
+                else { error = "cookie 必须是字符串"; return null; }
+            }
+            if (root.TryGetProperty("rate_limit", out var rlEl))
+            {
+                if (rlEl.ValueKind == JsonValueKind.Number) outObj["rate_limit"] = rlEl.GetDouble();
+                else if (rlEl.ValueKind == JsonValueKind.Null) outObj["rate_limit"] = null;
+                else { error = "rate_limit 必须是数字"; return null; }
+            }
+            if (root.TryGetProperty("proxy", out var pxEl))
+            {
+                if (pxEl.ValueKind == JsonValueKind.String)
+                {
+                    var px = pxEl.GetString() ?? "";
+                    if (px.Length > 512) { error = "proxy 过长"; return null; }
+                    outObj["proxy"] = px;
+                }
+                else if (pxEl.ValueKind == JsonValueKind.Null) outObj["proxy"] = null;
+                else { error = "proxy 必须是字符串"; return null; }
+            }
+            if (!clear && !outObj.ContainsKey("cookie") && !outObj.ContainsKey("rate_limit") && !outObj.ContainsKey("proxy"))
+            { error = "没有要保存的字段（cookie/rate_limit/proxy/clear 至少其一）"; return null; }
+            return JsonSerializer.Serialize(outObj);
+        }
+    }
+
+    internal static string? BuildSiteConfigTestBody(string rawJson, out string? error)
+    {
+        error = null;
+        if (string.IsNullOrWhiteSpace(rawJson)) { error = "请求体为空"; return null; }
+        if (rawJson.Length > 4096) { error = "请求体过大"; return null; }
+        JsonDocument doc;
+        try { doc = JsonDocument.Parse(rawJson); }
+        catch (JsonException) { error = "请求体不是合法 JSON"; return null; }
+        using (doc)
+        {
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) { error = "请求体须为对象"; return null; }
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("site", out var siteEl) || siteEl.ValueKind != JsonValueKind.String)
+            { error = "缺少 site 字段"; return null; }
+            var site = new string((siteEl.GetString() ?? "").Trim().ToLowerInvariant()
+                .Where(c => char.IsLetterOrDigit(c) || c is '.' or '_' or '-').ToArray());
+            if (site.Length == 0 || site.Length > 64) { error = "站点名非法"; return null; }
+            var outObj = new Dictionary<string, object?> { ["site"] = site };
+            if (root.TryGetProperty("code", out var codeEl) && codeEl.ValueKind == JsonValueKind.String)
+            {
+                var code = new string((codeEl.GetString() ?? "").Trim()
+                    .Where(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.').ToArray());
+                if (code.Length > 0 && code.Length <= 64) outObj["code"] = code;
+            }
+            return JsonSerializer.Serialize(outObj);
+        }
+    }
+
+    private static async Task<IResult> SidecarPutSiteConfigAsync(Db db, string json)
+    {
+        var startErr = await EnsureSidecarRunningAsync(db);
+        if (startErr is not null) return Results.Ok(new { ok = false, message = startErr });
+        try
+        {
+            using var content = new StringContent(json, Encoding.UTF8, "application/json");
+            using var resp = await SidecarHttp.PutAsync(SidecarBase(db) + "/v1/site-config", content);
+            var body = await resp.Content.ReadAsStringAsync();
+            var status = (int)resp.StatusCode;
+            if (status == 400)
+            {
+                try
+                {
+                    using var d = JsonDocument.Parse(body);
+                    if (d.RootElement.TryGetProperty("error", out var e) && e.ValueKind == JsonValueKind.String)
+                        return Results.Json(new { ok = false, message = e.GetString() }, statusCode: 400);
+                }
+                catch (JsonException) { }
+                return Results.Content(body, "application/json; charset=utf-8", statusCode: 400);
+            }
+            if (status != 200)
+                return Results.Ok(new { ok = false, message = $"sidecar 返回 {status}", raw = body });
+            return Results.Content(body, "application/json; charset=utf-8");
+        }
+        catch (Exception ex)
+        {
+            _sidecarCheckedAt = DateTime.MinValue;
+            return Results.Ok(new { ok = false, message = "无法连接 sidecar：" + RootMsg(ex) });
+        }
+    }
+
+    private static async Task<IResult> SidecarTestSiteConfigAsync(Db db, string json)
+    {
+        var startErr = await EnsureSidecarRunningAsync(db);
+        if (startErr is not null) return Results.Ok(new { ok = false, message = startErr });
+        try
+        {
+            using var content = new StringContent(json, Encoding.UTF8, "application/json");
+            using var resp = await SidecarHttp.PostAsync(SidecarBase(db) + "/v1/site-config/test", content);
+            var body = await resp.Content.ReadAsStringAsync();
+            if (!resp.IsSuccessStatusCode)
+                return Results.Ok(new { ok = false, message = $"sidecar 返回 {(int)resp.StatusCode}", raw = body });
+            return Results.Content(body, "application/json; charset=utf-8");
+        }
+        catch (Exception ex)
+        {
+            _sidecarCheckedAt = DateTime.MinValue;
+            return Results.Ok(new { ok = false, message = "无法连接 sidecar：" + RootMsg(ex) });
+        }
+    }
 }

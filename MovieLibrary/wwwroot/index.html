@@ -699,6 +699,35 @@
           <span class="st-spacer"></span>
           <button class="btn primary" :disabled="scrapeCfg.busy" @click="saveScrapeConfig">{{ scrapeCfg.busy ? '测试中…' : '保存并测试' }}</button>
         </div>
+
+        <div class="st-sec" v-if="scrapeCfg.backend==='sidecar'">
+          <h4>站点凭证（Cookie）<span class="st-sub">给需要登录的源注入 Cookie，解锁 login_required</span></h4>
+          <p class="imp-hint">部分源（如 javdb）未登录或按 IP 限次时会整页弹登录面板、刮削报 login_required。在此粘贴该站 Cookie 即可解锁。支持直接粘贴整条 Cookie 头、控制台 <code>document.cookie</code>，或浏览器「Copy as cURL」整段——会自动抠出 Cookie。仅写入本机当前实例的 sidecar/site_config.json，不入库、不回显值。</p>
+          <p class="cfg-msg err" v-if="siteCfg.err">{{ siteCfg.err }}</p>
+          <p class="cfg-msg ok" v-else-if="siteCfg.ok">{{ siteCfg.ok }}</p>
+          <p class="st-net-loading" v-if="siteCfg.loading">正在读取站点凭证…</p>
+          <template v-else>
+            <div class="sc-row">
+              <label class="sc-site">站点
+                <input class="sc-input" list="sc-sites" v-model="siteCfg.site" placeholder="javdb" autocomplete="off" />
+                <datalist id="sc-sites"><option v-for="s in siteCfg.sites" :key="s" :value="s"></option></datalist>
+              </label>
+              <span class="sc-state on" v-if="scCur">已配置：{{ (scCur.fields || []).join('、') }}<template v-if="scCur.cookie_count"> · cookie {{ scCur.cookie_count }} 项</template></span>
+              <span class="sc-state" v-else>未配置</span>
+            </div>
+            <textarea class="sc-cookie" v-model="siteCfg.cookie" rows="4" spellcheck="false" placeholder="粘贴 Cookie 头 / document.cookie / Copy as cURL 整段…"></textarea>
+            <div class="sc-names" v-if="scCur && scCur.cookie_names && scCur.cookie_names.length">已存 cookie 名：{{ scCur.cookie_names.join('、') }}</div>
+            <div class="sc-actions">
+              <button class="btn" :disabled="siteCfg.saving || !siteCfg.site || !siteCfg.cookie" @click="scSave()">{{ siteCfg.saving ? '保存中…' : '保存凭证' }}</button>
+              <button class="btn ghost danger" :disabled="siteCfg.saving || !scCur" @click="scClear()">清除该站</button>
+              <span class="sc-sep"></span>
+              <input class="sc-input sc-testcode" v-model="siteCfg.testCode" placeholder="测试番号（可选，javdb 默认 ABP-340）" autocomplete="off" />
+              <button class="btn ghost" :disabled="siteCfg.testing || !siteCfg.site" @click="scTest()">{{ siteCfg.testing ? '测试中…' : '测试是否生效' }}</button>
+            </div>
+            <p class="cfg-msg" :class="siteCfg.testResult && siteCfg.testResult.ok===false ? 'err' : (siteCfg.testResult && siteCfg.testResult.login_required ? 'warn' : 'ok')" v-if="siteCfg.testResult">{{ siteCfg.testResult.message }}</p>
+            <p class="imp-hint sc-foot" v-if="siteCfg.updated_at">site_config.json 更新于 {{ siteCfg.updated_at }}（仅当前实例生效）</p>
+          </template>
+        </div>
       </div>
 
       <div class="st-body" v-show="settingsTab==='cover'">
