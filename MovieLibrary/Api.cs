@@ -1468,14 +1468,24 @@ public static partial class Api
     private static readonly System.Text.RegularExpressions.Regex CodeRx =
         new(@"^([A-Za-z]{2,6})-?(\d{2,5})", System.Text.RegularExpressions.RegexOptions.Compiled);
 
+    // FC2 家族的多种写法(FC2PPV1234567 / FC2-1234567 / fc2 ppv 1234567 / FC2_1234567)收敛成同一规范形，
+    // 否则同一部片会因 PPV 写法差异绕过查重与 ux_movies_code_active 唯一索引，落成重复条目。
+    private static readonly System.Text.RegularExpressions.Regex Fc2Rx =
+        new(@"^FC2[-_ ]?(?:PPV[-_ ]?)?(\d{4,})$", System.Text.RegularExpressions.RegexOptions.Compiled);
+
     internal static string ParseCode(string folderName)
     {
         var m = CodeRx.Match(folderName.Trim());
         return m.Success ? m.Groups[1].Value.ToUpperInvariant() + "-" + m.Groups[2].Value : "";
     }
 
-    // 番号统一大写入库：卡片、详情标题等所有展示位自然一致
-    internal static string NormCode(string? s) => (s ?? "").Trim().ToUpperInvariant();
+    // 番号统一大写入库：卡片、详情标题等所有展示位自然一致；FC2 家族再归一成 FC2-PPV-<数字>
+    internal static string NormCode(string? s)
+    {
+        var v = (s ?? "").Trim().ToUpperInvariant();
+        var m = Fc2Rx.Match(v);
+        return m.Success ? "FC2-PPV-" + m.Groups[1].Value : v;
+    }
 
     // 标签统一大写并去首尾空白；所有写入口与比较都走这里，配合 NOCASE 唯一索引防止大小写重复
     internal static string NormTag(string? s) => (s ?? "").Trim().ToUpperInvariant();

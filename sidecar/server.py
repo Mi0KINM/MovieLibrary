@@ -44,6 +44,7 @@ from scrape_core import (  # noqa: E402
     save_routes,
     scrape_actor,
     scrape_code,
+    site_config_summary,
     source_catalog,
     sources_health,
 )
@@ -95,6 +96,7 @@ FEATURES = {
     "sources_health": True,
     "routes": True,
     "routes_put": True,
+    "site_config": True,
     "health_scope": True,
     # 尚未实现(见 amane-scrape-source-switching-report.md 的 S5/S6/S7)
     "reaggregate": False,
@@ -144,7 +146,7 @@ class Handler(BaseHTTPRequestHandler):
         path, q = self._query()
         if path == "/v1/health":
             self._send_json(200, {"ok": True, "service": "amane-scrape-sidecar",
-                                  "features": FEATURES, **VERSION})
+                                  "features": FEATURES, "site_config": site_config_summary(), **VERSION})
             return
         if path == "/v1/image":
             url = (q.get("url") or [""])[0].strip()

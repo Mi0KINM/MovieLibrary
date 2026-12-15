@@ -36,3 +36,6 @@ __pycache__/
 # sidecar 路由覆盖实例运行时文件
 sidecar/routes.json
 sidecar/routes.json.*.tmp
+
+# sidecar 按站凭证/调优（含 cookie 等敏感值，绝不入库）
+site_config.json

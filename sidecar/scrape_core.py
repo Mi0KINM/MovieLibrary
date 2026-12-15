@@ -32,16 +32,18 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "amane" / "src"))
 
 from amane.aggregate.engine import aggregate, compile_priority  # noqa: E402
+from amane.config import SiteConfig  # noqa: E402
 from amane.config.manager import _DEFAULT_CONTENT_ROUTES  # noqa: E402
 from amane.crawlers.actor import actor_registry  # noqa: E402
-from amane.crawlers.base import Crawler  # noqa: E402
+from amane.crawlers.base import Crawler, CrawlerProfile  # noqa: E402
 from amane.crawlers.factory import CrawlerFactory  # noqa: E402
 from amane.crawlers.http import HttpClient  # noqa: E402
-from amane.crawlers.models import SearchQuery  # noqa: E402
+from amane.crawlers.models import FetchOptions, FilmActor, MediaMetadata, SearchQuery  # noqa: E402
 from amane.net.errors import FailureReason  # noqa: E402
 from amane.net.http import RateLimiters, WebClient  # noqa: E402
 from amane.parsing import ContentType, infer_content_type, split_actor_aliases  # noqa: E402
 from amane.plugins.models import SourceTrait  # noqa: E402
+from curl_cffi import requests as cffi_requests  # noqa: E402
 
 # 批量刮削下这两项决定"会不会被站点封": 并发请求各带一套限流器等于没限流, 慢站会拖住整批
 DEFAULT_RATE = float(os.environ.get("SIDECAR_RATE", "2.0"))
@@ -77,6 +79,8 @@ HOST_REFERERS: dict[str, str] = {
     "freejavbt.com": "https://www.freejavbt.com/",
     "www.freejavbt.com": "https://www.freejavbt.com/",
     "fc2ppvdb.com": "https://fc2ppvdb.com/",
+    "fc2db.net": "https://fc2db.net/",
+    "img.fc2db.net": "https://fc2db.net/",
     "av-wiki.net": "https://av-wiki.net/",
     "www.av-wiki.net": "https://www.av-wiki.net/",
 }
@@ -232,6 +236,257 @@ def build_http(proxy: str | None = None) -> tuple[HttpClient, WebClient]:
     """每请求新建 WebClient(各自的事件循环与会话), 但限流器全进程共享一份."""
     web = WebClient(proxy=proxy, timeout=HTTP_TIMEOUT, max_retries=HTTP_RETRIES, limiters=LIMITERS)
     return HttpClient(web), web
+
+
+# ── 按站凭证/调优注入: 实例本地 site_config.json, 零改 amane、不进 git、值不入日志 ──
+# 形如 {"javdb": {"cookie": "remember_user_token=...; _session_id=..."}, "freejavbt": {"rate_limit": 1}}.
+# cookie 支持整条 Cookie 头字符串或 {name: value} dict; 文件缺失/损坏返回空 = 完全等同现状(零回归).
+# 经 CrawlerFactory(site_configs=...) 在构造期注入 SiteConfig, 由 amane Crawler._resolve_config 并入 self.cookies.
+
+SITE_CONFIG_FILE = HERE / "site_config.json"
+_sitecfg_guard = threading.Lock()
+_sitecfg_cache: tuple[int, dict[str, SiteConfig]] = (-1, {})  # (mtime_ns; -1=文件不存在)
+
+
+def _parse_cookie(value: Any) -> dict[str, str]:
+    """整条 Cookie 头字符串或 dict → {name: value}; 非法项跳过."""
+    if isinstance(value, dict):
+        return {str(k): str(v) for k, v in value.items() if str(k).strip()}
+    if isinstance(value, str):
+        out: dict[str, str] = {}
+        for part in value.split(";"):
+            part = part.strip()
+            if not part or "=" not in part:
+                continue
+            k, _, v = part.partition("=")
+            if k.strip():
+                out[k.strip()] = v.strip()
+        return out
+    return {}
+
+
+def _build_site_config(cfg: dict) -> SiteConfig | None:
+    """单站配置 dict → SiteConfig; 无任何有效字段或校验失败返回 None."""
+    kwargs: dict[str, Any] = {}
+    cookie = _parse_cookie(cfg.get("cookie"))
+    if cookie:
+        kwargs["cookie"] = cookie
+    rl = cfg.get("rate_limit")
+    if isinstance(rl, (int, float)) and not isinstance(rl, bool) and 0.1 <= float(rl) <= 100:
+        kwargs["rate_limit"] = float(rl)
+    proxy = cfg.get("proxy")
+    if isinstance(proxy, str) and proxy.strip():
+        kwargs["proxy"] = proxy.strip()
+    if not kwargs:
+        return None
+    try:
+        return SiteConfig(**kwargs)
+    except Exception:  # noqa: BLE001  pydantic 校验失败(如非法 proxy)只跳过该站, 不阻断刮削
+        return None
+
+
+def load_site_configs() -> dict[str, SiteConfig]:
+    """按 mtime 缓存读 site_config.json → {site: SiteConfig}. 缺失/损坏返回空 dict."""
+    global _sitecfg_cache
+    try:
+        mtime = SITE_CONFIG_FILE.stat().st_mtime_ns
+    except OSError:
+        mtime = -1
+    with _sitecfg_guard:
+        if _sitecfg_cache[0] == mtime:
+            return _sitecfg_cache[1]
+    built: dict[str, SiteConfig] = {}
+    if mtime != -1:
+        try:
+            raw = json.loads(SITE_CONFIG_FILE.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            raw = None
+        if isinstance(raw, dict):
+            for site, cfg in raw.items():
+                if not isinstance(cfg, dict):
+                    continue
+                sc = _build_site_config(cfg)
+                if sc is not None and str(site).strip():
+                    built[str(site).strip()] = sc
+    with _sitecfg_guard:
+        _sitecfg_cache = (mtime, built)
+    return built
+
+
+def site_config_summary() -> dict[str, list[str]]:
+    """已配置凭证/调优的站点 → 生效字段名. 只列字段(cookie/rate_limit/proxy), 绝不回显其值.
+
+    用 pydantic 的 model_fields_set 判定"显式配置过"的字段: rate_limit 默认值是 2 而非 None,
+    靠 is not None 会把每个站都误报成配了限速.
+    """
+    out: dict[str, list[str]] = {}
+    for site, sc in load_site_configs().items():
+        fields = [name for name in ("cookie", "rate_limit", "proxy") if name in sc.model_fields_set]
+        if fields:
+            out[site] = fields
+    return out
+
+
+# ── sidecar 原生兜底源: 不经 amane registry/CrawlerFactory, 路由含其名时由 _native_crawler 直接实例化 ──
+# 对上游坚持零修改, 故新源写在这里而不是塞进 amane。继承 Crawler 且不覆写 fetch →
+# TimedCrawler._can_split 为真, 自动获得 not_found(搜索未命中)/parse_error(命中却解析不出) 拆分。
+
+FC2DB_DIGITS = re.compile(r"(\d{4,})")
+_FC2DB_TITLE_HEAD = re.compile(r"^\s*FC2[-_ ]?(?:PPV[-_ ]?)?\d+\s*", re.I)
+_FC2DB_TITLE_TAIL = re.compile(r"\s*[\u2013\u2014-]\s*FC2DB\s*$", re.I)
+_FC2DB_TAGS = re.compile(r"タグ：(.*?)(?:。|$)")
+_FC2DB_ISO_DUR = re.compile(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", re.I)
+_FC2DB_JP_DUR = re.compile(r"収録時間：(\d+):(\d+):(\d+)")
+_FC2DB_JSONLD = re.compile(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', re.S | re.I)
+_FC2DB_TITLE_TAG = re.compile(r"<title>(.*?)</title>", re.S | re.I)
+
+
+def _fc2db_video_object(text: str) -> dict | None:
+    for m in _FC2DB_JSONLD.finditer(text):
+        try:
+            data = json.loads(m.group(1).strip())
+        except Exception:  # noqa: BLE001
+            continue
+        for it in (data if isinstance(data, list) else [data]):
+            if isinstance(it, dict) and it.get("@type") == "VideoObject":
+                return it
+    return None
+
+
+def _fc2db_persons(value: Any) -> list[dict]:
+    items = value if isinstance(value, list) else ([value] if isinstance(value, dict) else [])
+    return [p for p in items if isinstance(p, dict)]
+
+
+def _fc2db_minutes(iso: Any, text: str) -> int | None:
+    if isinstance(iso, str):
+        m = _FC2DB_ISO_DUR.search(iso)
+        if m:
+            h, mi, s = (int(g) if g else 0 for g in m.groups())
+            total = h * 60 + mi + (1 if s >= 30 else 0)
+            if total > 0:
+                return total
+    mm = _FC2DB_JP_DUR.search(text or "")
+    if mm:
+        h, mi, s = (int(x) for x in mm.groups())
+        total = h * 60 + mi + (1 if s >= 30 else 0)
+        if total > 0:
+            return total
+    return None
+
+
+def _fc2db_tags(description: Any) -> list[str]:
+    m = _FC2DB_TAGS.search(description or "")
+    if not m:
+        return []
+    return [t.strip() for t in re.split(r"[、,]", m.group(1)) if t.strip()]
+
+
+async def _fc2db_get(url: str, cookies: dict | None = None) -> str | None:
+    """fc2db.net 专用抓取: 绕开 amane WebClient 的浏览器 TLS 指纹.
+
+    实测该站 Cloudflare「年齢確認」门只挑战 chrome/safari 等浏览器指纹(一律回 3820 字节空门页),
+    而 impersonate=None 的纯 curl_cffi 请求直通完整内容页(约 67KB, 含 VideoObject)。amane WebClient
+    固定走指纹轮换、无法关闭 impersonate, 故 fc2db 自带这条抓取路径; 仍经进程级 LIMITERS 限流。
+    """
+    await LIMITERS.get("fc2db.net").acquire()
+    proxy = os.environ.get("SIDECAR_PROXY") or None
+    try:
+        async with cffi_requests.AsyncSession(impersonate=None) as s:
+            r = await s.get(url, timeout=int(HTTP_TIMEOUT),
+                            proxies=({"http": proxy, "https": proxy} if proxy else None),
+                            cookies=cookies or None)
+            if r.status_code != 200:
+                return None
+            return r.text
+    except Exception:  # noqa: BLE001  网络错/超时/非 200 一律视为搜索未命中
+        return None
+
+
+class Fc2DbCrawler(Crawler):
+    """fc2db.net 原生兜底源(WordPress + VideoObject JSON-LD). 实测纯 HTTP 可达, 无需浏览器/CF.
+
+    番号→ /work/<数字>/ 直达页; 标题取 <title> 去掉番号前缀与「 – FC2DB」后缀(og:title 只有番号不可用),
+    其余字段从 VideoObject 的 name/uploadDate/duration/actor/publisher/thumbnailUrl/description 解析.
+    """
+
+    @classmethod
+    def profile(cls) -> CrawlerProfile:
+        return CrawlerProfile(name="fc2db", base_url="https://fc2db.net", same_origin_referer=True)
+
+    async def _search(self, query: SearchQuery, options: FetchOptions | None = None) -> str | None:
+        m = FC2DB_DIGITS.search(query.number or "")
+        if not m:
+            return None
+        digits = m.group(1)
+        url = f"{self.base_url}/work/{digits}/"
+        text = await _fc2db_get(url, self.cookies)
+        if not text or "VideoObject" not in text:
+            return None
+        self._html = text
+        self._digits = digits
+        return url
+
+    async def _scrape(self, url: str, options: FetchOptions | None = None) -> MediaMetadata | None:
+        text = getattr(self, "_html", "")
+        if not text:
+            return None
+        vo = _fc2db_video_object(text)
+        if vo is None:
+            return None
+        um = FC2DB_DIGITS.search(url or "")
+        digits = getattr(self, "_digits", "") or (um.group(1) if um else "")
+        tm = _FC2DB_TITLE_TAG.search(text)
+        title = None
+        if tm:
+            t = html_unescape(tm.group(1).strip())
+            title = _FC2DB_TITLE_TAIL.sub("", _FC2DB_TITLE_HEAD.sub("", t)).strip() or None
+        actors = [a.get("name") for a in _fc2db_persons(vo.get("actor")) if a.get("name")]
+        studio = None
+        pub = vo.get("publisher")
+        if isinstance(pub, dict) and pub.get("name"):
+            studio = str(pub["name"])
+        thumb = vo.get("thumbnailUrl")
+        if isinstance(thumb, list):
+            posters = [str(u) for u in thumb if u]
+        elif isinstance(thumb, str) and thumb:
+            posters = [thumb]
+        else:
+            posters = []
+        return MediaMetadata(
+            number=f"FC2-PPV-{digits}" if digits else None,
+            title=title,
+            actors=actors,
+            studio=studio,
+            release=vo.get("uploadDate") or None,
+            runtime=_fc2db_minutes(vo.get("duration"), text),
+            tags=_fc2db_tags(vo.get("description")),
+            poster_urls=posters,
+            thumb_urls=list(posters),
+            source_url=url,
+        )
+
+
+from html import unescape as html_unescape  # noqa: E402
+
+
+# 原生源名 → 爬虫类 / 支持的内容类型. 加进路由校验、源清单、支持类型表, 但排除出 amane 健康探测
+# (ConnectivityChecker 内部走 amane factory.get, 原生源不在 registry 会误报 failed).
+NATIVE_SOURCES: dict[str, type[Crawler]] = {"fc2db": Fc2DbCrawler}
+NATIVE_TYPES: dict[str, ContentType] = {"fc2db": ContentType.FC2}
+
+
+def _native_profile(name: str) -> Any:
+    cls = NATIVE_SOURCES.get(name)
+    return cls.profile() if cls is not None else None
+
+
+def _native_crawler(name: str, http: HttpClient) -> Any:
+    """路由含原生源名时直接实例化(带 site_config.json 里该站的凭证/调优). 非原生源返回 None."""
+    cls = NATIVE_SOURCES.get(name)
+    if cls is None:
+        return None
+    return cls(http, load_site_configs().get(name))
 
 
 # 欧美番号的惯用形态是带日期尾(Vixen.23.01.15); 没有日期尾的"认不出"更可能是写法不规范的有码番号
@@ -420,7 +675,7 @@ async def scrape_code(code: str, proxy: str | None = None, sites: list[str] | No
 
     http, web = build_http(proxy)
     try:
-        factory = CrawlerFactory(http)
+        factory = CrawlerFactory(http, site_configs=load_site_configs())
 
         # report 以站名为键, 最后按 route 顺序还原 —— TimedCrawler 是完成时写入,
         # 直接用列表会让 per_site 顺序随网络快慢每次不同, UI 无法对照
@@ -428,7 +683,7 @@ async def scrape_code(code: str, proxy: str | None = None, sites: list[str] | No
         crawlers: dict[str, TimedCrawler] = {}
         deferred: set[str] = set()
         for idx, name in enumerate(route):
-            c = await factory.get(name)
+            c = await factory.get(name) or _native_crawler(name, http)
             if c is None:
                 report[name] = {"site": name, "route_index": idx, "status": "unregistered", "ms": 0,
                                 "reason": FailureReason.CRAWLER_UNAVAILABLE.value, "err": None}
@@ -481,7 +736,7 @@ async def compare_code(code: str, proxy: str | None = None, sites: list[str] | N
     """
     http, web = build_http(proxy)
     try:
-        factory = CrawlerFactory(http)
+        factory = CrawlerFactory(http, site_configs=load_site_configs())
         ct = parse_content_type(content_type) or content_type_for_code(code)
         default_route = [str(s) for s in _DEFAULT_CONTENT_ROUTES[ct]]
         route = ([s.strip() for s in sites if s and s.strip()] if sites
@@ -493,7 +748,7 @@ async def compare_code(code: str, proxy: str | None = None, sites: list[str] | N
         report: dict[str, dict] = {}
         crawlers: dict[str, TimedCrawler] = {}
         for idx, name in enumerate(route):
-            c = await factory.get(name)
+            c = await factory.get(name) or _native_crawler(name, http)
             if c is None:
                 report[name] = {"site": name, "route_index": idx, "status": "unregistered", "ms": 0,
                                 "reason": FailureReason.CRAWLER_UNAVAILABLE.value, "err": None}
@@ -531,7 +786,7 @@ async def scrape_actor(name: str, proxy: str | None = None, sites: list[str] | N
     query_name = query_name or (name or "")
     http, web = build_http(proxy)
     try:
-        factory = CrawlerFactory(http)
+        factory = CrawlerFactory(http, site_configs=load_site_configs())
         site_list = sites or actor_registry.sites()
         metas: dict[str, dict] = {}
         report: dict[str, dict] = {}
@@ -699,11 +954,11 @@ def source_catalog() -> dict:
         except Exception:  # noqa: BLE001
             return None
 
-    film_sites = sorted(str(s) for s in registry.sites())
+    film_sites = sorted({*(str(s) for s in registry.sites()), *NATIVE_SOURCES})
     actor_sites = {str(s) for s in actor_registry.sites()}
     sources = []
     for s in film_sites:
-        prof = profile_of(registry.get(s))
+        prof = profile_of(registry.get(s)) or _native_profile(s)
         # 双注册站归 film, 与 ConnectivityChecker._identify 的取实例路径一致
         sources.append(entry(s, "film", prof))
     for s in sorted(actor_sites - set(film_sites)):
@@ -727,7 +982,8 @@ def _used_source_ids() -> set[str]:
 
 def _all_source_ids() -> set[str]:
     from amane.crawlers.registry import registry
-    return {str(s) for s in registry.sites()} | {str(s) for s in actor_registry.sites()}
+    return ({str(s) for s in registry.sites()} | {str(s) for s in actor_registry.sites()}
+            | set(NATIVE_SOURCES))
 
 
 # ── 路由编辑(阶段③): 实例本地 routes.json 覆盖层, 零改 amane、不动桌面版 config.toml ──
@@ -798,6 +1054,8 @@ def _supported_types_table() -> dict[str, set[str]]:
         for t, sites in routes.items():
             for s in sites:
                 table.setdefault(s, set()).add(t)
+    for s, ct in NATIVE_TYPES.items():
+        table.setdefault(s, set()).add(str(ct))
     return table
 
 
@@ -917,8 +1175,9 @@ async def sources_health(proxy: str | None = None, refresh: bool = False,
     hot = HotSettings()
     http, web = build_http(proxy)
     try:
-        checker = ConnectivityChecker(CrawlerFactory(http), hot)
-        registered = _all_source_ids()
+        checker = ConnectivityChecker(CrawlerFactory(http, site_configs=load_site_configs()), hot)
+        # 原生源不在 amane registry, ConnectivityChecker._check_one 会误报 failed, 故排除出探测集
+        registered = _all_source_ids() - set(NATIVE_SOURCES)
         universe = sorted(registered) if scope == "all" else sorted(
             s for s in _used_source_ids() if s in registered)
         if only:
