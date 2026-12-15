@@ -664,9 +664,14 @@ public static partial class Api
                 cat = cc.ExecuteScalar() as string ?? "";
             }
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT m.* FROM movies m WHERE m.deleted_at IS NULL AND m.cast LIKE $like ORDER BY m.release_date DESC, m.id DESC";
+            // LIMIT 301 只为探测溢出：cast 是 TEXT 列，LIKE '%名%' 必然全表扫（万级库约 45ms），
+            // 高产演员一次吐上千条还会让 ReadMovies 连带 review/comment 全文与剧照全量返回。
+            // 取 301 条判断是否超 300，避免为拿总数再扫一遍全表。
+            cmd.CommandText = "SELECT m.* FROM movies m WHERE m.deleted_at IS NULL AND m.cast LIKE $like ORDER BY m.release_date DESC, m.id DESC LIMIT 301";
             cmd.Parameters.AddWithValue("$like", "%" + name + "%");
-            var movies = ReadMovies(conn, cmd);
+            var allMovies = ReadMovies(conn, cmd);
+            var moviesTruncated = allMovies.Count > 300;
+            var movies = moviesTruncated ? allMovies.Take(300).ToList() : allMovies;
             var gf = GfriendsIndex.Lookup(name) ?? "";
             var localAv = LocalAvatarOrEmpty(row.Avatar);
             var cover = localAv.Length > 0 ? localAv : gf;
@@ -679,7 +684,7 @@ public static partial class Api
                 gender = row.Gender, birthplace = row.Birthplace, overview = row.Overview,
                 amaneId = row.AmaneId, providerIds = JsonObj(row.ProviderIds), sourceUrls = JsonObj(row.SourceUrls)
             } : null;
-            return Results.Ok(new { name, cat, cover, avatar = localAv, gfriends = gf, lockedFields = row.LockedFields, info, movies });
+            return Results.Ok(new { name, cat, cover, avatar = localAv, gfriends = gf, lockedFields = row.LockedFields, info, movies, moviesTruncated });
         });
 
         app.MapPost("/api/actors/{name}/info", (string name, ActorInfoInput input) =>
@@ -1107,24 +1112,46 @@ public static partial class Api
 
         app.MapPost("/api/cover-crop/regen", () =>
         {
-            var rows = new List<(string code, string poster, string thumb, double? cx, double? cw)>();
-            using (var conn = db.Open())
+            var rows = new List<(int id, string code, string poster, string thumb, double? cx, double? cw)>();
+            using var conn = db.Open();
             using (var cmd = conn.CreateCommand())
             {
-                cmd.CommandText = "SELECT code,poster,thumb,crop_x,crop_w FROM movies WHERE deleted_at IS NULL AND poster<>'' AND thumb<>''";
+                cmd.CommandText = "SELECT id,code,poster,thumb,crop_x,crop_w FROM movies WHERE deleted_at IS NULL AND poster<>'' AND thumb<>''";
                 using var r = cmd.ExecuteReader();
-                while (r.Read()) rows.Add((r.GetString(0), r.GetString(1), r.GetString(2),
-                    r.IsDBNull(3) ? null : r.GetDouble(3), r.IsDBNull(4) ? null : r.GetDouble(4)));
+                while (r.Read()) rows.Add((r.GetInt32(0), r.GetString(1), r.GetString(2), r.GetString(3),
+                    r.IsDBNull(4) ? null : r.GetDouble(4), r.IsDBNull(5) ? null : r.GetDouble(5)));
             }
             var count = 0;
-            foreach (var (code, poster, thumb, cx, cw) in rows)
+            foreach (var (id, code, poster, thumb, cx, cw) in rows)
             {
                 var src = PosterPathFromUrl(poster);
-                var dest = PosterPathFromUrl(thumb);
-                if (src is null || dest is null || !File.Exists(src)) continue;
-                if (string.Equals(Path.GetFullPath(src), Path.GetFullPath(dest), StringComparison.OrdinalIgnoreCase)) continue;
+                var old = PosterPathFromUrl(thumb);
+                if (src is null || old is null || !File.Exists(src)) continue;
+                if (string.Equals(Path.GetFullPath(src), Path.GetFullPath(old), StringComparison.OrdinalIgnoreCase)) continue;
+                var dir = Path.GetDirectoryName(old);
+                if (dir is null) continue;
                 var ec = EffectiveCrop(cx, cw, db, code);
-                try { MakeThumbnail(src, dest, ec?.X, ec?.W); count++; } catch { }
+                // 与单片裁切同一套机制：/posters 带 immutable 长缓存，原地覆盖同名 thumb 浏览器
+                // 永远不会刷新（全局重生成等于白做），并发读还会拿到半截 JPEG。
+                // 一律换新文件名、回写 movies.thumb、再删旧 thumb。
+                var newName = ReserveThumbName(dir, Path.GetFileName(old));
+                try
+                {
+                    MakeThumbnail(src, Path.Combine(dir, newName), ec?.X, ec?.W);
+                    using (var upd = conn.CreateCommand())
+                    {
+                        upd.CommandText = "UPDATE movies SET thumb=$t WHERE id=$id";
+                        upd.Parameters.AddWithValue("$t", $"/posters/{id}/{newName}");
+                        upd.Parameters.AddWithValue("$id", id);
+                        upd.ExecuteNonQuery();
+                    }
+                    var oldName = Path.GetFileName(old);
+                    if (!oldName.Equals(newName, StringComparison.OrdinalIgnoreCase)
+                        && oldName.StartsWith("thumb_", StringComparison.OrdinalIgnoreCase))
+                    { try { File.Delete(old); } catch { } }
+                    count++;
+                }
+                catch { }
             }
             return Results.Ok(new { ok = true, count });
         });

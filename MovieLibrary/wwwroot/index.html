@@ -302,11 +302,11 @@
           </div>
         </div>
         <div class="ad-works">
-          <h4>作品 <span class="n">{{ actorDetail.movies.length }} 部</span></h4>
+          <h4>作品 <span class="n">{{ actorDetail.movies.length }} 部</span><span v-if="actorDetail.moviesTruncated" class="n">（高产演员仅列最近 {{ actorDetail.movies.length }} 部）</span></h4>
           <div class="grid">
-            <article class="card" v-for="m in actorDetail.movies" :key="m.id" @click="openDetail(m)">
+            <article class="card" v-for="m in facetSlice(actorDetail.movies, 'adworks')" :key="m.id" @click="openDetail(m)">
               <div class="poster">
-                <img v-if="m.thumb || m.poster" :src="tsrc(m.thumb || m.poster)" loading="lazy" :alt="m.title">
+                <img v-if="m.thumb || m.poster" :src="tsrc(m.thumb || m.poster)" loading="lazy" decoding="async" :alt="m.title">
                 <div v-else class="poster-ph" :style="{background: phColor(m)}">{{ m.title.charAt(0) }}</div>
                 <div class="card-rate" v-if="m.rating>0">{{ m.rating.toFixed(1) }}</div>
                 <div class="card-date" v-if="m.releaseDate" title="发行日期">{{ m.releaseDate }}</div>
@@ -320,10 +320,13 @@
             </article>
           </div>
           <p v-if="!actorDetail.movies.length" class="facet-empty">暂无作品</p>
+          <div v-if="facetHidden('adworks', actorDetail.movies)" class="facet-more">
+            <button class="btn ghost small" @click="toggleFacet('adworks')">展开其余 {{ facetHidden('adworks', actorDetail.movies) }} 部</button>
+          </div>
         </div>
       </template>
       <div v-if="section==='companies'" class="actor-grid">
-        <button class="actor-card" :class="{focus: facetFocus===f.name}" v-for="f in companyFiltered" :key="f.name" @click="pickLabelFacet(f.name)" title="点击按此发行商筛选片库">
+        <button class="actor-card" :class="{focus: facetFocus===f.name}" v-for="f in facetSlice(companyFiltered, 'company')" :key="f.name" @click="pickLabelFacet(f.name)" title="点击按此发行商筛选片库">
           <div class="actor-cover">
             <div class="poster-ph actor-ph" :class="labelPhClass(f.name)" :style="labelPhColor(f.name)">
               <span v-if="labelPhClass(f.name)==='lp-h'" v-for="(w,i) in labelWords(f.name)" :key="i" :class="{off: i%2===1}">{{ w }}</span>
@@ -334,6 +337,9 @@
           <div class="actor-name">{{ f.name }}</div>
         </button>
         <p v-if="!companyFiltered.length" class="facet-empty">暂无数据</p>
+      </div>
+      <div v-if="section==='companies' && facetHidden('company', companyFiltered)" class="facet-more">
+        <button class="btn ghost small" @click="toggleFacet('company')">展开其余 {{ facetHidden('company', companyFiltered) }} 个发行商</button>
       </div>
       <template v-if="section==='tags'">
         <div v-if="tagsView==='manage'" class="tm-page">
@@ -583,25 +589,31 @@
           <button :class="{on: facetTab==='tags'}" @click="facetTab='tags'">标签</button>
           <button :class="{on: facetTab==='series'}" @click="facetTab='series'">系列</button>
         </div>
-        <div v-show="facetTab==='tags'">
+        <div v-if="facetTab==='tags'">
           <div class="facet-tools"><button class="btn ghost small" @click="openTagMgr" title="改名/合并记入规则，今后导入自动套用；删除即隐藏，数据保留可在「已删除」页恢复">管理</button></div>
           <div class="tag-group" v-for="g in groupedTags" :key="g.name">
             <div class="tag-group-name">{{ g.name }}</div>
             <div class="tag-chips">
-              <button class="tag-chip" :class="{on: filters.tags.includes(f.name), comp2: f.comp && f.level===2, comp3: f.comp && f.level===3}" v-for="f in g.tags" :key="f.name" @click="pickTagView(f.name)" :title="f.comp ? '复合标签（' + f.level + ' 级）＝ ' + compLeaves(f.name).join(' + ') : '点击筛选该标签，可多选'">
+              <button class="tag-chip" :class="{on: filters.tags.includes(f.name), comp2: f.comp && f.level===2, comp3: f.comp && f.level===3}" v-for="f in facetSlice(g.tags, 'tag:'+g.name)" :key="f.name" @click="pickTagView(f.name)" :title="f.comp ? '复合标签（' + f.level + ' 级）＝ ' + compLeaves(f.name).join(' + ') : '点击筛选该标签，可多选'">
                 {{ f.name }}<i>{{ f.count }}</i>
               </button>
+            </div>
+            <div v-if="facetHidden('tag:'+g.name, g.tags)" class="facet-more">
+              <button class="btn ghost small" @click="toggleFacet('tag:'+g.name)">展开其余 {{ facetHidden('tag:'+g.name, g.tags) }} 个</button>
             </div>
           </div>
           <p v-if="!meta.tags.length && !(meta.composites || []).length" class="facet-empty">暂无数据</p>
         </div>
-        <div v-show="facetTab==='series'">
+        <div v-if="facetTab==='series'">
           <div class="facet-tools"><button class="btn ghost small" @click="openTagMgr" title="改名系列会记入规则并作用于存量影片">管理</button></div>
           <div class="tag-chips">
-            <button class="tag-chip series" :class="{on: filters.series===f.name}" v-for="f in meta.seriesFacets" :key="f.name" @click="pickSeriesView(f.name)" title="点击按此系列筛选片库">
+            <button class="tag-chip series" :class="{on: filters.series===f.name}" v-for="f in facetSlice(meta.seriesFacets, 'series')" :key="f.name" @click="pickSeriesView(f.name)" title="点击按此系列筛选片库">
               {{ f.name }}<i>{{ f.count }}</i>
             </button>
             <p v-if="!meta.seriesFacets.length" class="facet-empty">暂无数据</p>
+          </div>
+          <div v-if="facetHidden('series', meta.seriesFacets)" class="facet-more">
+            <button class="btn ghost small" @click="toggleFacet('series')">展开其余 {{ facetHidden('series', meta.seriesFacets) }} 个</button>
           </div>
         </div>
         </template>
@@ -1322,9 +1334,12 @@
         <input class="input picker-search" v-model.trim="tagPicker.q" placeholder="搜索标签…">
         <div class="chips picker">
           <span class="chip" :class="{on: !filters.tags.length}" @click="pickTagPicker('')">全部</span>
-          <span class="chip" v-for="t in pickerTags" :key="t.name" :class="{on: filters.tags.includes(t.name)}" @click="pickTagPicker(t.name)">
+          <span class="chip" v-for="t in facetSlice(pickerTags, 'picker', tagPicker.q)" :key="t.name" :class="{on: filters.tags.includes(t.name)}" @click="pickTagPicker(t.name)">
             {{ t.name }}<i>{{ t.count }}</i>
           </span>
+        </div>
+        <div v-if="facetHidden('picker', pickerTags, tagPicker.q)" class="facet-more">
+          <button class="btn ghost small" @click="toggleFacet('picker')">展开其余 {{ facetHidden('picker', pickerTags, tagPicker.q) }} 个标签</button>
         </div>
         <div class="modal-btns">
           <button class="btn ghost" @click="tagPicker.open=false">关闭</button>

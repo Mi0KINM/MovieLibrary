@@ -99,7 +99,8 @@ public static partial class Api
             long dupId = -1;
             using (var dup = conn.CreateCommand())
             {
-                dup.CommandText = "SELECT id FROM movies WHERE deleted_at IS NULL AND code=$code COLLATE NOCASE LIMIT 1";
+                // code<>'' 让参数化查询能命中 ux_movies_code_active 部分索引（见 FindActiveMovieByCode 注释）
+                dup.CommandText = "SELECT id FROM movies WHERE deleted_at IS NULL AND code=$code COLLATE NOCASE AND code <> '' LIMIT 1";
                 dup.Parameters.AddWithValue("$code", q);
                 var v = dup.ExecuteScalar();
                 if (v is not null && v is not DBNull) dupId = Convert.ToInt64(v);
@@ -664,9 +665,29 @@ public static partial class Api
         var downloaded = new HashSet<string>(existing.Select(a => a.SourceUrl).Where(s => s.Length > 0), StringComparer.OrdinalIgnoreCase);
         var dir = Path.Combine(PostersDirStatic, id.ToString());
         Directory.CreateDirectory(dir);
-        var hashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // 重复剧照检测按文件尺寸初筛：只有尺寸与已有文件撞上时才读盘算 SHA1。
+        // 原实现对目录内每个文件无条件 ReadAllBytes+SHA1，重刮已有影片时白读几 MB 纯 IO；
+        // 而 FileInfo.Length 只取元数据，尺寸相同是小概率事件，绝大多数调用零读盘。
+        var filesBySize = new Dictionary<long, List<string>>();
         foreach (var f in Directory.EnumerateFiles(dir))
-            hashes.Add(Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(File.ReadAllBytes(f))));
+        {
+            long len;
+            try { len = new FileInfo(f).Length; } catch { continue; }
+            if (!filesBySize.TryGetValue(len, out var fl)) filesBySize[len] = fl = [];
+            fl.Add(f);
+        }
+        var hashesBySize = new Dictionary<long, HashSet<string>>();
+        // 同尺寸集合内含本次新落盘的哈希，故本批下载的多张图之间仍互相去重（与原行为等价）
+        HashSet<string> HashesFor(long size)
+        {
+            if (hashesBySize.TryGetValue(size, out var s)) return s;
+            s = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (filesBySize.TryGetValue(size, out var fl))
+                foreach (var f in fl)
+                    try { s.Add(Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(File.ReadAllBytes(f)))); } catch { }
+            hashesBySize[size] = s;
+            return s;
+        }
         var added = 0;
         var pending = list.Where(u => downloaded.Add(u)).ToArray();
         using var sem = new SemaphoreSlim(6);
@@ -691,7 +712,7 @@ public static partial class Api
         {
             tok.ThrowIfCancellationRequested();
             if (bytes is null || bytes.Length == 0) continue;
-            if (!hashes.Add(Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(bytes)))) continue;
+            if (!HashesFor(bytes.Length).Add(Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(bytes)))) continue;
             var ext = ExtFromBytes(bytes);
             var name = $"hl_{DateTimeOffset.Now.ToUnixTimeMilliseconds()}_{sort}{ext}";
             await File.WriteAllBytesAsync(Path.Combine(dir, name), bytes);

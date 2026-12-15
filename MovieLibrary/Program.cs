@@ -28,15 +28,23 @@ internal static class Program
         var db = new Db(Path.Combine(dataDir, "movies.db"));
         var migrated = Api.MigrateToMovieFolders(db, postersDir);
         migrated |= Api.MergeDuplicateMovieCodes(db, postersDir);
-        if (migrated)
+        // 孤儿清理与头像修复挪到后台线程：两者都要全目录扫 posters + 全量读 attachments。
+        // 万级库下 posters 有十几万文件，实测枚举 4000 目录/8.8 万文件要 665ms，
+        // 按当前 21.9 文件/片外推到 14000 片约 30.8 万文件 ≈ 2.3 秒，而这段时间窗口还没出现
+        // （Application.Run 在其后），是启动慢的主因。数据迁移仍保持同步：它改的是 API
+        // 要读的结构，必须先于服务启动完成。清理只删「未被引用」的孤儿文件，
+        // 与并发的前端图片请求最坏情况是 404，不会误删在用资源。
+        var skipPurge = migrated;
+        _ = Task.Run(() =>
         {
-            Log.Info("检测到数据迁移，本次启动跳过孤儿文件清理");
-        }
-        else
-        {
-            Api.PurgeOrphanFiles(db, postersDir);
-        }
-        Api.RepairMissingActorAvatars(db, postersDir);
+            try
+            {
+                if (skipPurge) Log.Info("检测到数据迁移，本次启动跳过孤儿文件清理");
+                else Api.PurgeOrphanFiles(db, postersDir);
+                Api.RepairMissingActorAvatars(db, postersDir);
+            }
+            catch (Exception ex) { Log.Error("启动后台维护任务失败", ex); }
+        });
 
         // 固定回环端口保持 origin 稳定，使主题/视图偏好在重启后仍可读取。
         // 优先级：ML_PORT 环境变量（多实例并存用）> 设置项 listen_port > 默认 8931；

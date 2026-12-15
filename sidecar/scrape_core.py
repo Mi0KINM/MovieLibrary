@@ -8,7 +8,12 @@
   SIDECAR_RATE          每 host 每秒请求数上限, 默认 2.0(对齐 amane SiteConfig.rate_limit 默认值)
   SIDECAR_SITE_TIMEOUT  单站抓取上限秒, 默认 25; 超时按 reason=timeout 记账并当作该站无结果
   SIDECAR_HTTP_TIMEOUT  单次 HTTP 请求超时秒, 默认 20(amane 默认 30)
-  SIDECAR_HTTP_RETRIES  单次 HTTP 重试次数, 默认 1(amane 默认 2)
+  SIDECAR_HTTP_RETRIES  单次 HTTP 重试次数, 默认 0(amane 默认 2)
+                        刻意设为 0: amane 的 WebClient._attempt 只在进入重试循环前 acquire 一次
+                        限流许可(net/http.py:366), 普通重试(408/429/503/504/curl/timeout)只
+                        sleep 后直接重发不再 acquire(仅指纹轮换路径 :437 补取), 于是源站开始
+                        限流你的那一刻请求速率恰好翻倍且绕过限流器。等 2 秒后大概率还是 429,
+                        重试收益低而封禁代价高。确有需要可用本变量手动调回。
 """
 from __future__ import annotations
 
@@ -41,7 +46,7 @@ from amane.plugins.models import SourceTrait  # noqa: E402
 DEFAULT_RATE = float(os.environ.get("SIDECAR_RATE", "2.0"))
 SITE_TIMEOUT = float(os.environ.get("SIDECAR_SITE_TIMEOUT", "25"))
 HTTP_TIMEOUT = float(os.environ.get("SIDECAR_HTTP_TIMEOUT", "20"))
-HTTP_RETRIES = int(os.environ.get("SIDECAR_HTTP_RETRIES", "1"))
+HTTP_RETRIES = int(os.environ.get("SIDECAR_HTTP_RETRIES", "0"))
 
 # 字段级来源钉死(零额外请求): compile_priority(route, prefer) 把 prefer∩route 的站前置到该字段链首,
 # _resolve_scalars 取链上第一个非空值 —— 于是发行日恒取 dmm(缺则 official, 再缺 javdb), 不再随

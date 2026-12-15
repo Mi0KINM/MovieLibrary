@@ -915,6 +915,8 @@ input, select, textarea { font-family: inherit; }
 .picker-hint { font-size: 12px; font-weight: 400; color: var(--faint); margin-left: 8px; }
 .facet-title { font-size: 16px; font-weight: 700; margin-bottom: 14px; }
 .facet-empty { text-align: center; color: var(--faint); font-size: 13px; padding: 30px 0; }
+/* 长列表分批显示的展开条：与 facet-empty 同为居中提示位，但可交互 */
+.facet-more { text-align: center; padding: 4px 0 2px; }
 .tag-modal { width: min(600px, 94vw); }
 .chips.picker { flex: none; max-height: 52vh; overflow-y: auto; padding: 2px; }
 .tag-mgr { width: min(640px, 94vw); }

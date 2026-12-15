@@ -147,8 +147,13 @@ public static partial class Api
     }
 
     // 常驻后台：启动后延迟首扫，之后每 6 小时慢慢补齐历史存量与新增演员
+    private static int _avatarLoopStarted;
+
     internal static void StartAvatarLocalization(Db db)
     {
+        // 幂等守卫：Program.cs 的端口重试循环里每次 Api.Build 都会调本方法，
+        // 无守卫时最多叠加 6 个 while(true) 循环，头像本地化与 Gfriends 索引刷新流量翻 6 倍。
+        if (System.Threading.Interlocked.Exchange(ref _avatarLoopStarted, 1) != 0) return;
         _ = Task.Run(async () =>
         {
             await Task.Delay(TimeSpan.FromSeconds(20));

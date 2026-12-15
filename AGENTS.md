@@ -25,6 +25,8 @@
 - 两实例共用端口 8931，**同时只能跑一个**。
 - `publish-v3/` 已于 2026-12-10 退役删除（sidecar 转正到 v2）；其 movies.db 存在 `MovieLibrary/backups/2026-12-09-publish-v3/`。
 - 数据库改动落库靠启动迁移（Db.cs 构造函数内），无独立迁移工具。
+- **统计信息必须存在**：`Db` 构造尾部调 `EnsureStatistics`，行数变化超 `AnalyzeRowDelta`(500) 才跑一次 `ANALYZE`，并把行数记进 settings `analyze_rows` 做增量判断（14000 行约 40ms，只在启动时发生）。缺 `sqlite_stat1` 时优化器没有统计，会把 `idx_movies_deleted_at`（`deleted_at` 对 100% 行为 NULL，零选择性）当成高选择性索引，劫走所有查询、让 `idx_movies_rating` 用不上——实测评分排序首页 79ms→0.5ms、厂牌聚合 46ms→0.55ms，纯粹是补统计信息的收益。万级库新增排序/筛选列时先确认对应索引存在，再看 `EXPLAIN QUERY PLAN` 有没有走上它。
+- 覆盖索引带谓词时**部分索引条件必须与查询谓词一致**才会被选中：`ux_movies_code_active` 定义是 `WHERE deleted_at IS NULL AND code <> ''`，番号去重查询只写 `code=? COLLATE NOCASE` 时是 44.99ms 全表 SCAN，补上 `AND code <> ''` 才变成 0.00ms 的 `SEARCH USING INDEX`（单补 COLLATE 或单补 `code<>''` 都不够，两者齐了才命中）。改去重/查重 SQL 时照抄索引的 WHERE。
 
 ## 构建部署
 ```bash
@@ -42,7 +44,7 @@ cd MovieLibrary
 - 子进程入 Windows Job Object（`KILL_ON_JOB_CLOSE`）：主程序被 `taskkill /F` 或崩溃时，sidecar 整棵树（含 venv stub 转发出的真实解释器）一起回收，不会留下占着 18999 却不再应答的僵尸。
 - 日志不走管道：`SIDECAR_LOG` 让 sidecar 自己追加写 `<实例>/sidecar/sidecar.log`（server.py 内限制 512KB），主程序按需读尾部 12 行进状态接口。父进程消失导致管道读端关闭、请求线程写日志卡死——这是僵尸的成因，别再改回重定向。
 - 启动前先 `ReclaimStaleListener`：查端口占用者（PowerShell CIM 取 pid + 命令行），命令行或可执行文件路径落在本实例 `sidecar/` 下才回收，别的程序占端口只报错不乱杀。
-- 刮削调优 env（都可不设，写在 `scrape_core.py` 顶部）：`SIDECAR_RATE` 每 host req/s（默认 2.0，对齐 amane `SiteConfig.rate_limit`）、`SIDECAR_SITE_TIMEOUT` 单站上限秒（默认 25）、`SIDECAR_HTTP_TIMEOUT`（默认 20）、`SIDECAR_HTTP_RETRIES`（默认 1）。改完重启 sidecar 生效，`sidecar.log` 首行会回显。
+- 刮削调优 env（都可不设，写在 `scrape_core.py` 顶部）：`SIDECAR_RATE` 每 host req/s（默认 2.0，对齐 amane `SiteConfig.rate_limit`）、`SIDECAR_SITE_TIMEOUT` 单站上限秒（默认 25）、`SIDECAR_HTTP_TIMEOUT`（默认 20）、`SIDECAR_HTTP_RETRIES`（**默认 0**，2026-12-15 起从 1 改为 0：amane `WebClient._attempt` 只在进入重试循环前 `acquire()` 一次限流许可（`net/http.py:366`），普通重试（408/429/503/504/curl/timeout）只 `sleep` 后直接重发**不再 acquire**，唯指纹轮换路径 `:437` 补取——于是源站开始限流你的那一刻请求速率恰好翻倍且绕过进程级限流器；等 2 秒后大概率还是 429，重试收益低而封禁代价高。别再改回 1）。改完重启 sidecar 生效，`sidecar.log` 首行会回显。
 - **限流必须进程级共享**：`build_http` 用模块级 `SharedRateLimiters`（自实现 `_HostBucket`，`threading.Lock` + `time.monotonic()` 预约时间片）。别改回每请求新建 `RateLimiters`——sidecar 每请求一个独立事件循环，N 个并发请求就是 N 套互不知情的限流器，对同站实际速率 N×rate，灌万级片库必被封。也不能直接共享 aiolimiter 实例：它的等待 Future 绑事件循环，跨循环会炸。
 - **路由按内容类型走 amane 原生推断**：`content_type_for_code` 用 `infer_content_type`（FC2 前缀先兜一道），六类各走自己的默认路由；单站爬虫对不属于自己的前缀是零网络短路，所以 13 站的 uncensored 路由实际只发 4-6 个请求。`infer_content_type` 对认不出的形态一律兜底 WESTERN（欧美路由没有 dmm），故只在番号带 `YY.MM.DD` 日期尾时才认 WESTERN，否则退回 CENSORED——一个错字不该把最好的源丢掉。
 - **`aggregate` 必须传 `deferred_sites`**：声明 `SourceTrait.NEEDS_PARTIAL` 的来源（目前是 official）要排第二段才拿得到 `partial_result.studio`；不传就只能靠番号前缀命中，按厂牌别名解析官网域名那条路永久失效。
@@ -71,7 +73,7 @@ cd MovieLibrary
 - thumb 输出：宽固定 368；内容等比高不足 536 时画布补足 368x536、垂直居中、上下填白（防卡片 object-fit cover 错误放大，FC2 横版封面场景）。
 - x=窗口左缘占比，w=窗口宽占比，x 默认 1-w（右对齐）。
 - cover_crop 规则序列化**必须带 CamelCase**（`PropertyNamingPolicy = JsonNamingPolicy.CamelCase`），LoadCropRules 按小写属性名解析。
-- 图片缓存：`/posters` 带 `Cache-Control: public, max-age=31536000, immutable`（文件名带落盘时间戳即版本），embedded 前端资源带 `no-cache` 回 304。前端 `tsrc(u)` 只在 `thumbVer>0` 时加 `?v=`，`thumbVer` 存 localStorage（`mlThumbVer`），仅全局 `cover-crop/regen` 会 bump；单片裁切重生成走 `ReserveThumbName` 换新文件名（标准名只用一次，之后 `_rN` 递增，不复用已缓存过的旧名）并回写 `movies.thumb`。
+- 图片缓存：`/posters` 带 `Cache-Control: public, max-age=31536000, immutable`（文件名带落盘时间戳即版本），embedded 前端资源带 `no-cache` 回 304。前端 `tsrc(u)` 只在 `thumbVer>0` 时加 `?v=`，`thumbVer` 存 localStorage（`mlThumbVer`），仅全局 `cover-crop/regen` 会 bump；**单片裁切与全局 regen 都必须走 `ReserveThumbName` 换新文件名**（标准名只用一次，之后 `_rN` 递增，不复用已缓存过的旧名）并回写 `movies.thumb`。全局 regen 原先是 `dest = 现有 thumb 路径` 原地覆盖，配 immutable 缓存头等于白做（浏览器永不刷新）、并发读还会拿到半截 JPEG，2026-12-15 已改成与单片同一套机制。
 - 卡片容器 aspect 368/536；详情页大 cover 盒 aspect 800/539 + img height:100%。
 - **大 cover 必须是未裁切原图**：Amane 元数据用词反直觉——`thumb_url`/`thumb_urls` 是全幅封套（约 800x538），`poster_url`/`poster_urls` 才是右侧正面裁切图。`AmaneCoverCandidates` 按 thumb 优先排候选，`PickCoverBytesAsync` 逐个下载取第一张横版（最多 6 次，横竖阈值同 `MakeThumbnail`），竖版只兜底。存进来的若是裁切图，裁切启发式永不触发，详情页大 cover 就等于小 cover。
 - **片库删除 = 直接删除**：`HardDeleteMovie` 删 `movies` 行 + 清 `movie_tags`/`attachments` + 整目录删 `posters/{id}`，无回收站、无撤销（2026-12-09 起，旧的软删除与 `recycle/` 那套已移除）。`deleted_at` 列与各读出口的过滤保留，但不再写入。

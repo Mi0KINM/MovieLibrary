@@ -90,6 +90,9 @@ const app = createApp({
       filters: { q: '', tags: [], series: '', cast: '', label: '', minRate: 0, year: '', sort: 'added' },
       section: 'library',
       facetTab: 'tags',
+      // 分类页/选择器长列表分批显示：万级库下标签约 3000、系列约 2000、发行商约 1500，
+      // 一次性渲染会造出上万个 DOM 节点（每个 chip 还带 transition），首帧布局卡数秒
+      facetLimit: 80, facetExpanded: {},
       actorTab: 'active', actorPage: 1, actorPageSize: 30, avatarLoading: false, actorDetail: null, actorInfoEdit: null, actorReturn: null,
       aliasOpen: false, aliasHidden: 0, reviewOpen: false, reviewLong: false,
       actorScrape: { busy: false, msg: '', candidates: [], showCandidates: false }, actorAvatarUploading: false,
@@ -423,7 +426,9 @@ const app = createApp({
     }
   },
   watch: {
-    detail(v) { if (!v) this.lightbox.open = false; }
+    // 关闭详情抽屉时一并停掉重刮削轮询：原先只关灯箱，2 秒轮询会一直跑到任务终态，
+    // 与 jobsTimer 叠加成对同一接口的双份轮询
+    detail(v) { if (!v) { this.lightbox.open = false; this.stopDetailScrape(); } }
   },
   mounted() {
     this.loadMeta();
@@ -441,6 +446,9 @@ const app = createApp({
     clearInterval(this.jobsTimer);
     clearTimeout(this.metaFlushTimer);
     clearInterval(this.impTimer);
+    clearInterval(this.detailScrapeTimer);
+    clearTimeout(this.toastTimer);
+    clearTimeout(this.searchTimer);
   },
   methods: {
     onKey(e) {
@@ -1156,16 +1164,39 @@ const app = createApp({
       e.dataTransfer.setData('text/plain', JSON.stringify({ kind: 'comp', names }));
       e.dataTransfer.effectAllowed = 'copyMove';
     },
+    // 长列表分批显示：未展开时只取前 facetLimit 条，展开后返回全量。
+    // force 用于「用户已在搜索」的场景——搜索结果本就是用户要找的，不再截断
+    facetSlice(list, key, force) {
+      if (force || this.facetExpanded[key]) return list;
+      return list.length > this.facetLimit ? list.slice(0, this.facetLimit) : list;
+    },
+    facetHidden(key, list, force) {
+      if (force || this.facetExpanded[key]) return 0;
+      return list.length > this.facetLimit ? list.length - this.facetLimit : 0;
+    },
+    toggleFacet(key) { this.facetExpanded[key] = !this.facetExpanded[key]; },
     compLeaves(name) {
       const comps = this.meta.composites || [];
+      // 本方法绑在分类页每个复合标签 chip 的 :title 上，渲染路径里被反复调用；
+      // 原实现每次都用 comps.find 线性扫描 + 递归，复合标签多时是 O(C^2)。
+      // 这里按 meta 对象身份做索引与结果缓存（meta 整体替换时才失效），
+      // 缓存挂在实例上而非 data，避免被 Vue 响应式代理。
+      if (this._compSrc !== this.meta) {
+        this._compSrc = this.meta;
+        this._compIdx = new Map(comps.map(c => [c.name, c]));
+        this._compCache = new Map();
+      }
+      const hit = this._compCache.get(name);
+      if (hit) return hit;
       const seen = new Set(), out = [];
       const walk = (n, path) => {
         if (path.has(n)) return;
-        const c = comps.find(x => x.name === n);
+        const c = this._compIdx.get(n);
         if (c) { path.add(n); c.members.forEach(m => walk(m, path)); path.delete(n); }
         else if (!seen.has(n)) { seen.add(n); out.push(n); }
       };
       walk(name, new Set());
+      this._compCache.set(name, out);
       return out;
     },
     async commitCompRename(src) {
