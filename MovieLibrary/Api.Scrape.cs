@@ -310,10 +310,34 @@ public static partial class Api
     // 失败列「全部恢复」：与单条 retry 同一套字段重置，fail 与 cancelled 一起回队列；
     // error_kind='not_found'（番号在各站确实查无）不重试，避免每天重刮一批注定落空的死号；
     // 'route_disabled'（该类型路由被清空）是配置问题，重排无意义，恢复路由后由用户手动重刮
-    internal static int RequeueFailedJobs(SqliteConnection conn)
+    // 死号复查窗口（天）：settings dead_retry_days，默认 7，0 = 永不复查（旧行为）。
+    // 存在意义：sidecar 已能把"搜索未命中"(not_found) 与"命中页面解析为空"(parse_error) 拆开，
+    // 但 amane 有 6 个爬虫覆写了 fetch（caribbeancom/d2pass/h4610/heyzo/r18dev/theporndb），
+    // 它们把 404 与解析失败一律收敛成 return None，这一支上真死号与站点改版仍然同形。
+    // 给死号加按天数的复查窗口，避免一次源站改版造成的误判被永久固化。
+    internal static int DeadRetryDays(SqliteConnection conn)
     {
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE scrape_jobs SET status='queued', covers=0, stills=0, message='', error_kind='', finished_at='' WHERE status IN('fail','cancelled') AND error_kind NOT IN('not_found','route_disabled')";
+        cmd.CommandText = "SELECT value FROM settings WHERE key='dead_retry_days'";
+        var v = cmd.ExecuteScalar();
+        if (v is null || v is DBNull) return 7;
+        return int.TryParse(v.ToString(), out var d) && d >= 0 ? d : 7;
+    }
+
+    internal static int RequeueFailedJobs(SqliteConnection conn)
+    {
+        var days = DeadRetryDays(conn);
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = days > 0
+            ? """
+              UPDATE scrape_jobs SET status='queued', covers=0, stills=0, message='', error_kind='', finished_at=''
+              WHERE status IN('fail','cancelled') AND (
+                    error_kind NOT IN('not_found','route_disabled')
+                 OR (error_kind='not_found' AND finished_at<>''
+                     AND datetime(finished_at) <= datetime('now','localtime','-'||$days||' days')))
+              """
+            : "UPDATE scrape_jobs SET status='queued', covers=0, stills=0, message='', error_kind='', finished_at='' WHERE status IN('fail','cancelled') AND error_kind NOT IN('not_found','route_disabled')";
+        if (days > 0) cmd.Parameters.AddWithValue("$days", days);
         return cmd.ExecuteNonQuery();
     }
 

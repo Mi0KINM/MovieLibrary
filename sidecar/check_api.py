@@ -302,6 +302,61 @@ def main() -> int:
                 return tomllib.load(fh)["project"]["version"]
         return "unknown(见 amane-lock.json)"
 
+    def _reason_split():
+        """TimedCrawler 的死号/改版拆分依赖 amane 基类模板: Crawler.fetch 是协程且
+        _search/_scrape 仍为抽象方法。基类若改了形态, _can_split 会静默退化成旧行为
+        (两种 None 都记 no_usable_metadata), 真死号与站点改版重新同形 —— 那会让
+        ClassifyErrorKind 把改版受害者判成死号并被"全部恢复"永久跳过。"""
+        import asyncio
+
+        from amane.crawlers.base import Crawler
+        from amane.net.errors import FailureReason
+
+        if not inspect.iscoroutinefunction(Crawler.fetch):
+            raise AssertionError("Crawler.fetch 不再是协程, 拆分前提失效")
+        missing = {"_search", "_scrape"} - set(Crawler.__abstractmethods__)
+        if missing:
+            raise AssertionError(f"基类模板缺抽象方法: {sorted(missing)}")
+
+        import scrape_core as sc
+
+        class _Stub(Crawler):
+            @classmethod
+            def profile(cls):
+                return None
+
+            def __init__(self, url):
+                self.url = url
+
+            async def _search(self, query, options=None):
+                return self.url
+
+            async def _scrape(self, url, options=None):
+                return None
+
+        class _Overrider(_Stub):
+            async def fetch(self, query, options=None):
+                return None
+
+        def reason_of(inner):
+            rep = {}
+            tc = sc.TimedCrawler("c", inner, rep, 0, timeout=5.0)
+            asyncio.run(tc.fetch("ABP-000"))
+            return rep["c"]["reason"]
+
+        if not sc.TimedCrawler("c", _Stub(None), {}, 0)._can_split():
+            raise AssertionError("_can_split 对基类模板爬虫返回 False")
+        if sc.TimedCrawler("c", _Overrider(None), {}, 0)._can_split():
+            raise AssertionError("_can_split 误判覆写 fetch 的爬虫")
+        got = reason_of(_Stub(None))
+        if got != FailureReason.NOT_FOUND.value:
+            raise AssertionError(f"搜索未命中应记 not_found, 实得 {got}")
+        got = reason_of(_Stub("http://x/1"))
+        if got != FailureReason.PARSE_ERROR.value:
+            raise AssertionError(f"命中页面解析为空应记 parse_error, 实得 {got}")
+        return "not_found/parse_error 拆分生效, 覆写爬虫回退 no_usable_metadata"
+
+    check("TimedCrawler 死号/改版拆分", _reason_split)
     check("amane 版本", _version, soft=True)
 
     hard_fail = [c for c in HARD if not c["ok"]]

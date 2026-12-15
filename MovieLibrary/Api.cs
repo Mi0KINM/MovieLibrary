@@ -1110,51 +1110,15 @@ public static partial class Api
             return Results.Ok(new { rules });
         });
 
+        // 全局重生成改为后台任务：万级库下要串行重算约 14000 张缩略图（每张解码原图 + 编码
+        // JPEG），同步做会让这一个请求阻塞数分钟。POST 立即返回 total，进度走 status 轮询。
         app.MapPost("/api/cover-crop/regen", () =>
         {
-            var rows = new List<(int id, string code, string poster, string thumb, double? cx, double? cw)>();
-            using var conn = db.Open();
-            using (var cmd = conn.CreateCommand())
-            {
-                cmd.CommandText = "SELECT id,code,poster,thumb,crop_x,crop_w FROM movies WHERE deleted_at IS NULL AND poster<>'' AND thumb<>''";
-                using var r = cmd.ExecuteReader();
-                while (r.Read()) rows.Add((r.GetInt32(0), r.GetString(1), r.GetString(2), r.GetString(3),
-                    r.IsDBNull(4) ? null : r.GetDouble(4), r.IsDBNull(5) ? null : r.GetDouble(5)));
-            }
-            var count = 0;
-            foreach (var (id, code, poster, thumb, cx, cw) in rows)
-            {
-                var src = PosterPathFromUrl(poster);
-                var old = PosterPathFromUrl(thumb);
-                if (src is null || old is null || !File.Exists(src)) continue;
-                if (string.Equals(Path.GetFullPath(src), Path.GetFullPath(old), StringComparison.OrdinalIgnoreCase)) continue;
-                var dir = Path.GetDirectoryName(old);
-                if (dir is null) continue;
-                var ec = EffectiveCrop(cx, cw, db, code);
-                // 与单片裁切同一套机制：/posters 带 immutable 长缓存，原地覆盖同名 thumb 浏览器
-                // 永远不会刷新（全局重生成等于白做），并发读还会拿到半截 JPEG。
-                // 一律换新文件名、回写 movies.thumb、再删旧 thumb。
-                var newName = ReserveThumbName(dir, Path.GetFileName(old));
-                try
-                {
-                    MakeThumbnail(src, Path.Combine(dir, newName), ec?.X, ec?.W);
-                    using (var upd = conn.CreateCommand())
-                    {
-                        upd.CommandText = "UPDATE movies SET thumb=$t WHERE id=$id";
-                        upd.Parameters.AddWithValue("$t", $"/posters/{id}/{newName}");
-                        upd.Parameters.AddWithValue("$id", id);
-                        upd.ExecuteNonQuery();
-                    }
-                    var oldName = Path.GetFileName(old);
-                    if (!oldName.Equals(newName, StringComparison.OrdinalIgnoreCase)
-                        && oldName.StartsWith("thumb_", StringComparison.OrdinalIgnoreCase))
-                    { try { File.Delete(old); } catch { } }
-                    count++;
-                }
-                catch { }
-            }
-            return Results.Ok(new { ok = true, count });
+            var (started, total) = StartRegenThumbs(db);
+            return Results.Ok(new { ok = true, started, running = true, total });
         });
+
+        app.MapGet("/api/cover-crop/regen/status", () => Results.Ok(RegenStatus));
 
         app.MapPost("/api/movies/{id:int}/crop", (int id, MovieCropInput input) =>
         {

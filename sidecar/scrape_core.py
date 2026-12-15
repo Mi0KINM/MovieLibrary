@@ -34,6 +34,7 @@ sys.path.insert(0, str(HERE / "amane" / "src"))
 from amane.aggregate.engine import aggregate, compile_priority  # noqa: E402
 from amane.config.manager import _DEFAULT_CONTENT_ROUTES  # noqa: E402
 from amane.crawlers.actor import actor_registry  # noqa: E402
+from amane.crawlers.base import Crawler  # noqa: E402
 from amane.crawlers.factory import CrawlerFactory  # noqa: E402
 from amane.crawlers.http import HttpClient  # noqa: E402
 from amane.crawlers.models import SearchQuery  # noqa: E402
@@ -178,10 +179,43 @@ class TimedCrawler:
         self.report[self.name] = {"site": self.name, "route_index": self.route_index,
                                   "status": status, "ms": ms, "reason": reason, "err": err}
 
+    # amane 的 Crawler.fetch 把"搜索未命中"和"搜到页面但解析不出"一律收敛成 return None,
+    # 而多数爬虫还把 404 的 RequestError(reason=NOT_FOUND) 自己吞成 None(caribbeancom:84 等),
+    # 于是 per_site 只剩 no_usable_metadata 一种形态: 实测不存在的 ABP-000 在 dmm/javdb/
+    # caribbeancom 三站全是 empty/no_usable_metadata, 而 reason=not_found 根本不产出 ——
+    # 真死号与站点改版(schema 变更导致解析为空)在 reason 上完全同形。C# 侧 ClassifyErrorKind
+    # 据此判死号, "全部恢复"又永久跳过死号, 结果是一次源站改版就能让整批番号静默缺失且不再重试。
+    # 走基类模板的爬虫可以自己把这两步拆开(27/33 个站点如此): _search 未命中 = 真查无此号
+    # (not_found, 判死号合理), 搜到 URL 而 _scrape 返回 None = 命中页面却解析不出(parse_error,
+    # 属可重试的改版信号)。覆写了 fetch 的 6 个爬虫(caribbeancom/d2pass/h4610/heyzo/r18dev/
+    # theporndb)语义自定义, 绕过 fetch 直调私有方法可能漏掉它们的前置处理, 故保持原样。
+    def _can_split(self) -> bool:
+        return (type(self.inner).fetch is Crawler.fetch
+                and callable(getattr(self.inner, "_search", None))
+                and callable(getattr(self.inner, "_scrape", None)))
+
+    async def _fetch_split(self, query, options=None):
+        """按基类 fetch 的同一步骤自行推进, 但把两种 None 区分开. 返回 (结果, reason, err)."""
+        url = await self.inner._search(query, options)
+        if not url:
+            return None, FailureReason.NOT_FOUND.value, None
+        meta = await self.inner._scrape(url, options)
+        if meta is None:
+            return None, FailureReason.PARSE_ERROR.value, f"命中页面但未解析出元数据: {str(url)[:200]}"
+        return meta, None, None
+
     async def fetch(self, query, options=None):
         t0 = time.perf_counter()
+        split = self._can_split()
         try:
-            r = await asyncio.wait_for(self.inner.fetch(query, options), self.timeout)
+            if split:
+                r, reason, err = await asyncio.wait_for(self._fetch_split(query, options), self.timeout)
+                status = "ok" if r is not None else "empty"
+            else:
+                r = await asyncio.wait_for(self.inner.fetch(query, options), self.timeout)
+                status = "ok" if r is not None else "empty"
+                reason = None if r is not None else FailureReason.NO_USABLE_METADATA.value
+                err = None
         except TimeoutError:
             self._record("error", round((time.perf_counter() - t0) * 1000),
                          FailureReason.TIMEOUT.value, f"单站超过 {self.timeout:.0f}s 未返回, 已放弃")
@@ -190,11 +224,7 @@ class TimedCrawler:
             self._record("error", round((time.perf_counter() - t0) * 1000),
                          _reason_of(exc), f"{type(exc).__name__}: {str(exc)[:200]}")
             return None
-        ms = round((time.perf_counter() - t0) * 1000)
-        if r is None:
-            self._record("empty", ms, FailureReason.NO_USABLE_METADATA.value, None)
-        else:
-            self._record("ok", ms, None, None)
+        self._record(status, round((time.perf_counter() - t0) * 1000), reason, err)
         return r
 
 

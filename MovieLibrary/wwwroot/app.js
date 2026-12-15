@@ -1693,17 +1693,31 @@ const app = createApp({
       this.cropCfg.msg = '';
       try {
         await api('/api/cover-crop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rules }) });
-        const rg = await api('/api/cover-crop/regen', { method: 'POST' }, 600000);
+        const n = await this.regenThumbs((d, t) => { this.cropCfg.msg = `小 cover 重生成中 ${d}/${t}`; });
         this.cropCfg.rules = Object.entries(rules).map(([prefix, s]) => ({ prefix, w: s.w, x: s.x })).sort((a, b) => a.prefix.localeCompare(b.prefix));
-        this.thumbVer = Date.now(); saveThumbVer(this.thumbVer);
         this.cropCfg.ok = true;
-        this.cropCfg.msg = `已保存，重新生成 ${rg.count} 张小 cover`;
+        this.cropCfg.msg = `已保存，重新生成 ${n} 张小 cover`;
       } catch (e) {
         this.cropCfg.ok = false;
         this.cropCfg.msg = e.message;
       } finally {
         this.cropCfg.busy = false;
       }
+    },
+    // 全局重生成已改后台任务：POST 立即返回 total，轮询 status 直到跑完，返回实际重生成张数。
+    // 万级库下同步等要数分钟，把前端超时放到 600s 只是把阻塞转嫁给用户。
+    async regenThumbs(onProgress) {
+      const r = await api('/api/cover-crop/regen', { method: 'POST' });
+      let s = r.started ? { running: true, total: r.total, done: 0, lastCount: 0 }
+        : await api('/api/cover-crop/regen/status');
+      if (onProgress) onProgress(s.done || 0, s.total || 0);
+      while (s.running) {
+        await new Promise(res => setTimeout(res, 1000));
+        s = await api('/api/cover-crop/regen/status');
+        if (onProgress) onProgress(s.done || 0, s.total || 0);
+      }
+      this.thumbVer = Date.now(); saveThumbVer(this.thumbVer);
+      return s.lastCount || 0;
     },
     guessPrefix(code) {
       const c = (code || '').trim().toUpperCase();
@@ -1858,11 +1872,10 @@ const app = createApp({
           const cur = (await api('/api/cover-crop')).rules || {};
           cur[ed.prefix] = { w, x };
           await api('/api/cover-crop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rules: cur }) });
-          const rg = await api('/api/cover-crop/regen', { method: 'POST' }, 600000);
-          this.thumbVer = Date.now(); saveThumbVer(this.thumbVer);
+          const n = await this.regenThumbs((d, t) => { ed.msg = `小 cover 重生成中 ${d}/${t}`; });
           this.cropCfg.rules = Object.entries(cur).map(([prefix, s]) => ({ prefix, w: s.w, x: s.x })).sort((a, b) => a.prefix.localeCompare(b.prefix));
           ed.ok = true;
-          ed.msg = `已保存前缀规则，重新生成 ${rg.count} 张小 cover`;
+          ed.msg = `已保存前缀规则，重新生成 ${n} 张小 cover`;
         }
         setTimeout(() => { this.cropEd.open = false; }, 700);
       } catch (e) {

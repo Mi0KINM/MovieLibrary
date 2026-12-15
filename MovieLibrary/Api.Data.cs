@@ -439,6 +439,96 @@ public static partial class Api
 
     // 图片带一年强缓存，裁切重生成必须落在浏览器从未见过的文件名上：
     // 标准名只用一次，之后 _rN 单调递增，不复用可能已被缓存的旧名。
+    // ===== 全局重生成小 cover：后台任务 + 进度上报 =====
+    // 万级库下要串行重算约 14000 张缩略图，同步做会让 POST /api/cover-crop/regen 阻塞数分钟
+    // （前端把超时放到 600s 也只是把阻塞转嫁给用户）。改为后台任务：POST 立即返回 total，
+    // 进度由 GET /api/cover-crop/regen/status 轮询；重复 POST 不会叠加第二个任务。
+    private static int _regenRunning, _regenTotal, _regenDone, _regenFailed, _regenLastCount;
+    private static string _regenStartedAt = "", _regenFinishedAt = "";
+
+    internal static object RegenStatus => new
+    {
+        running = System.Threading.Volatile.Read(ref _regenRunning) == 1,
+        total = _regenTotal,
+        done = _regenDone,
+        failed = _regenFailed,
+        lastCount = _regenLastCount,
+        startedAt = _regenStartedAt,
+        finishedAt = _regenFinishedAt,
+    };
+
+    internal static (bool started, int total) StartRegenThumbs(Db db)
+    {
+        var rows = new List<(int id, string code, string poster, string thumb, double? cx, double? cw)>();
+        using (var conn = db.Open())
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT id,code,poster,thumb,crop_x,crop_w FROM movies WHERE deleted_at IS NULL AND poster<>'' AND thumb<>''";
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) rows.Add((r.GetInt32(0), r.GetString(1), r.GetString(2), r.GetString(3),
+                r.IsDBNull(4) ? null : r.GetDouble(4), r.IsDBNull(5) ? null : r.GetDouble(5)));
+        }
+        if (System.Threading.Interlocked.CompareExchange(ref _regenRunning, 1, 0) != 0)
+            return (false, System.Threading.Volatile.Read(ref _regenTotal));
+        _regenTotal = rows.Count;
+        _regenDone = 0;
+        _regenFailed = 0;
+        _regenStartedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+        _regenFinishedAt = "";
+        _ = System.Threading.Tasks.Task.Run(() =>
+        {
+            var count = 0;
+            try
+            {
+                // 自带连接：请求作用域的那个在 POST 返回后就没了
+                using var conn = db.Open();
+                foreach (var (id, code, poster, thumb, cx, cw) in rows)
+                {
+                    System.Threading.Interlocked.Increment(ref _regenDone);
+                    var src = PosterPathFromUrl(poster);
+                    var old = PosterPathFromUrl(thumb);
+                    if (src is null || old is null || !File.Exists(src)) continue;
+                    if (string.Equals(Path.GetFullPath(src), Path.GetFullPath(old), StringComparison.OrdinalIgnoreCase)) continue;
+                    var dir = Path.GetDirectoryName(old);
+                    if (dir is null) continue;
+                    var ec = EffectiveCrop(cx, cw, db, code);
+                    // 与单片裁切同一套机制：/posters 带 immutable 长缓存，原地覆盖同名 thumb
+                    // 浏览器永远不会刷新（全局重生成等于白做），并发读还会拿到半截 JPEG。
+                    // 一律换新文件名、回写 movies.thumb、再删旧 thumb。
+                    var newName = ReserveThumbName(dir, Path.GetFileName(old));
+                    try
+                    {
+                        MakeThumbnail(src, Path.Combine(dir, newName), ec?.X, ec?.W);
+                        using (var upd = conn.CreateCommand())
+                        {
+                            upd.CommandText = "UPDATE movies SET thumb=$t WHERE id=$id";
+                            upd.Parameters.AddWithValue("$t", $"/posters/{id}/{newName}");
+                            upd.Parameters.AddWithValue("$id", id);
+                            upd.ExecuteNonQuery();
+                        }
+                        var oldName = Path.GetFileName(old);
+                        if (!oldName.Equals(newName, StringComparison.OrdinalIgnoreCase)
+                            && oldName.StartsWith("thumb_", StringComparison.OrdinalIgnoreCase))
+                        { try { File.Delete(old); } catch { } }
+                        count++;
+                    }
+                    catch { System.Threading.Interlocked.Increment(ref _regenFailed); }
+                    // 每 32 张让出一次：后台任务不该把磁盘与 CPU 占满，前端还要正常刷页面
+                    if ((_regenDone & 31) == 0) System.Threading.Thread.Sleep(1);
+                }
+            }
+            catch (Exception ex) { Log.Error("全局重生成缩略图失败", ex); }
+            finally
+            {
+                _regenLastCount = count;
+                _regenFinishedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                System.Threading.Interlocked.Exchange(ref _regenRunning, 0);
+                Log.Info($"全局重生成小 cover 完成：{count} 张（失败 {_regenFailed}，共 {_regenTotal}）");
+            }
+        });
+        return (true, rows.Count);
+    }
+
     internal static string ReserveThumbName(string dir, string currentThumbFileName)
     {
         var stem = Path.GetFileNameWithoutExtension(currentThumbFileName);
