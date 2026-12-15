@@ -1693,6 +1693,8 @@ const app = createApp({
       this.cropCfg.msg = '';
       try {
         await api('/api/cover-crop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rules }) });
+        // 进度文案要走中性/成功配色：cropCfg.ok 可能是上一次失败留下的 false
+        this.cropCfg.ok = true;
         const n = await this.regenThumbs((d, t) => { this.cropCfg.msg = `小 cover 重生成中 ${d}/${t}`; });
         this.cropCfg.rules = Object.entries(rules).map(([prefix, s]) => ({ prefix, w: s.w, x: s.x })).sort((a, b) => a.prefix.localeCompare(b.prefix));
         this.cropCfg.ok = true;
@@ -1872,6 +1874,7 @@ const app = createApp({
           const cur = (await api('/api/cover-crop')).rules || {};
           cur[ed.prefix] = { w, x };
           await api('/api/cover-crop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rules: cur }) });
+          ed.ok = true;
           const n = await this.regenThumbs((d, t) => { ed.msg = `小 cover 重生成中 ${d}/${t}`; });
           this.cropCfg.rules = Object.entries(cur).map(([prefix, s]) => ({ prefix, w: s.w, x: s.x })).sort((a, b) => a.prefix.localeCompare(b.prefix));
           ed.ok = true;
