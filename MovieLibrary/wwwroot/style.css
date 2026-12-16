@@ -1153,3 +1153,13 @@ input, select, textarea { font-family: inherit; }
 /* 影片字段锁：编辑弹窗内一排胶囊，点一下即存，不占每个字段的行 */
 .lock-hint { margin-left: 6px; font-size: 11px; font-weight: 400; color: var(--faint); }
 .lockchips { padding: 2px 0; }
+
+/* 高级筛选（区间 + 维护型）：单入口弹窗，避免筛选栏再堆四个下拉 */
+.adv-modal { width: min(520px, 92vw); }
+.adv-grid { display: flex; flex-direction: column; gap: 12px; margin: 14px 0 4px; }
+.adv-row { display: flex; align-items: center; gap: 8px; }
+.adv-row > span { width: 76px; flex: none; color: var(--muted, #8b93a7); font-size: 13px; }
+.adv-row i { font-style: normal; color: var(--muted, #8b93a7); }
+.adv-num { width: 96px; flex: none; }
+.adv-check { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
+.adv-badge { display: inline-block; min-width: 16px; margin-left: 6px; padding: 0 4px; border-radius: 8px; background: var(--accent, #e0a63c); color: var(--accent-ink, #201605); font-size: 11px; font-weight: 700; font-style: normal; line-height: 16px; text-align: center; }

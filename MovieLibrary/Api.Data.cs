@@ -272,7 +272,14 @@ public static partial class Api
         }
     }
 
-    private static (string WhereSql, List<SqliteParameter> Pars) BuildMovieFilter(SqliteConnection conn, string? q, string?[] tag, string? series, string? cast, string? label, double? minRate, int? year, string? company = null)
+    // 区间参数全空时返回 null，让 BuildMovieFilter 不必为「没配任何区间」的常见请求多走一层判断
+    internal static MovieRanges? RangesOf(double? maxRate, int? yearFrom, int? yearTo, int? minDur, int? maxDur, bool? noPoster, bool? noMeta)
+    {
+        var r = new MovieRanges(maxRate, yearFrom, yearTo, minDur, maxDur, noPoster ?? false, noMeta ?? false);
+        return r is { MaxRate: null, YearFrom: null, YearTo: null, MinDur: null, MaxDur: null, NoPoster: false, NoMeta: false } ? null : r;
+    }
+
+    private static (string WhereSql, List<SqliteParameter> Pars) BuildMovieFilter(SqliteConnection conn, string? q, string?[] tag, string? series, string? cast, string? label, double? minRate, string? company = null, MovieRanges? ranges = null)
     {
         var where = new List<string> { "m.deleted_at IS NULL" };
         var pars = new List<SqliteParameter>();
@@ -304,8 +311,25 @@ public static partial class Api
             Add("m.company = $company", "$company", company);
         if (minRate is > 0)
             Add("m.rating >= $minRate", "$minRate", minRate.Value);
-        if (year.HasValue)
-            Add("m.year = $year", "$year", year.Value);
+        if (ranges is { } rg)
+        {
+            if (rg.MaxRate is > 0)
+                Add("m.rating <= $maxRate", "$maxRate", rg.MaxRate.Value);
+            // 年份/时长都是区间：万级库下「全部年份」的单值下拉要滚几千项，区间才用得动
+            if (rg.YearFrom is > 0)
+                Add("m.year >= $yearFrom", "$yearFrom", rg.YearFrom.Value);
+            if (rg.YearTo is > 0)
+                Add("m.year <= $yearTo", "$yearTo", rg.YearTo.Value);
+            if (rg.MinDur is > 0)
+                Add("m.duration >= $minDur", "$minDur", rg.MinDur.Value);
+            if (rg.MaxDur is > 0)
+                Add("m.duration <= $maxDur", "$maxDur", rg.MaxDur.Value);
+            // 维护型筛选：日常扩库最需要的是「哪些还没刮全」，找出来才能批量补刮
+            if (rg.NoPoster)
+                where.Add("m.poster = ''");
+            if (rg.NoMeta)
+                where.Add("(m.duration = 0 OR m.release_date = '')");
+        }
         return (where.Count > 0 ? "WHERE " + string.Join(" AND ", where) : "", pars);
     }
 

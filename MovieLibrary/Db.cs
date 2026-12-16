@@ -169,6 +169,9 @@ public sealed class Db
             CREATE INDEX IF NOT EXISTS idx_movies_company ON movies(company) WHERE deleted_at IS NULL;
             CREATE INDEX IF NOT EXISTS idx_movies_series ON movies(series) WHERE deleted_at IS NULL;
             CREATE INDEX IF NOT EXISTS idx_movies_label ON movies(label) WHERE deleted_at IS NULL;
+            -- 「最近添加」排序走 created_at 而不是 id：InsertMovie 支持显式 id（导入/合并/误删恢复都会用），
+            -- 此时 id 顺序不等于添加顺序。谓词与列表查询的 deleted_at IS NULL 一致才会被优化器选中。
+            CREATE INDEX IF NOT EXISTS idx_movies_created_at ON movies(created_at) WHERE deleted_at IS NULL;
             """;
         cmd.ExecuteNonQuery();
         using var jobReset = conn.CreateCommand();
@@ -470,6 +473,9 @@ public record MovieDto(int Id, string Title, int? Year, string Director, string 
 public record MovieLocksInput(string?[]? Fields);
 
 public record MovieRestoreInput(string? Dir, int[]? Ids);
+
+// 列表筛选的区间与维护型条件；各项为 null/false 时等价于不加条件
+public record MovieRanges(double? MaxRate, int? YearFrom, int? YearTo, int? MinDur, int? MaxDur, bool NoPoster, bool NoMeta);
 
 public record TagRenameInput(string Source, string Target);
 

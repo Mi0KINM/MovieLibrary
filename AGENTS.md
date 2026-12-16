@@ -37,6 +37,11 @@
 - **批次报告**（刮削页 `.sj-report`）：时间窗 `?days=` + 摘要 + 按站表。按站数据解析自 `movies.scrape_report.perSite`，`status=='unregistered'` 的站**不计入分母**（根本没查过，算进去稀释命中率）。按需拉取，不跟 `/api/scrape/jobs` 的 2 秒轮询一起跑。
 - 封面落盘（base64 解码 + 缩略图，自带连接）与剧照下载（网络，内部并发 6）并行；但 `AddSamplesAsync` 必须留在原线程独占 conn——`SqliteConnection` 不是线程安全的，两个任务共用一个连接会炸。
 
+## 列表检索与 meta 分区（2026-12-17 起）
+- **`/api/meta` 已删除**，拆成 `/api/meta/tags`（tags/tagRules/seriesRules/deletedTags/tagGroups/tagGroupOrder/composites）、`/api/meta/facets`（years/series/seriesFacets/labelFacets/companyFacets/stats）、`/api/meta/actors`（actors）。三区各自缓存（`_metaTags/_metaFacets/_metaActors`，共用 `_metaVersion`，仍由写请求中间件 `BumpMeta` 统一推进，所以分区之间不会长期口径不一致）。拆的动机：整包里最贵的是 composites（每个复合标签一次 COUNT）与 actors（每人一次 `GfriendsIndex.Lookup` + 头像），而片库页不需要 actors、演员墙不需要 composites。前端 `loadMeta(parts)` 不传参 = 三区全拉（30+ 个既有调用点语义不变），`metaParts(section)` 给窄集合，`metaLoaded` 记录已拉过的区、切 section 时只补拉缺的（`flushMeta` 脏时仍整包重拉，故不会留下陈旧分区）；`KickAvatarBatchDebounced` 只在 actors 分区触发（旧整包连打开首页都会踢一次）。
+- **筛选/排序参数**：`/api/movies` 与 `/api/movies/ids` 的 `year` 单值换成 `yearFrom/yearTo`，新增 `maxRate/minDur/maxDur/noPoster/noMeta`，统一由 `Api.RangesOf(...)` 收成 `MovieRanges`（全空返回 null，一个条件都不追加）再传 `BuildMovieFilter`。`noPoster` = `poster=$$$$`，`noMeta` = `duration=0 OR release_date=$$$$`——日常扩库最需要的「哪些还没刮全」，找出来才能批量补刮。排序新增 `release/duration/random`；默认排序从 `id DESC` 改成 **`created_at DESC, id DESC`**：`InsertMovie` 支持显式 id（导入/合并/误删恢复都用），id 顺序不等于添加顺序。配套部分索引 `idx_movies_created_at ON movies(created_at) WHERE deleted_at IS NULL`（谓词必须与列表查询一致才会被优化器选中）。前端入口是筛选栏单个「筛选」按钮 + 弹窗（区间留空即不限制、改动即时生效），**这些条件同样必须在 `.active-filters` 出胶囊**（`advChips`/`clearAdv`），否则又是「列表被筛到 3 部却看不出被筛了」。
+- **刮削自动重试只认瞬时故障**：`ScheduleAutoRetry` 只登记 `timeout`/`rate_limited`；`not_found`/`route_disabled` 绝不自动重试（死号），`network`（含 ip_banned）与 `parse`（源站改版信号）留给人工。退避基准是 `finished_at` 而非登记时刻，`300·2^(n-1)` 秒，`auto_retry_max` 默认 2；计数存 settings `auto_retry_counts`（JSON dict，不加列），放行时把计数翻负防死循环。任一 `rate_limited` 失败会把全局冷却窗口顺延 10 分钟（`auto_retry_rl_until`），冷却内**所有**自动重排整批等待——限流是站点级状态，逐条立刻重排等于继续灌。驱动靠 `KickJobsRunner` 里挂在 paused 早退之后的 `AutoRetryDuePass`（30s 节流），所以暂停期间绝不重排。`SidecarLookupAsync` 的 metadata 调用加了 per-request 90s 链接 CTS 并把超时归类成 `timeout`（原先落 `network`，喂不进自动重试）；全局 `SidecarHttp.Timeout` 保留 200s 作硬顶，因为 `/api/compare` 自带 150s CTS，全局砍到 90s 会把它一刀切截断。
+
 ## 构建部署
 ```bash
 cd MovieLibrary

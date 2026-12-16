@@ -87,7 +87,9 @@ const app = createApp({
       movies: [], total: 0, page: 1, pageSize: 30, loading: false,
       batch: { on: false, sel: [], busy: false },
       meta: { tags: [], years: [], series: [], seriesFacets: [], labelFacets: [], companyFacets: [], actors: [], tagRules: [], seriesRules: [], deletedTags: [], tagGroups: {}, composites: [], stats: { total: 0, avg: 0, thisYear: 0 } },
-      filters: { q: '', tags: [], series: '', cast: '', label: '', company: '', minRate: 0, year: '', sort: 'added' },
+      // year 单值换成 yearFrom/yearTo 区间：万级库下「全部年份」下拉要滚几千项，区间才用得动
+      filters: { q: '', tags: [], series: '', cast: '', label: '', company: '', minRate: 0, maxRate: 0, yearFrom: '', yearTo: '', minDur: '', maxDur: '', noPoster: false, noMeta: false, sort: 'added' },
+      advPicker: false,
       section: 'library',
       facetTab: 'tags',
       companyTab: 'label',
@@ -99,6 +101,8 @@ const app = createApp({
       actorScrape: { busy: false, msg: '', candidates: [], showCandidates: false }, actorAvatarUploading: false,
       facetFocus: '',
       tagPicker: { open: false, q: '' },
+      // 已加载过的 meta 分区：切 section 时只补拉还没加载过的，脏了才整包重拉
+      metaLoaded: { tags: false, facets: false, actors: false },
       tagMgr: { tab: 'tags', sel: [], editValue: '', mergeTarget: '', addTag: '', adding: false, groupBulk: '', qRename: null, qMerge: [], qDelete: [], qGroup: [], busy: false },
       seriesMgr: { sel: [], qRename: null, qDelete: [], editValue: '', busy: false },
       deletedMgr: { sel: [] },
@@ -164,8 +168,22 @@ const app = createApp({
         : ('前缀 ' + ed.prefix + ' 全部影片');
     },
     hasFilter() {
-      return this.filters.q || this.filters.tags.length || this.filters.series || this.filters.cast || this.filters.label || this.filters.company || this.filters.minRate > 0 || this.filters.year;
+      return this.filters.q || this.filters.tags.length || this.filters.series || this.filters.cast || this.filters.label || this.filters.company || this.advCount > 0;
     },
+    // 区间/维护型筛选同样必须出胶囊：漏了会「列表被筛到 3 部却看不出被筛了、也无法一键清除」
+    advChips() {
+      const f = this.filters, out = [];
+      if (f.minRate > 0) out.push({ k: 'minRate', label: `评分 ≥ ${f.minRate}` });
+      if (f.maxRate > 0) out.push({ k: 'maxRate', label: `评分 ≤ ${f.maxRate}` });
+      if (f.yearFrom) out.push({ k: 'yearFrom', label: `年份 ≥ ${f.yearFrom}` });
+      if (f.yearTo) out.push({ k: 'yearTo', label: `年份 ≤ ${f.yearTo}` });
+      if (f.minDur) out.push({ k: 'minDur', label: `时长 ≥ ${f.minDur} 分` });
+      if (f.maxDur) out.push({ k: 'maxDur', label: `时长 ≤ ${f.maxDur} 分` });
+      if (f.noPoster) out.push({ k: 'noPoster', label: '无封面' });
+      if (f.noMeta) out.push({ k: 'noMeta', label: '缺元数据' });
+      return out;
+    },
+    advCount() { return this.advChips.length; },
     facetTitle() {
       if (this.section === 'companies') return this.companyTab === 'company' ? '制作商' : '发行商';
       return { actors: '演员', tags: '分类' }[this.section] || '';
@@ -443,7 +461,7 @@ const app = createApp({
     detail(v) { if (!v) { this.lightbox.open = false; this.stopDetailScrape(); } }
   },
   mounted() {
-    this.loadMeta();
+    this.loadMeta(this.metaParts(this.section));
     this.loadMovies(true);
     this.loadJobs();
     this.jobsTimer = setInterval(() => {
@@ -501,14 +519,34 @@ const app = createApp({
       for (let i = s.length - 1; i >= 0; i--) h = (h * 37 + s.charCodeAt(i)) % 360;
       return { background: `linear-gradient(150deg, hsl(${h},42%,34%), hsl(${(h + 40) % 360},48%,20%))` };
     },
-    async loadMeta() {
+    // 分区拉取 meta：不传 parts = 三区全拉（等价旧整包 /api/meta，30+ 个既有调用点行为不变）；
+    // 传了就只拉当前 section 要用的区——actors 是最大的一块（每人一次头像查询），composites 是最贵的一块
+    // （每个复合标签一次 COUNT），片库页不需要前者、演员墙不需要后者
+    async loadMeta(parts) {
       this.metaDirty = false;
       clearTimeout(this.metaFlushTimer);
       this.metaFlushTimer = null;
+      const want = parts && parts.length ? parts : ['tags', 'facets', 'actors'];
       try {
-        this.meta = await api('/api/meta');
+        const rs = await Promise.all(want.map(k => api('/api/meta/' + k)));
+        const merged = {};
+        rs.forEach(r => Object.assign(merged, r));
+        this.meta = { ...this.meta, ...merged };
+        want.forEach(k => { this.metaLoaded[k] = true; });
         this.groupOrder = (this.meta.tagGroupOrder || []).slice();
       } catch (e) { this.showToast(e.message); }
+    },
+    metaParts(s) {
+      if (s === 'actors') return ['actors'];
+      if (s === 'companies') return ['facets'];
+      if (s === 'scrape' || s === 'settings') return [];
+      return ['tags', 'facets'];
+    },
+    clearAdv(k) {
+      const f = this.filters;
+      const keys = k === 'all' ? ['minRate', 'maxRate', 'yearFrom', 'yearTo', 'minDur', 'maxDur', 'noPoster', 'noMeta'] : [k];
+      keys.forEach(key => { f[key] = (key === 'noPoster' || key === 'noMeta') ? false : (key === 'minRate' || key === 'maxRate' ? 0 : ''); });
+      this.reload();
     },
     buildQuery() {
       const p = new URLSearchParams();
@@ -519,7 +557,13 @@ const app = createApp({
       if (this.filters.label) p.set('label', this.filters.label);
       if (this.filters.company) p.set('company', this.filters.company);
       if (this.filters.minRate > 0) p.set('minRate', this.filters.minRate);
-      if (this.filters.year) p.set('year', this.filters.year);
+      if (this.filters.maxRate > 0) p.set('maxRate', this.filters.maxRate);
+      if (this.filters.yearFrom) p.set('yearFrom', this.filters.yearFrom);
+      if (this.filters.yearTo) p.set('yearTo', this.filters.yearTo);
+      if (this.filters.minDur) p.set('minDur', this.filters.minDur);
+      if (this.filters.maxDur) p.set('maxDur', this.filters.maxDur);
+      if (this.filters.noPoster) p.set('noPoster', 'true');
+      if (this.filters.noMeta) p.set('noMeta', 'true');
       p.set('sort', this.filters.sort);
       p.set('page', this.page);
       p.set('pageSize', this.pageSize);
@@ -718,7 +762,7 @@ const app = createApp({
       this.actorPage = 1;
       if (this.section === 'library') this.reload();
     },
-    setSection(s) { this.flushMeta(false); this.section = s; this.actorReturn = null; if (s === 'tags') this.facetTab = 'tags'; if (s === 'actors') { this.actorPage = 1; this.actorDetail = null; this.actorInfoEdit = null; } if (s === 'library') this.reload(); if (s === 'settings') this.loadSettings(); },
+    setSection(s) { this.flushMeta(false); this.section = s; this.actorReturn = null; const miss = this.metaParts(s).filter(k => !this.metaLoaded[k]); if (miss.length) this.loadMeta(miss); if (s === 'tags') this.facetTab = 'tags'; if (s === 'actors') { this.actorPage = 1; this.actorDetail = null; this.actorInfoEdit = null; } if (s === 'library') this.reload(); if (s === 'settings') this.loadSettings(); },
     gotoSettings(tab) { this.settingsTab = tab || 'scrape'; this.closeModal(); this.setSection('settings'); this.enterSettingsTab(); },
     setSettingsTab(tab) { this.settingsTab = tab; this.scrapeCfg.msg = ''; this.cropCfg.msg = ''; this.net.err = ''; this.routesCfg.err = ''; this.routesCfg.ok = ''; this.siteCfg.err = ''; this.siteCfg.ok = ''; this.enterSettingsTab(); },
     enterSettingsTab() {
@@ -1342,7 +1386,7 @@ const app = createApp({
       this.toggleTag(t);
     },
     clearFilters() {
-      this.filters = { q: '', tags: [], series: '', cast: '', label: '', company: '', minRate: 0, year: '', sort: this.filters.sort };
+      this.filters = { q: '', tags: [], series: '', cast: '', label: '', company: '', minRate: 0, maxRate: 0, yearFrom: '', yearTo: '', minDur: '', maxDur: '', noPoster: false, noMeta: false, sort: this.filters.sort };
       this.reload();
     },
     openDetail(m) { this.detail = m; },

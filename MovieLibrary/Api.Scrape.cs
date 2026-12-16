@@ -63,7 +63,6 @@ public static partial class Api
     // /api/meta 版本化缓存：任何写请求或后台刮削入库 Bump 版本，读命中直接返回
     private static long _metaVersion;
     private sealed record MetaCache(long Ver, object Payload);
-    private static MetaCache? _metaCache;
     private static void BumpMeta() => Interlocked.Increment(ref _metaVersion);
 
     private sealed record ScrapeLookupResult(
@@ -245,6 +244,9 @@ public static partial class Api
     private static void KickJobsRunner(Db db)
     {
         if (JobsPaused) return;
+        // 瞬时失败的到期自动重排搭 jobs 轮询（前端每 2 秒 GET /api/scrape/jobs）驱动，内部 30s 节流。
+        // 放在 paused 早退之后：暂停期间连扫描都不发生，绝不偷偷重排；resume 端点会再 Kick，届时补跑
+        AutoRetryDuePass(db);
         if (Interlocked.CompareExchange(ref _jobsRunner, 1, 0) != 0) return;
         _ = Task.Run(async () =>
         {
@@ -362,18 +364,199 @@ public static partial class Api
               """
             : "UPDATE scrape_jobs SET status='queued', covers=0, stills=0, message='', error_kind='', finished_at='' WHERE status IN('fail','cancelled') AND error_kind NOT IN('not_found','route_disabled')";
         if (days > 0) cmd.Parameters.AddWithValue("$days", days);
-        return cmd.ExecuteNonQuery();
+        var n = cmd.ExecuteNonQuery();
+        // 手动「全部恢复」= 用户主动接管，且瞬时类 fail 行本就全被本方法重排：
+        // 自动重试计数整体清零，之后仍失败的任务拿到全新退避预算
+        lock (_autoRetryLock) SaveAutoRetryCounts(conn, []);
+        return n;
     }
 
     // UI 已把已取消并入失败计数，故清空 "fail" 一次删两类
     internal static int ClearJobsByStatus(SqliteConnection conn, string st)
     {
+        // 行删掉后到期扫描再也见不到它们，同步摘除自动重试登记，防 settings JSON 只增不减
+        var ids = new List<string>();
+        using (var sel = conn.CreateCommand())
+        {
+            sel.CommandText = st == "fail"
+                ? "SELECT id FROM scrape_jobs WHERE status IN('fail','cancelled')"
+                : "SELECT id FROM scrape_jobs WHERE status=$s";
+            if (st != "fail") sel.Parameters.AddWithValue("$s", st);
+            using var r = sel.ExecuteReader();
+            while (r.Read()) ids.Add(r.GetInt32(0).ToString());
+        }
         using var cmd = conn.CreateCommand();
         cmd.CommandText = st == "fail"
             ? "DELETE FROM scrape_jobs WHERE status IN('fail','cancelled')"
             : "DELETE FROM scrape_jobs WHERE status=$s";
         if (st != "fail") cmd.Parameters.AddWithValue("$s", st);
-        return cmd.ExecuteNonQuery();
+        var removed = cmd.ExecuteNonQuery();
+        if (ids.Count > 0)
+            lock (_autoRetryLock)
+            {
+                var counts = LoadAutoRetryCounts(conn);
+                if (ids.Any(counts.Remove)) SaveAutoRetryCounts(conn, counts);
+            }
+        return removed;
+    }
+
+    // ── 瞬时失败自动重试（指数退避 + 次数上限）──────────────────────────────
+    // 只自动重排 timeout / rate_limited：这两类是"过会儿再试大概率能成"。network 含
+    // cloudflare_blocked/ip_banned 等形态，短时间内重发等于加压封禁；parse 是站点改版信号，
+    // 几分钟内不会自愈——两者都留给手动「全部恢复」。not_found（死号）与 route_disabled（配置
+    // 问题）绝不自动重试，与 RequeueFailedJobs 语义一致（那边还有 dead_retry_days 复查窗口兜底）。
+    // 开关 settings auto_retry_transient（"0"=关，缺省开）；每任务上限 settings auto_retry_max（默认 2）。
+    // 默认参数刻意保守（每天 200-300 番号小批扩库，自动重试不能变成源站压力放大器）：
+    // 每任务最多 2 次、退避 5min→10min（finished_at + 300*2^(n-1) 秒）、到顶后停止自动重试留给手点。
+    private static readonly string[] ScrapeTransientKinds = ["timeout", "rate_limited"];
+    private const string AutoRetryKey = "auto_retry_transient";
+    private const string AutoRetryMaxKey = "auto_retry_max";
+    private const int AutoRetryBaseSec = 300;
+    // rate_limited 全局冷却：源站开始限流你的那一刻立刻重发大概率还是 429（与 sidecar
+    // SIDECAR_HTTP_RETRIES 从 1 改 0 同理），所以不按任务逐条重排，而是把所有瞬时失败的
+    // 自动重排窗口整体延后 10 分钟；冷却期内再有 rate_limited 失败会继续顺延窗口
+    private const string AutoRetryRlUntilKey = "auto_retry_rl_until";
+    private const int AutoRetryRlCooldownSec = 600;
+    // 计数落 settings JSON dict {任务id: ±已安排次数}（scrape_jobs 没有 attempts 列，也不加列）：
+    // 正数 = 已登记、等到期重排；负数 = 该次重试已放行，预算是否耗尽由 |值| 与 max 比较。
+    // 放行时翻负是关键：否则"到顶后仍 fail"的行会被到期扫描再次重排，形成无限循环
+    private const string AutoRetryCountsKey = "auto_retry_counts";
+    private static readonly object _autoRetryLock = new();
+    private static long _autoRetryLastPassMs;
+
+    private static string SettingRaw(SqliteConnection conn, string key)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT value FROM settings WHERE key=$k";
+        cmd.Parameters.AddWithValue("$k", key);
+        return cmd.ExecuteScalar() as string ?? "";
+    }
+
+    private static void SetSettingRaw(SqliteConnection conn, string key, string value)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "INSERT INTO settings(key,value) VALUES($k,$v) ON CONFLICT(key) DO UPDATE SET value=$v";
+        cmd.Parameters.AddWithValue("$k", key);
+        cmd.Parameters.AddWithValue("$v", value);
+        cmd.ExecuteNonQuery();
+    }
+
+    private static bool AutoRetryEnabled(SqliteConnection conn) => SettingRaw(conn, AutoRetryKey) != "0";
+
+    private static int AutoRetryMaxOf(SqliteConnection conn) =>
+        int.TryParse(SettingRaw(conn, AutoRetryMaxKey), out var n) && n >= 0 ? n : 2;
+
+    private static Dictionary<string, int> LoadAutoRetryCounts(SqliteConnection conn)
+    {
+        var raw = SettingRaw(conn, AutoRetryCountsKey);
+        if (raw.Length == 0) return [];
+        try { return JsonSerializer.Deserialize<Dictionary<string, int>>(raw) ?? []; }
+        catch { return []; }
+    }
+
+    private static void SaveAutoRetryCounts(SqliteConnection conn, Dictionary<string, int> counts) =>
+        SetSettingRaw(conn, AutoRetryCountsKey, counts.Count > 0 ? JsonSerializer.Serialize(counts) : "");
+
+    // 失败写回后登记自动重试：瞬时类且预算未耗尽才计数，退避到期由 AutoRetryDuePass 放行。
+    // 调用方（FinishJobAsync）刚写完 finished_at，退避基准即此刻
+    private static void ScheduleAutoRetry(SqliteConnection conn, int id, string errorKind)
+    {
+        if (!ScrapeTransientKinds.Contains(errorKind)) return;
+        lock (_autoRetryLock)
+        {
+            if (!AutoRetryEnabled(conn)) return;
+            var counts = LoadAutoRetryCounts(conn);
+            var key = id.ToString();
+            var n = Math.Abs(counts.GetValueOrDefault(key));
+            if (n >= AutoRetryMaxOf(conn)) return; // 到顶：停止自动重试，留给手动「全部恢复」
+            counts[key] = n + 1;
+            SaveAutoRetryCounts(conn, counts);
+            if (errorKind == "rate_limited")
+                SetSettingRaw(conn, AutoRetryRlUntilKey,
+                    DateTimeOffset.Now.AddSeconds(AutoRetryRlCooldownSec).ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture));
+        }
+    }
+
+    private static void ClearAutoRetryCount(SqliteConnection conn, int id)
+    {
+        lock (_autoRetryLock)
+        {
+            var counts = LoadAutoRetryCounts(conn);
+            if (counts.Remove(id.ToString())) SaveAutoRetryCounts(conn, counts);
+        }
+    }
+
+    // 到期扫描：只认 counts 里登记过的行——功能启用前的历史 fail 行不动，避免首跑一次性重排风暴。
+    // 30s 节流；rate_limited 全局冷却未到期时整批等待（见 AutoRetryRlUntilKey 注释）
+    private static void AutoRetryDuePass(Db db)
+    {
+        var nowMs = Environment.TickCount64;
+        if (nowMs - Volatile.Read(ref _autoRetryLastPassMs) < 30_000) return;
+        Volatile.Write(ref _autoRetryLastPassMs, nowMs);
+        lock (_autoRetryLock)
+        {
+            using var conn = db.Open();
+            if (!AutoRetryEnabled(conn)) return;
+            var counts = LoadAutoRetryCounts(conn);
+            if (counts.Count == 0) return;
+            if (long.TryParse(SettingRaw(conn, AutoRetryRlUntilKey), out var rlUntil) &&
+                DateTimeOffset.Now.ToUnixTimeSeconds() < rlUntil) return;
+            var max = AutoRetryMaxOf(conn);
+            var ids = counts.Keys.Where(k => int.TryParse(k, out _)).ToList();
+            if (ids.Count == 0) { SaveAutoRetryCounts(conn, []); return; }
+            var now = DateTime.Now;
+            var due = new List<int>();
+            var prune = new List<string>();
+            using (var sel = conn.CreateCommand())
+            {
+                sel.CommandText = $"SELECT id, status, error_kind, finished_at FROM scrape_jobs WHERE id IN({string.Join(",", ids)})";
+                using var r = sel.ExecuteReader();
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                while (r.Read())
+                {
+                    var id = r.GetInt32(0);
+                    var key = id.ToString();
+                    seen.Add(key);
+                    var status = r.GetString(1);
+                    var kind = r.GetString(2);
+                    var s = counts.GetValueOrDefault(key);
+                    // 在途/待跑行保留登记，等本轮结果出来再由 ScheduleAutoRetry 或下方终态分支处理
+                    if (status is "queued" or "running" or "hold") continue;
+                    if (status == "fail" && s > 0 && s <= max && ScrapeTransientKinds.Contains(kind))
+                    {
+                        // finished_at 是触发本次登记的失败时刻；解析不出按早已到期处理
+                        var fin = DateTime.TryParse(r.GetString(3), out var f) ? f : DateTime.MinValue;
+                        if (now - fin >= TimeSpan.FromSeconds(AutoRetryBaseSec * Math.Pow(2, s - 1))) due.Add(id);
+                        continue;
+                    }
+                    // 终态（成功/取消）或失败类别已非瞬时（如手动重试后变成 not_found）：登记无意义
+                    if (status is "done" or "cancelled" || (status == "fail" && !ScrapeTransientKinds.Contains(kind)))
+                        prune.Add(key);
+                    // fail+瞬时且 s<0 = 预算已放完，保留负数登记，防单条「重试」端点刷新预算绕出死循环
+                }
+                foreach (var k in counts.Keys)
+                    if (!seen.Contains(k)) prune.Add(k); // 行已被单条删除端点移除
+            }
+            var requeued = 0;
+            foreach (var id in due)
+            {
+                using var cmd = conn.CreateCommand();
+                // WHERE 带 status/error_kind 双保险：与手动「全部恢复」或单条重试交错时不重复放行
+                cmd.CommandText = """
+                    UPDATE scrape_jobs SET status='queued', covers=0, stills=0, message='', error_kind='', finished_at=''
+                    WHERE id=$id AND status='fail' AND error_kind IN('timeout','rate_limited')
+                    """;
+                cmd.Parameters.AddWithValue("$id", id);
+                if (cmd.ExecuteNonQuery() > 0)
+                {
+                    counts[id.ToString()] = -counts[id.ToString()];
+                    requeued++;
+                }
+            }
+            foreach (var k in prune) counts.Remove(k);
+            if (requeued > 0 || prune.Count > 0) SaveAutoRetryCounts(conn, counts);
+            if (requeued > 0) Log.Info($"自动重排 {requeued} 个瞬时失败刮削任务（timeout/rate_limited，每任务上限 {max} 次）");
+        }
     }
 
     // 排队中与无令牌可中断的僵尸 running 行直接落终态；有令牌的 running 由 worker 写回
@@ -419,9 +602,14 @@ public static partial class Api
         cmd.Parameters.AddWithValue("$u", res.Updated ? 1 : 0);
         cmd.Parameters.AddWithValue("$mid", res.MovieId < 0 ? DBNull.Value : res.MovieId);
         // 成功无错误类别；失败时若未细分（如非 sidecar 路径或异常）归为 unknown，仍可被"全部恢复"重试
-        cmd.Parameters.AddWithValue("$ek", res.Ok ? "" : (res.ErrorKind.Length > 0 ? res.ErrorKind : "unknown"));
+        var errorKind = res.Ok ? "" : (res.ErrorKind.Length > 0 ? res.ErrorKind : "unknown");
+        cmd.Parameters.AddWithValue("$ek", errorKind);
         cmd.Parameters.AddWithValue("$id", id);
         await cmd.ExecuteNonQueryAsync();
+        // 自动重试记账：成功清登记；瞬时失败登记退避重排（只有 timeout/rate_limited 会被收下）。
+        // cancelled 不走这里（MarkJobCancelled），取消是用户意图，不自动重试
+        if (res.Ok) ClearAutoRetryCount(conn, id);
+        else ScheduleAutoRetry(conn, id, errorKind);
     }
 
     // 前端每 2 秒轮询一次，载荷必须与队列长度解耦：活动与失败优先返回，已完成只给最近若干条，

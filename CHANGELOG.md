@@ -1,5 +1,13 @@
 # 更新日志
 
+## 2026-12-17（P2：刮削自动重试、列表筛选表达力、/api/meta 分区）
+- **error_kind 驱动自动重试**：`FinishJobAsync` 失败写回后 `ScheduleAutoRetry` 登记，`KickJobsRunner` 在 paused 早退后挂 `AutoRetryDuePass`（借前端 2s 轮询驱动、30s 节流）；手动「全部恢复」清零计数，`ClearJobsByStatus` 同步摘除登记。新增 settings `auto_retry_transient`（默认开）/`auto_retry_max`（默认 2）/`auto_retry_counts`/`auto_retry_rl_until`，均不加列。
+- **sidecar 超时**：`SidecarLookupAsync` metadata 调用 per-request 90s CTS，超时归类 `timeout`；全局 200s 保留作硬顶（`/api/compare` 用 150s CTS）。
+- **排序/筛选表达力**：`year` 单值 → `yearFrom/yearTo` 区间，新增 `maxRate/minDur/maxDur/noPoster/noMeta` 与 `release/duration/random` 排序，默认改 `created_at DESC` 并补 `idx_movies_created_at`；前端收成单个「筛选」弹窗 + `advChips` 胶囊。
+- **/api/meta 拆三分区**（tags/facets/actors，各自缓存、共用 `_metaVersion`），旧整包端点直接删除（前端是唯一消费者，无测试引用）。
+- 验证：`./build.sh --dev` sha256 `f45f9a35861e` 三处一致、dev api 200；`/api/meta` → 404，三新分区 → 200 且键集正确；`sort=release/duration/random/code` 均 200；`noMeta=true` 命中 1 部（duration=0）、`minDur=1` 5 部、`yearFrom=2020&yearTo=2030` 5 部、`noPoster=true` 0 部、`maxRate=0.1` 6 部（demo 库评分全 0，符合预期）；`/api/movies/ids?noPoster=true` → `{ids:[],total:0}`。单元测试全绿（MovieLibrary.Tests）。
+- 未做：publish-v2（用户真实库）未重启，仍在跑旧版本。
+
 ## 2026-12-16（片库检索口径与数据安全加固 P0+P1）
 
 - **演员关联表 `movie_actors`（P0，口径统一 + 走索引）**：此前演员 facet 计数在 C# 里按 5 种分隔符 split `movies.cast`，筛选却用 `cast LIKE '%name%'`——两套口径会出现「演员墙显示 12 部、点进去 13 部」，短名还会被长名子串误命中，且 LIKE 用不上索引。现在 `/api/meta` 演员聚合、`BuildMovieFilter` 的 cast 条件、演员详情页作品查询三处统一走关联表精确匹配（新增 `idx_movie_actors_name`）。写入 chokepoint 是 `Api.ReplaceActors`，InsertMovie / PUT /api/movies/{id} / 刮削写回都调它；刮削路径传的是**实际落库的 cast**（`cmd.Parameters["$cast"]`）而非刮削结果，锁了 cast 才不会把站点值写进关联表。存量库由 `Program.cs` 的 `Api.BackfillMovieActors(db)` 一次性回填（settings `movie_actors_backfilled` 标记）。

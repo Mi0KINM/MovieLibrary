@@ -74,32 +74,29 @@
       <span class="chip on" v-if="filters.label" @click="filters.label='';reload()" title="点击清除发行商筛选">发行商：{{ filters.label }} ×</span>
       <span class="chip on" v-if="filters.company" @click="filters.company='';reload()" title="点击清除制作商筛选">制作商：{{ filters.company }} ×</span>
       <span class="chip on" v-for="t in filters.tags" :key="t" @click="toggleTag(t)" title="点击清除该标签筛选">{{ t }} ×</span>
+      <span class="chip on" v-for="c in advChips" :key="c.k" @click="clearAdv(c.k)" title="点击清除该筛选">{{ c.label }} ×</span>
     </div>
     <div class="filter-right">
       <button class="btn ghost small tag-filter-btn" :class="{on: filters.tags.length}" @click="tagPicker.open=true" title="标签筛选（可多选）">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><circle cx="7" cy="7" r="1.5"/></svg>
         标签筛选
       </button>
-      <select v-model.number="filters.minRate" @change="reload()" class="select" title="评分筛选">
-        <option :value="0">全部评分</option>
-        <option :value="4.5">4.5 星以上</option>
-        <option :value="4">4 星以上</option>
-        <option :value="3">3 星以上</option>
-        <option :value="2">2 星以上</option>
-      </select>
+      <button class="btn ghost small tag-filter-btn" :class="{on: advCount}" @click="advPicker=true" title="区间与维护型筛选（评分 / 年份 / 时长 / 缺封面）">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 5h18l-7 8v6l-4 2v-8z"/></svg>
+        筛选<i v-if="advCount" class="adv-badge">{{ advCount }}</i>
+      </button>
       <select v-model="filters.series" @change="reload()" class="select" title="系列筛选">
         <option value="">全部系列</option>
         <option v-for="s in meta.series" :value="s">{{ s }}</option>
       </select>
-      <select v-model="filters.year" @change="reload()" class="select" title="年份筛选">
-        <option value="">全部年份</option>
-        <option v-for="y in meta.years" :value="String(y)">{{ y }}</option>
-      </select>
       <select v-model="filters.sort" @change="reload()" class="select" title="排序">
         <option value="added">最近添加</option>
         <option value="rating">评分最高</option>
+        <option value="release">发行日最新</option>
         <option value="year">年份最新</option>
+        <option value="duration">时长最长</option>
         <option value="code">A-Z</option>
+        <option value="random">随机</option>
       </select>
       <button class="icon-btn" :class="{on: batch.on}" @click="toggleBatch" :title="batch.on ? '退出批量选择' : '批量选择（勾选后批量删除）'">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3.5 6.5h8M3.5 12h8M3.5 17.5h5"/><rect x="14.5" y="13" width="7" height="7" rx="1.8"/><path d="M16.2 16.5l1.5 1.5 2.7-3"/></svg>
@@ -1414,6 +1411,38 @@
         </div>
         <div class="modal-btns">
           <button class="btn ghost" @click="tagPicker.open=false">关闭</button>
+        </div>
+      </div>
+    </div>
+  </transition>
+
+  <transition name="fade">
+    <div v-if="advPicker" class="overlay" @click.self="advPicker=false">
+      <div class="modal adv-modal">
+        <h3>筛选<small class="picker-hint">区间留空即不限制，改动即时生效</small></h3>
+        <div class="adv-grid">
+          <label class="adv-row"><span>评分</span>
+            <input class="input adv-num" type="number" step="0.5" min="0" max="5" v-model.number="filters.minRate" @change="reload()">
+            <i>—</i>
+            <input class="input adv-num" type="number" step="0.5" min="0" max="5" v-model.number="filters.maxRate" @change="reload()">
+          </label>
+          <label class="adv-row"><span>年份</span>
+            <input class="input adv-num" type="number" list="advYears" v-model.number="filters.yearFrom" @change="reload()">
+            <i>—</i>
+            <input class="input adv-num" type="number" list="advYears" v-model.number="filters.yearTo" @change="reload()">
+          </label>
+          <label class="adv-row"><span>时长（分）</span>
+            <input class="input adv-num" type="number" min="0" v-model.number="filters.minDur" @change="reload()">
+            <i>—</i>
+            <input class="input adv-num" type="number" min="0" v-model.number="filters.maxDur" @change="reload()">
+          </label>
+          <label class="adv-check"><input type="checkbox" v-model="filters.noPoster" @change="reload()"> 无封面（待补刮）</label>
+          <label class="adv-check"><input type="checkbox" v-model="filters.noMeta" @change="reload()"> 缺元数据（时长为 0 或无发行日）</label>
+        </div>
+        <datalist id="advYears"><option v-for="y in meta.years" :key="y" :value="y"></option></datalist>
+        <div class="modal-btns">
+          <button class="btn ghost" @click="clearAdv('all')">全部清除</button>
+          <button class="btn ghost" @click="advPicker=false">关闭</button>
         </div>
       </div>
     </div>

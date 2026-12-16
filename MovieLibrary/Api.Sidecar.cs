@@ -14,7 +14,11 @@ public static partial class Api
     private const string SidecarBaseKey = "sidecar_base";
     private const string SidecarDefaultBase = "http://127.0.0.1:18999";
 
-    // sidecar 同步刮削一部约 2-90s，比全局 60s 的 Http 放宽到 200s
+    // 全局 200s 只当硬顶（/api/compare 在 Api.cs 自设 150s、site-config/test 实刮一部最长约 90s，
+    // 全局收紧到 90s 会把这些合法慢调用一刀切截断）。队列刮削的快失败走 SidecarLookupAsync
+    // 内 per-request 90s CTS：sidecar 内部单站上限才 25s、HTTP 20s，正常单片几秒到几十秒，
+    // 90s 不回来基本就是卡死，早点归类 timeout 交给自动重试（Api.Scrape.cs ScheduleAutoRetry）
+    private const int ScrapeRequestTimeoutSec = 90;
     private static readonly HttpClient SidecarHttp = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = true })
     {
         Timeout = TimeSpan.FromSeconds(200)
@@ -162,14 +166,22 @@ public static partial class Api
     {
         var baseU = SidecarBase(db);
         JsonElement root;
+        // per-request 90s：超时令牌与任务取消令牌分开判——tok 未取消而链接 CTS 触发即刮削超时，
+        // 归类 timeout 而不是 network，自动重试才接得住（见 Api.Scrape.cs ScrapeTransientKinds）
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(tok);
+        cts.CancelAfter(TimeSpan.FromSeconds(ScrapeRequestTimeoutSec));
         try
         {
-            using var resp = await SidecarHttp.GetAsync(BuildMetadataUrl(baseU, q, contentType), tok);
+            using var resp = await SidecarHttp.GetAsync(BuildMetadataUrl(baseU, q, contentType), cts.Token);
             if (!resp.IsSuccessStatusCode) return new ScrapeLookupResult(false, $"sidecar 返回 {(int)resp.StatusCode}") { ErrorKind = "network" };
-            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(cts.Token));
             root = doc.RootElement.Clone();
         }
         catch (OperationCanceledException) when (tok.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException)
+        {
+            return new ScrapeLookupResult(false, $"sidecar 刮削超时（{ScrapeRequestTimeoutSec}s 未返回）") { ErrorKind = "timeout" };
+        }
         catch (Exception ex)
         {
             _sidecarCheckedAt = DateTime.MinValue;

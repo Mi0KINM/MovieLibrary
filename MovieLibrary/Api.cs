@@ -25,6 +25,10 @@ namespace MovieLibrary;
 
 public static partial class Api
 {
+    // meta 三分区各自的缓存槽；共享 _metaVersion（BumpMeta 统一推进），互不影响
+
+    private static MetaCache? _metaTags, _metaActors, _metaFacets;
+
     public static WebApplication Build(Db db, string postersDir, int port = 0)
     {
         PostersDirStatic = postersDir;
@@ -87,18 +91,24 @@ public static partial class Api
             if (ctx.Request.Method != "GET" && ctx.Response.StatusCode < 400) BumpMeta();
         });
 
-        app.MapGet("/api/movies", (string? q, string?[] tag, string? series, string? cast, string? label, double? minRate, int? year, string? sort, int page, int pageSize, string? company) =>
+        app.MapGet("/api/movies", (string? q, string?[] tag, string? series, string? cast, string? label, double? minRate, string? sort, int page, int pageSize, string? company,
+            double? maxRate, int? yearFrom, int? yearTo, int? minDur, int? maxDur, bool? noPoster, bool? noMeta) =>
         {
             page = Math.Max(1, page);
             pageSize = Math.Clamp(pageSize, 1, 100);
             using var conn = db.Open();
-            var (whereSql, pars) = BuildMovieFilter(conn, q, tag, series, cast, label, minRate, year, company);
+            var (whereSql, pars) = BuildMovieFilter(conn, q, tag, series, cast, label, minRate, company, RangesOf(maxRate, yearFrom, yearTo, minDur, maxDur, noPoster, noMeta));
             var order = sort switch
             {
                 "rating" => "m.rating DESC, m.id DESC",
                 "year" => "m.year DESC, m.id DESC",
                 "code" => "length(m.code), m.code COLLATE NOCASE ASC, m.id DESC",
-                _ => "m.id DESC"
+                // 发行日/时长是 TEXT 与 INTEGER，空值排在最后（DESC 下 '' 与 0 天然垫底）
+                "release" => "m.release_date DESC, m.id DESC",
+                "duration" => "m.duration DESC, m.id DESC",
+                "random" => "RANDOM()",
+                // created_at 而非 id：InsertMovie 支持显式 id（导入/合并/误删恢复），id 顺序不等于添加顺序
+                _ => "m.created_at DESC, m.id DESC"
             };
             using var countCmd = conn.CreateCommand();
             countCmd.CommandText = $"SELECT COUNT(*) FROM movies m {whereSql}";
@@ -132,10 +142,11 @@ public static partial class Api
         });
 
         // 批量选择的「全选」用：按当前筛选条件返回全部匹配 id（不分页）
-        app.MapGet("/api/movies/ids", (string? q, string?[] tag, string? series, string? cast, string? label, double? minRate, int? year, string? company) =>
+        app.MapGet("/api/movies/ids", (string? q, string?[] tag, string? series, string? cast, string? label, double? minRate, string? company,
+            double? maxRate, int? yearFrom, int? yearTo, int? minDur, int? maxDur, bool? noPoster, bool? noMeta) =>
         {
             using var conn = db.Open();
-            var (whereSql, pars) = BuildMovieFilter(conn, q, tag, series, cast, label, minRate, year, company);
+            var (whereSql, pars) = BuildMovieFilter(conn, q, tag, series, cast, label, minRate, company, RangesOf(maxRate, yearFrom, yearTo, minDur, maxDur, noPoster, noMeta));
             using var cmd = conn.CreateCommand();
             cmd.CommandText = $"SELECT m.id FROM movies m {whereSql} ORDER BY m.id";
             foreach (var p in pars) cmd.Parameters.Add(new SqliteParameter(p.ParameterName, p.Value));
@@ -272,13 +283,24 @@ public static partial class Api
             return Results.Ok(new { ok = true, lockedFields = fields });
         });
 
-        app.MapGet("/api/meta", () =>
+        // /api/meta 曾是一个巨型聚合包：任何写操作 BumpMeta 就要整包重算 + 整包重传，而包里最贵的是
+        // composites（每个复合标签一次 COUNT）与 actors（每人一次 GfriendsIndex.Lookup）——万级库下这两块
+        // 才是真成本，且大多数请求并不需要它们。按分区拆开后各自缓存，只重算/只传输当前 section 要的那块；
+        // 版本号仍由 BumpMeta 统一推进（写请求中间件兜底），分区之间不会长期口径不一致。
+        IResult MetaPartition(ref MetaCache? slot, Func<SqliteConnection, object> build)
         {
-            KickAvatarBatchDebounced(db); // 打开演员墙/首页时，去抖触发后台头像本地化
+            // 用构建前读到的版本号入缓存：构建期间若有写入（版本已前进），下次请求自然失效重建
             var ver = Interlocked.Read(ref _metaVersion);
-            var cached = Volatile.Read(ref _metaCache);
+            var cached = Volatile.Read(ref slot);
             if (cached is not null && cached.Ver == ver) return Results.Ok(cached.Payload);
             using var conn = db.Open();
+            var payload = build(conn);
+            Volatile.Write(ref slot, new MetaCache(ver, payload));
+            return Results.Ok(payload);
+        }
+
+        app.MapGet("/api/meta/tags", () => MetaPartition(ref _metaTags, conn =>
+        {
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
                 SELECT name, n FROM (
@@ -295,66 +317,6 @@ public static partial class Api
             var tags = new List<object>();
             using (var r = cmd.ExecuteReader())
                 while (r.Read()) tags.Add(new { name = r.GetString(0), count = r.GetInt32(1) });
-            cmd.CommandText = "SELECT DISTINCT year FROM movies WHERE deleted_at IS NULL AND year IS NOT NULL ORDER BY year DESC";
-            var years = new List<int>();
-            using (var r = cmd.ExecuteReader())
-                while (r.Read()) years.Add(r.GetInt32(0));
-            cmd.CommandText = "SELECT DISTINCT series FROM movies WHERE deleted_at IS NULL AND series <> '' ORDER BY series COLLATE NOCASE";
-            var series = new List<string>();
-            using (var r = cmd.ExecuteReader())
-                while (r.Read()) series.Add(r.GetString(0));
-            cmd.CommandText = "SELECT series, COUNT(*) AS n FROM movies WHERE deleted_at IS NULL AND series <> '' GROUP BY series ORDER BY n DESC, series COLLATE NOCASE";
-            var seriesFacets = new List<object>();
-            using (var r = cmd.ExecuteReader())
-                while (r.Read()) seriesFacets.Add(new { name = r.GetString(0), count = r.GetInt32(1) });
-            cmd.CommandText = "SELECT label, COUNT(*) AS n FROM movies WHERE deleted_at IS NULL AND label <> '' GROUP BY label ORDER BY n DESC, label COLLATE NOCASE";
-            var labelFacets = new List<object>();
-            using (var r = cmd.ExecuteReader())
-                while (r.Read()) labelFacets.Add(new { name = r.GetString(0), count = r.GetInt32(1) });
-            // 制作商 facet：company 列一直有数据（刮削写入 studio），此前没有任何浏览入口，只能靠搜索框 LIKE 命中
-            cmd.CommandText = "SELECT company, COUNT(*) AS n FROM movies WHERE deleted_at IS NULL AND company <> '' GROUP BY company ORDER BY n DESC, company COLLATE NOCASE";
-            var companyFacets = new List<object>();
-            using (var r = cmd.ExecuteReader())
-                while (r.Read()) companyFacets.Add(new { name = r.GetString(0), count = r.GetInt32(1) });
-            // 演员聚合走 movie_actors 关联表：与 cast 筛选同一口径（精确匹配），且不再全表扫 movies.cast 在 C# 里 split
-            cmd.CommandText = """
-                SELECT a.name, COUNT(*) AS n FROM movie_actors a
-                JOIN movies m ON m.id = a.movie_id
-                WHERE m.deleted_at IS NULL
-                GROUP BY a.name
-                """;
-            var actorAgg = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            using (var r = cmd.ExecuteReader())
-                while (r.Read()) actorAgg[r.GetString(0)] = r.GetInt32(1);
-            var actorCats = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            cmd.CommandText = "SELECT name, cat FROM actor_category";
-            using (var r = cmd.ExecuteReader())
-                while (r.Read()) actorCats[r.GetString(0)] = r.GetString(1);
-            var actorAvatars = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            cmd.CommandText = "SELECT name, avatar FROM actor_info WHERE avatar <> ''";
-            using (var r = cmd.ExecuteReader())
-                while (r.Read()) actorAvatars[r.GetString(0)] = r.GetString(1);
-            var actors = actorAgg.OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key, StringComparer.Ordinal)
-                .Select(kv =>
-                {
-                    var local = LocalAvatarOrEmpty(actorAvatars.GetValueOrDefault(kv.Key, ""));
-                    var gf = GfriendsIndex.Lookup(kv.Key);
-                    return (object)new
-                    {
-                        name = kv.Key,
-                        count = kv.Value,
-                        avatar = local,
-                        cover = local.Length > 0 ? local : gf,
-                        cat = actorCats.GetValueOrDefault(kv.Key, "")
-                    };
-                }).ToList();
-            cmd.CommandText = "SELECT COUNT(*), COALESCE(AVG(NULLIF(rating,0)),0) FROM movies WHERE deleted_at IS NULL";
-            long total = 0; double avg = 0;
-            using (var r = cmd.ExecuteReader())
-                if (r.Read()) { total = r.GetInt64(0); avg = r.GetDouble(1); }
-            cmd.CommandText = "SELECT COUNT(*) FROM movies WHERE deleted_at IS NULL AND created_at LIKE $prefix";
-            cmd.Parameters.AddWithValue("$prefix", DateTime.Now.Year + "%");
-            var thisYear = Convert.ToInt32(cmd.ExecuteScalar());
             cmd.CommandText = "SELECT source, target FROM tag_rules WHERE TRIM(target) <> '' ORDER BY source";
             var tagRules = new List<object>();
             using (var r = cmd.ExecuteReader())
@@ -387,11 +349,82 @@ public static partial class Api
                 cc.Parameters.AddRange(cp.ToArray());
                 composites.Add(new { name = cname, level = c.Level, members = c.Members, count = Convert.ToInt32(cc.ExecuteScalar()) });
             }
-            var payload = new { tags, years, series, seriesFacets, labelFacets, companyFacets, actors, tagRules, seriesRules, deletedTags, tagGroups, tagGroupOrder, composites, stats = new { total, avg = Math.Round(avg, 2), thisYear } };
-            // 用构建前读到的版本号入缓存：构建期间若有写入（版本已前进），下次请求自然失效重建
-            Volatile.Write(ref _metaCache, new MetaCache(ver, payload));
-            return Results.Ok(payload);
-        });
+            return new { tags, tagRules, seriesRules, deletedTags, tagGroups, tagGroupOrder, composites };
+        }));
+
+        app.MapGet("/api/meta/facets", () => MetaPartition(ref _metaFacets, conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT DISTINCT year FROM movies WHERE deleted_at IS NULL AND year IS NOT NULL ORDER BY year DESC";
+            var years = new List<int>();
+            using (var r = cmd.ExecuteReader())
+                while (r.Read()) years.Add(r.GetInt32(0));
+            cmd.CommandText = "SELECT DISTINCT series FROM movies WHERE deleted_at IS NULL AND series <> '' ORDER BY series COLLATE NOCASE";
+            var series = new List<string>();
+            using (var r = cmd.ExecuteReader())
+                while (r.Read()) series.Add(r.GetString(0));
+            cmd.CommandText = "SELECT series, COUNT(*) AS n FROM movies WHERE deleted_at IS NULL AND series <> '' GROUP BY series ORDER BY n DESC, series COLLATE NOCASE";
+            var seriesFacets = new List<object>();
+            using (var r = cmd.ExecuteReader())
+                while (r.Read()) seriesFacets.Add(new { name = r.GetString(0), count = r.GetInt32(1) });
+            cmd.CommandText = "SELECT label, COUNT(*) AS n FROM movies WHERE deleted_at IS NULL AND label <> '' GROUP BY label ORDER BY n DESC, label COLLATE NOCASE";
+            var labelFacets = new List<object>();
+            using (var r = cmd.ExecuteReader())
+                while (r.Read()) labelFacets.Add(new { name = r.GetString(0), count = r.GetInt32(1) });
+            // 制作商 facet：company 列一直有数据（刮削写入 studio），此前没有任何浏览入口，只能靠搜索框 LIKE 命中
+            cmd.CommandText = "SELECT company, COUNT(*) AS n FROM movies WHERE deleted_at IS NULL AND company <> '' GROUP BY company ORDER BY n DESC, company COLLATE NOCASE";
+            var companyFacets = new List<object>();
+            using (var r = cmd.ExecuteReader())
+                while (r.Read()) companyFacets.Add(new { name = r.GetString(0), count = r.GetInt32(1) });
+            cmd.CommandText = "SELECT COUNT(*), COALESCE(AVG(NULLIF(rating,0)),0) FROM movies WHERE deleted_at IS NULL";
+            long total = 0; double avg = 0;
+            using (var r = cmd.ExecuteReader())
+                if (r.Read()) { total = r.GetInt64(0); avg = r.GetDouble(1); }
+            cmd.CommandText = "SELECT COUNT(*) FROM movies WHERE deleted_at IS NULL AND created_at LIKE $prefix";
+            cmd.Parameters.AddWithValue("$prefix", DateTime.Now.Year + "%");
+            var thisYear = Convert.ToInt32(cmd.ExecuteScalar());
+            return new { years, series, seriesFacets, labelFacets, companyFacets, stats = new { total, avg = Math.Round(avg, 2), thisYear } };
+        }));
+
+        // 头像本地化去抖只在演员分区触发：旧的整包 /api/meta 连打开首页都会顺带踢一次
+        app.MapGet("/api/meta/actors", () => MetaPartition(ref _metaActors, conn =>
+        {
+            KickAvatarBatchDebounced(db);
+            using var cmd = conn.CreateCommand();
+            // 演员聚合走 movie_actors 关联表：与 cast 筛选同一口径（精确匹配），不再全表扫 movies.cast 在 C# 里 split
+            cmd.CommandText = """
+                SELECT a.name, COUNT(*) AS n FROM movie_actors a
+                JOIN movies m ON m.id = a.movie_id
+                WHERE m.deleted_at IS NULL
+                GROUP BY a.name
+                """;
+            var actorAgg = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            using (var r = cmd.ExecuteReader())
+                while (r.Read()) actorAgg[r.GetString(0)] = r.GetInt32(1);
+            var actorCats = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            cmd.CommandText = "SELECT name, cat FROM actor_category";
+            using (var r = cmd.ExecuteReader())
+                while (r.Read()) actorCats[r.GetString(0)] = r.GetString(1);
+            var actorAvatars = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            cmd.CommandText = "SELECT name, avatar FROM actor_info WHERE avatar <> ''";
+            using (var r = cmd.ExecuteReader())
+                while (r.Read()) actorAvatars[r.GetString(0)] = r.GetString(1);
+            var actors = actorAgg.OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key, StringComparer.Ordinal)
+                .Select(kv =>
+                {
+                    var local = LocalAvatarOrEmpty(actorAvatars.GetValueOrDefault(kv.Key, ""));
+                    var gf = GfriendsIndex.Lookup(kv.Key);
+                    return (object)new
+                    {
+                        name = kv.Key,
+                        count = kv.Value,
+                        avatar = local,
+                        cover = local.Length > 0 ? local : gf,
+                        cat = actorCats.GetValueOrDefault(kv.Key, "")
+                    };
+                }).ToList();
+            return new { actors };
+        }));
 
         app.MapPost("/api/tags/rename", (TagRenameInput input) =>
         {
