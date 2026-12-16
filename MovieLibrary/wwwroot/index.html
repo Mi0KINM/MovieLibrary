@@ -629,6 +629,7 @@
           <button :class="{on: settingsTab==='cover'}" @click="setSettingsTab('cover')">封面</button>
           <button :class="{on: settingsTab==='net'}" @click="setSettingsTab('net')">网络检测</button>
           <button :class="{on: settingsTab==='routes'}" @click="setSettingsTab('routes')">源配置</button>
+          <button :class="{on: settingsTab==='checkup'}" @click="setSettingsTab('checkup')">库体检</button>
         </div>
       </div>
 
@@ -844,6 +845,37 @@
             <span class="st-spacer"></span>
             <button class="btn ghost" @click="loadRoutes()">重试</button>
           </div>
+        </div>
+      </div>
+
+      <div class="st-body" v-show="settingsTab==='checkup'">
+        <div class="st-sec">
+          <h4>库体检<span class="st-sub">孤儿文件 / 重号 / 坏头像（默认只读）</span></h4>
+          <p class="imp-hint">「开始体检」只扫描、不改动任何数据；看过报告再点「修复」才会真删孤儿封面文件、合并重复番号、把指向已丢失文件的头像清空以便重下。孤儿清理在启动时也会自动跑，但受空库 / 小库 / 首次运行三重保护会跳过，这里不受这些限制。</p>
+          <div class="st-net-sum" v-if="cu.report">
+            <div class="st-net-cell"><b>{{ cu.report.movieCount }}</b><span>影片</span></div>
+            <div class="st-net-cell" :class="cu.report.orphanFiles ? 'bad' : 'ok'"><b>{{ cu.report.orphanFiles }}</b><span>孤儿封面文件</span></div>
+            <div class="st-net-cell" :class="cu.report.dupGroups ? 'bad' : 'ok'"><b>{{ cu.report.dupGroups }}</b><span>重复番号组</span></div>
+            <div class="st-net-cell" :class="cu.report.missingAvatars ? 'bad' : 'ok'"><b>{{ cu.report.missingAvatars }}</b><span>坏头像</span></div>
+            <div class="st-net-cell mute"><b>{{ cu.report.noPoster }}</b><span>无封面</span></div>
+            <div class="st-net-cell mute"><b>{{ cu.report.noMeta }}</b><span>缺元数据</span></div>
+            <div class="st-net-cell mute"><b>{{ cu.report.noCode }}</b><span>无番号</span></div>
+            <div class="st-net-cell mute"><b>{{ cu.report.trashSnapshots }}</b><span>删除快照 / 上限 {{ cu.report.trashKeep }}</span></div>
+          </div>
+          <div class="cu-detail" v-if="cu.report">
+            <p class="cfg-msg err" v-if="cu.report.orphanActorRows">演员关联表有 {{ cu.report.orphanActorRows }} 条悬挂行（指向已不存在的影片）</p>
+            <p class="cfg-msg ok" v-if="cu.fixedMsg">{{ cu.fixedMsg }}</p>
+            <div v-if="cu.report.orphanSample.length"><b>孤儿文件样例</b><ul><li v-for="f in cu.report.orphanSample" :key="f">{{ f }}</li></ul></div>
+            <div v-if="cu.report.dupCodes.length"><b>重复番号</b><ul><li v-for="d in cu.report.dupCodes" :key="d.code">{{ d.code }} × {{ d.count }}（id {{ d.ids }}）</li></ul></div>
+            <div v-if="cu.report.missingAvatarSample.length"><b>坏头像样例</b><ul><li v-for="n in cu.report.missingAvatarSample" :key="n">{{ n }}</li></ul></div>
+          </div>
+          <div class="st-net-bar">
+            <p class="cfg-msg err" v-if="cu.err">{{ cu.err }}</p>
+            <span class="st-spacer"></span>
+            <button class="btn ghost" :disabled="cu.busy || cu.fixing" @click="runCheckup(false)">{{ cu.busy ? '扫描中…' : (cu.report ? '重新体检' : '开始体检') }}</button>
+            <button class="btn primary" :disabled="!cu.report || cu.busy || cu.fixing || cuClean" @click="runCheckup(true)">{{ cu.fixing ? '修复中…' : '修复' }}</button>
+          </div>
+          <p class="st-empty" v-if="!cu.report && !cu.busy && !cu.err">尚未体检，点「开始体检」生成只读报告。</p>
         </div>
       </div>
     </div>

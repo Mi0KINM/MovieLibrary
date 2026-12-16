@@ -1,5 +1,13 @@
 # 更新日志
 
+## 2026-12-17（P2 续：轮询合并、静默失败补提示、库体检入口）
+- **`/api/scrape/jobs` 只保留一条 2s 轮询**：详情抽屉重刮进度改挂到 `loadJobs` 的同一次结果上（`detailWatch` + `tickDetailScrape`），`detailScrapeTimer` 删除；终态时的 `flushMeta` 与 `loadJobs` 自己那次互斥，不会双份重拉 meta。
+- **启动不再白拉一次全量 meta**：`jobsPrimed` 挡住首轮把历史 done 计数当成「刚刮完」；配合分区拆分，片库页现在只拉 tags+facets（实测 `metaLoaded.actors=false`）。
+- **轮询/刷新失败补提示**：`loadJobs` 与导入 tick 的静默 catch 改走 `pollErr`（同类 30 秒一次）；详情刷新失败、合并后刷新失败各自出 toast。
+- **库体检入口**：设置页新增「库体检」分页 + `POST /api/maintenance/checkup?fix=`，只读报告含孤儿封面文件 / 重号组 / 坏头像 / 无封面 / 缺元数据 / 无番号 / 悬挂关联行 / 删除快照数，`fix=true` 才动手；`PurgeOrphanFiles` 拆成 `ScanOrphanFiles` + `DeleteOrphans` 复用扫描逻辑。
+- 验证：`./build.sh --dev` sha256 `667531a5c4ce` 三处一致、dev api 200；`POST /api/maintenance/checkup` → 200 `{movieCount:6,noMeta:1,orphanFiles:0,dupGroups:0,missingAvatars:0,trashSnapshots:7,applied:null}`；浏览器进「库体检」分页 8 个统计格与 API 一致、`cuClean` 时「修复」按钮禁用、零控制台错误；片库页筛选弹窗实测 noMeta 6→1 部、年份区间 6→5 部、胶囊可点清除、sort=release/duration 顺序正确。单元测试 120/120 全绿。
+- 剩余 P2：前端拆文件 + 统一 fetch 封装（app.js 仍是 2600+ 行单根组件）。
+
 ## 2026-12-17（P2：刮削自动重试、列表筛选表达力、/api/meta 分区）
 - **error_kind 驱动自动重试**：`FinishJobAsync` 失败写回后 `ScheduleAutoRetry` 登记，`KickJobsRunner` 在 paused 早退后挂 `AutoRetryDuePass`（借前端 2s 轮询驱动、30s 节流）；手动「全部恢复」清零计数，`ClearJobsByStatus` 同步摘除登记。新增 settings `auto_retry_transient`（默认开）/`auto_retry_max`（默认 2）/`auto_retry_counts`/`auto_retry_rl_until`，均不加列。
 - **sidecar 超时**：`SidecarLookupAsync` metadata 调用 per-request 90s CTS，超时归类 `timeout`；全局 200s 保留作硬顶（`/api/compare` 用 150s CTS）。

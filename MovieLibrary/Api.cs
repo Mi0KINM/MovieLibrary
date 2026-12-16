@@ -283,6 +283,9 @@ public static partial class Api
             return Results.Ok(new { ok = true, lockedFields = fields });
         });
 
+        // 库体检：默认只读报告，?fix=true 才真删孤儿文件 / 合并重号 / 清坏头像（见 Api.Files.cs::RunLibraryCheckup）
+        app.MapPost("/api/maintenance/checkup", (bool? fix) => Results.Ok(RunLibraryCheckup(db, postersDir, fix ?? false)));
+
         // /api/meta 曾是一个巨型聚合包：任何写操作 BumpMeta 就要整包重算 + 整包重传，而包里最贵的是
         // composites（每个复合标签一次 COUNT）与 actors（每人一次 GfriendsIndex.Lookup）——万级库下这两块
         // 才是真成本，且大多数请求并不需要它们。按分区拆开后各自缓存，只重算/只传输当前 section 要的那块；

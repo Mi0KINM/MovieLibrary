@@ -125,6 +125,7 @@ const app = createApp({
       tagInput: '', saving: false,
       scrape: { code: '', ct: '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [], trace: null },
       settingsTab: 'scrape',
+      cu: { busy: false, fixing: false, report: null, err: '', fixedMsg: '' },
       scrapeCfg: { amaneBaseUrl: 'http://127.0.0.1:18000', amaneToken: '', amaneExe: '', concurrency: 4, backend: 'sidecar', scrapeContentType: '', busy: false, ok: null, msg: '' },
       ctList: Object.entries(NET_CT).map(([k, v]) => ({ k, v })),
       sidecar: { installed: false, venvReady: false, running: false, ownedByApp: false, pid: null, version: '', amane: '', runningVersion: '', runningAmane: '', drift: false, port: 0, baseUrl: '', dir: '', logTail: '', autoStart: true, busy: false },
@@ -137,7 +138,7 @@ const app = createApp({
       scrapeJobs: [], jobCounts: { running: 0, queued: 0, hold: 0, done: 0, fail: 0 }, jobTotal: 0,
       jobsPaused: false, jobsBusy: false,
       jobAdd: '', jobsTimer: null, jobsIdle: 0,
-      detailScrape: { active: false, code: '' }, detailScrapeTimer: null,
+      detailScrape: { active: false, code: '' }, detailWatch: null, pollErrAt: {}, jobsPrimed: false,
       cmp: { open: false, busy: false, ready: false, err: '', code: '', movieId: 0, raw: {}, route: [], fieldSources: {}, selections: {}, loadAll: false },
       metaDirty: false, metaFlushTimer: null,
       lightbox: { open: false, index: 0 },
@@ -184,6 +185,8 @@ const app = createApp({
       return out;
     },
     advCount() { return this.advChips.length; },
+    // 三样可修项全为 0 时「修复」没有意义，直接禁掉，免得用户点了以为没反应
+    cuClean() { const r = this.cu.report; return !r || (r.orphanFiles === 0 && r.dupGroups === 0 && r.missingAvatars === 0); },
     facetTitle() {
       if (this.section === 'companies') return this.companyTab === 'company' ? '制作商' : '发行商';
       return { actors: '演员', tags: '分类' }[this.section] || '';
@@ -476,7 +479,6 @@ const app = createApp({
     clearInterval(this.jobsTimer);
     clearTimeout(this.metaFlushTimer);
     clearInterval(this.impTimer);
-    clearInterval(this.detailScrapeTimer);
     clearTimeout(this.toastTimer);
     clearTimeout(this.searchTimer);
   },
@@ -547,6 +549,21 @@ const app = createApp({
       const keys = k === 'all' ? ['minRate', 'maxRate', 'yearFrom', 'yearTo', 'minDur', 'maxDur', 'noPoster', 'noMeta'] : [k];
       keys.forEach(key => { f[key] = (key === 'noPoster' || key === 'noMeta') ? false : (key === 'minRate' || key === 'maxRate' ? 0 : ''); });
       this.reload();
+    },
+    async runCheckup(fix) {
+      if (this.cu.busy || this.cu.fixing) return;
+      if (fix) this.cu.fixing = true; else this.cu.busy = true;
+      this.cu.err = ''; this.cu.fixedMsg = '';
+      try {
+        // 修复要遍历整个 posters/ 并可能合并重号，万级库下不快，超时放宽到 5 分钟
+        const r = await api('/api/maintenance/checkup' + (fix ? '?fix=true' : ''), { method: 'POST' }, fix ? 300000 : 180000);
+        this.cu.report = r;
+        if (fix && r.applied) {
+          this.cu.fixedMsg = `已修复：删除孤儿文件 ${r.applied.orphanFilesDeleted} 个 · 重号合并${r.applied.duplicatesMerged ? '完成' : '无需处理'} · 清空坏头像 ${r.applied.avatarsCleared} 个`;
+          await Promise.all([this.reload(), this.loadMeta()]);
+        }
+      } catch (e) { this.cu.err = e.message; }
+      finally { this.cu.busy = false; this.cu.fixing = false; }
     },
     buildQuery() {
       const p = new URLSearchParams();
@@ -769,6 +786,8 @@ const app = createApp({
       if (this.settingsTab === 'net' && !this.net.loaded && !this.net.loading) this.loadNet(false);
       if (this.settingsTab === 'routes' && !this.routesCfg.loaded && !this.routesCfg.loading) this.loadRoutes();
       if (this.settingsTab === 'scrape' && !this.siteCfg.loaded && !this.siteCfg.loading) this.loadSiteConfig();
+      // 体检是只读的，进分页就自动扫一次，省掉「点进来还要再点一下」
+      if (this.settingsTab === 'checkup' && !this.cu.report && !this.cu.busy && !this.cu.fixing) this.runCheckup(false);
     },
     filterByActor(name) {
       this.actorDetail = null; this.actorInfoEdit = null; this.actorReturn = null;
@@ -1744,7 +1763,7 @@ const app = createApp({
             else this.showToast(`已导入 ${j.doneCount} 部作品${failed ? `，${failed} 个失败` : ''}`);
             if (j.status === 'done' && !failed) setTimeout(() => { this.imp.job = null; }, 1500);
           }
-        } catch (e) { }
+        } catch (e) { this.pollErr('导入进度轮询', e); }
       };
       this.impTimer = setInterval(tick, 1200);
       tick();
@@ -2285,14 +2304,29 @@ const app = createApp({
         this.jobsPaused = !!data.paused;
         const active = this.jobCounts.running + this.jobCounts.queued;
         this.jobsIdle = active ? 0 : this.jobsIdle + 1;
+        // 详情抽屉的重刮进度复用这一次结果，不再自己开第二条 2s 轮询；
+        // 终态时它会同步 flushMeta，所以下面要跳过重复的那一次
+        const watching = this.detailWatch;
+        this.tickDetailScrape(this.scrapeJobs);
+        const tickFlushed = watching && !this.detailWatch;
+        // 首次轮询拿到的 done 计数不是「刚刮完」：库里有历史记录时每次启动都会白拉一次全量 meta
+        if (!this.jobsPrimed) { this.jobsPrimed = true; return; }
         // 每刮完一条就重拉全量 meta 与首页列表会让批量期间一直在重渲染，改成标脏去抖
         if (this.jobCounts.done > prevDone) {
           this.markMetaDirty();
-          if (!active) this.flushMeta();
-        } else if (prevActive > 0 && !active) {
+          if (!active && !tickFlushed) this.flushMeta();
+        } else if (prevActive > 0 && !active && !tickFlushed) {
           this.flushMeta();
         }
-      } catch (e) { }
+      } catch (e) { this.pollErr('刮削状态轮询', e); }
+    },
+    // 轮询类失败原先一律静默吞掉，看起来和「没有新进度」一模一样：进度条冻住却没有任何解释。
+    // 统一走这里，同类错误 30 秒只提示一次，免得每 2 秒弹一个 toast。
+    pollErr(kind, e) {
+      const now = Date.now();
+      if (now - (this.pollErrAt[kind] || 0) < 30000) return;
+      this.pollErrAt[kind] = now;
+      this.showToast(kind + '失败：' + (e && e.message ? e.message : e));
     },
     markMetaDirty() {
       this.metaDirty = true;
@@ -2336,35 +2370,39 @@ const app = createApp({
       }
       this.pollDetailScrape(code, baseId);
     },
+    // 只登记要看的那一条，真正的轮询由 loadJobs 那一条 2s 定时器驱动（原来抽屉自己再开一条，
+    // 两条打同一个 /api/scrape/jobs：请求翻倍，还会各自触发一次 meta 重拉）
     pollDetailScrape(code, baseId) {
-      clearInterval(this.detailScrapeTimer);
-      let trackId = 0;
-      this.detailScrapeTimer = setInterval(async () => {
-        let items;
-        try { items = (await api('/api/scrape/jobs')).items || []; } catch (e) { return; }
-        const cand = items.filter(x => x.code === code);
-        let j = trackId ? cand.find(x => x.id === trackId) : null;
-        if (!j) {
-          j = cand.find(x => x.id > baseId)
-            || cand.find(x => x.status === 'running' || x.status === 'queued' || x.status === 'hold')
-            || cand.reduce((a, x) => (!a || x.id > a.id ? x : a), null);
-          if (j) trackId = j.id;
-        }
-        // 记录被清空视为结束，避免空转
-        if (!j) { this.stopDetailScrape(); return; }
-        if (j.status === 'running' || j.status === 'queued' || j.status === 'hold') return;
-        this.stopDetailScrape();
-        if (this.detail && this.detail.code === code) {
-          try { this.detail = await api('/api/movies/' + this.detail.id); } catch (e) { }
-        }
-        this.metaDirty = true;
-        this.flushMeta();
-        this.showToast(j.status === 'done' ? '重新刮削完成：' + code : '刮削失败：' + (j.message || code));
-      }, 2000);
+      this.detailWatch = { code, baseId, trackId: 0 };
+      this.tickDetailScrape(this.scrapeJobs);
+    },
+    async tickDetailScrape(items) {
+      const w = this.detailWatch;
+      if (!w) return;
+      const code = w.code;
+      const cand = (items || []).filter(x => x.code === code);
+      let j = w.trackId ? cand.find(x => x.id === w.trackId) : null;
+      if (!j) {
+        j = cand.find(x => x.id > w.baseId)
+          || cand.find(x => x.status === 'running' || x.status === 'queued' || x.status === 'hold')
+          || cand.reduce((a, x) => (!a || x.id > a.id ? x : a), null);
+        if (j) w.trackId = j.id;
+      }
+      // 记录被清空视为结束，避免空转
+      if (!j) { this.stopDetailScrape(); return; }
+      if (j.status === 'running' || j.status === 'queued' || j.status === 'hold') return;
+      this.stopDetailScrape();
+      // 以下都在第一个 await 之前同步发生，loadJobs 才能靠 detailWatch 是否被清掉判断「这一轮已经刷过了」
+      this.metaDirty = true;
+      this.flushMeta();
+      this.showToast(j.status === 'done' ? '重新刮削完成：' + code : '刮削失败：' + (j.message || code));
+      if (this.detail && this.detail.code === code) {
+        try { this.detail = await api('/api/movies/' + this.detail.id); }
+        catch (e) { this.showToast('详情刷新失败：' + e.message); }
+      }
     },
     stopDetailScrape() {
-      clearInterval(this.detailScrapeTimer);
-      this.detailScrapeTimer = null;
+      this.detailWatch = null;
       this.detailScrape = { active: false, code: '' };
     },
     cmpBase(g) {
@@ -2445,7 +2483,7 @@ const app = createApp({
           const r = await api(`/api/movies/${m.id}/merge-media`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ coverUrls: coverRow ? coverRow.urls : null, stillUrls: stillRow ? stillRow.urls : null, replaceStills: !!stillRow }) }, 300000);
           if (!r.ok) this.showToast(r.error || '媒体合并失败');
         }
-        try { this.detail = await api('/api/movies/' + m.id); } catch (e) { }
+        try { this.detail = await api('/api/movies/' + m.id); } catch (e) { this.showToast('合并已写入，但详情刷新失败：' + e.message); }
         this.metaDirty = true;
         this.flushMeta();
         this.cmp.open = false;

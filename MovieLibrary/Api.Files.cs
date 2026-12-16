@@ -345,6 +345,26 @@ public static partial class Api
             return;
         }
 
+        var candidates = ScanOrphanFiles(db, postersDir);
+        if (candidates.Count == 0)
+        {
+            Log.Info("孤儿文件清理：没有发现可清理文件");
+            return;
+        }
+        Log.Info($"孤儿文件清理：准备删除 {candidates.Count} 个文件，清单如下");
+        foreach (var c in candidates.Take(500)) Log.Info("  - " + c.Rel);
+        if (candidates.Count > 500) Log.Info($"  ... 其余 {candidates.Count - 500} 个略");
+        var deleted = DeleteOrphans(postersDir, candidates);
+        Log.Info($"孤儿文件清理完成：删除 {deleted}/{candidates.Count} 个文件");
+    }
+
+    // 扫描与删除拆开：启动时的自动清理带一堆保护性早退（空库/小库/首次运行），
+    // 而设置页的「库体检」是用户显式点的，需要能先只看不动、再决定是否修
+    public static List<(string Full, string Rel)> ScanOrphanFiles(Db db, string postersDir)
+    {
+        var candidates = new List<(string Full, string Rel)>();
+        if (!Directory.Exists(postersDir)) return candidates;
+        using var conn = db.Open();
         var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         using (var cmd = conn.CreateCommand())
         {
@@ -363,7 +383,6 @@ public static partial class Api
                 while (r.Read()) referenced.Add(RelativeUrl(r.GetString(0)));
         }
 
-        var candidates = new List<(string Full, string Rel)>();
         foreach (var dir in Directory.EnumerateDirectories(postersDir))
         {
             var dirName = Path.GetFileName(dir);
@@ -379,27 +398,103 @@ public static partial class Api
                 if (!referenced.Contains(rel)) candidates.Add((file, rel));
             }
         }
-        if (candidates.Count == 0)
-        {
-            Log.Info("孤儿文件清理：没有发现可清理文件");
-            return;
-        }
-        Log.Info($"孤儿文件清理：准备删除 {candidates.Count} 个文件（引用 {referenced.Count} 个），清单如下");
-        foreach (var c in candidates.Take(500)) Log.Info("  - " + c.Rel);
-        if (candidates.Count > 500) Log.Info($"  ... 其余 {candidates.Count - 500} 个略");
+        return candidates;
+    }
+
+    // 删完顺手收掉空掉的 posters/{id}/ 目录，否则会攒出一堆空壳
+    public static int DeleteOrphans(string postersDir, List<(string Full, string Rel)> candidates)
+    {
         var deleted = 0;
         foreach (var (full, rel) in candidates)
         {
             try { File.Delete(full); deleted++; }
             catch (Exception ex) { Log.Error("删除孤儿文件失败：" + rel, ex); }
         }
-        foreach (var dir in Directory.EnumerateDirectories(postersDir))
+        if (Directory.Exists(postersDir))
+            foreach (var dir in Directory.EnumerateDirectories(postersDir))
+            {
+                var dirName = Path.GetFileName(dir);
+                if (dirName.Length == 0 || !dirName.All(char.IsDigit)) continue;
+                try { if (!Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir); } catch { }
+            }
+        return deleted;
+    }
+
+    // 库体检：孤儿文件清理 / 重号合并 / 头像自愈原先只在启动时静默跑，跑完什么结果都看不到。
+    // 这里把它们变成用户能先看报告、再决定修不修的入口——fix=false 时一个字节都不动。
+    public static object RunLibraryCheckup(Db db, string postersDir, bool fix)
+    {
+        using var conn = db.Open();
+        long Scalar(string sql)
         {
-            var dirName = Path.GetFileName(dir);
-            if (dirName.Length == 0 || !dirName.All(char.IsDigit)) continue;
-            try { if (!Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir); } catch { }
+            using var c = conn.CreateCommand();
+            c.CommandText = sql;
+            return Convert.ToInt64(c.ExecuteScalar() ?? 0L);
         }
-        Log.Info($"孤儿文件清理完成：删除 {deleted}/{candidates.Count} 个文件");
+        var movieCount = Scalar("SELECT COUNT(*) FROM movies WHERE deleted_at IS NULL");
+        var noPoster = Scalar("SELECT COUNT(*) FROM movies WHERE deleted_at IS NULL AND poster = ''");
+        var noMeta = Scalar("SELECT COUNT(*) FROM movies WHERE deleted_at IS NULL AND (duration = 0 OR release_date = '')");
+        var noCode = Scalar("SELECT COUNT(*) FROM movies WHERE deleted_at IS NULL AND code = ''");
+        // 关联表里的悬挂行：ReplaceActors 是唯一写入口，正常不该有，有了说明哪条路径绕过了它
+        var orphanActorRows = Scalar("SELECT COUNT(*) FROM movie_actors a WHERE NOT EXISTS(SELECT 1 FROM movies m WHERE m.id = a.movie_id)");
+
+        // 重号与查重同一口径（NOCASE 折叠），列出 id 才知道要合哪几条
+        var dupCodes = new List<object>();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT code COLLATE NOCASE AS c, COUNT(*) AS n, group_concat(id) AS ids FROM movies WHERE deleted_at IS NULL AND code <> '' GROUP BY c HAVING n > 1 ORDER BY n DESC LIMIT 50";
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) dupCodes.Add(new { code = r.GetString(0), count = r.GetInt32(1), ids = r.GetString(2) });
+        }
+
+        var orphans = ScanOrphanFiles(db, postersDir);
+
+        // avatar 指向已不存在的文件：后台批量任务会重下，但「坏了多少个」此前无处可看
+        var missingAvatars = new List<string>();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT name, avatar FROM actor_info WHERE avatar <> ''";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var rel = RelativeUrl(r.GetString(1));
+                if (rel.Length == 0) continue;
+                var full = Path.Combine(postersDir, rel.Replace('/', Path.DirectorySeparatorChar));
+                if (!File.Exists(full)) missingAvatars.Add(r.GetString(0));
+            }
+        }
+
+        var backups = Path.Combine(Path.GetDirectoryName(db.DbPath)!, "backups");
+        var trashSnapshots = Directory.Exists(backups) ? Directory.GetDirectories(backups, "delete-*").Length : 0;
+
+        object? fixedResult = null;
+        if (fix)
+        {
+            var deleted = DeleteOrphans(postersDir, orphans);
+            var merged = MergeDuplicateMovieCodes(db, postersDir);
+            RepairMissingActorAvatars(db, postersDir);
+            BumpMeta();
+            fixedResult = new { orphanFilesDeleted = deleted, duplicatesMerged = merged, avatarsCleared = missingAvatars.Count };
+        }
+        return new
+        {
+            movieCount,
+            noPoster,
+            noMeta,
+            noCode,
+            orphanActorRows,
+            orphanFiles = orphans.Count,
+            orphanSample = orphans.Take(20).Select(o => o.Rel).ToArray(),
+            dupGroups = dupCodes.Count,
+            dupCodes,
+            missingAvatars = missingAvatars.Count,
+            missingAvatarSample = missingAvatars.Take(20).ToArray(),
+            trashSnapshots,
+            trashKeep = TrashKeep,
+            fix,
+            // 不能叫 fixed：那是 C# 关键字，匿名对象成员名会直接编译不过
+            applied = fixedResult
+        };
     }
 
     // 启动自愈：把 avatar 指向已不存在文件的行清空，使后台批量任务能重新下载（修复历史被误删的头像）

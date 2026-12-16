@@ -1163,3 +1163,9 @@ input, select, textarea { font-family: inherit; }
 .adv-num { width: 96px; flex: none; }
 .adv-check { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
 .adv-badge { display: inline-block; min-width: 16px; margin-left: 6px; padding: 0 4px; border-radius: 8px; background: var(--accent, #e0a63c); color: var(--accent-ink, #201605); font-size: 11px; font-weight: 700; font-style: normal; line-height: 16px; text-align: center; }
+
+/* 库体检报告明细 */
+.cu-detail { margin-top: 12px; display: flex; flex-direction: column; gap: 10px; }
+.cu-detail b { display: block; margin-bottom: 4px; font-size: 12px; color: var(--muted, #8b93a7); }
+.cu-detail ul { margin: 0; padding-left: 18px; max-height: 180px; overflow: auto; font-size: 12px; line-height: 1.7; }
+.cu-detail li { word-break: break-all; }
