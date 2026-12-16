@@ -86,10 +86,11 @@ const app = createApp({
     return {
       movies: [], total: 0, page: 1, pageSize: 30, loading: false,
       batch: { on: false, sel: [], busy: false },
-      meta: { tags: [], years: [], series: [], seriesFacets: [], labelFacets: [], actors: [], tagRules: [], seriesRules: [], deletedTags: [], tagGroups: {}, composites: [], stats: { total: 0, avg: 0, thisYear: 0 } },
-      filters: { q: '', tags: [], series: '', cast: '', label: '', minRate: 0, year: '', sort: 'added' },
+      meta: { tags: [], years: [], series: [], seriesFacets: [], labelFacets: [], companyFacets: [], actors: [], tagRules: [], seriesRules: [], deletedTags: [], tagGroups: {}, composites: [], stats: { total: 0, avg: 0, thisYear: 0 } },
+      filters: { q: '', tags: [], series: '', cast: '', label: '', company: '', minRate: 0, year: '', sort: 'added' },
       section: 'library',
       facetTab: 'tags',
+      companyTab: 'label',
       // 分类页/选择器长列表分批显示：万级库下标签约 3000、系列约 2000、发行商约 1500，
       // 一次性渲染会造出上万个 DOM 节点（每个 chip 还带 transition），首帧布局卡数秒
       facetLimit: 80, facetExpanded: {},
@@ -114,6 +115,7 @@ const app = createApp({
       modal: {
         open: false, mode: 'add', editId: null,
         form: { title: '', year: '', director: '', cast: '', company: '', series: '', originalTitle: '', label: '', source: '', code: '', releaseDate: '', duration: '', rating: 0, tags: [], review: '', comment: '', posterLink: '' },
+        locks: [],
         poster: '', posterFile: null, posterPreview: ''
       },
       tagInput: '', saving: false,
@@ -137,7 +139,9 @@ const app = createApp({
       lightbox: { open: false, index: 0 },
       dragIndex: null, dropIndex: null, hlBusy: false,
       imp: { open: false, busy: false, root: '', items: [], scanned: false, msg: '', job: null }, impTimer: null,
-      toast: null, toastTimer: null, searchTimer: null, pendingLoad: false
+      toast: null, toastTimer: null, searchTimer: null, pendingLoad: false,
+      // 批次报告：按需拉取（含时间窗与按站命中率），不跟 jobs 一起轮询
+      report: null, reportDays: 0, reportBusy: false
     };
   },
   computed: {
@@ -160,10 +164,11 @@ const app = createApp({
         : ('前缀 ' + ed.prefix + ' 全部影片');
     },
     hasFilter() {
-      return this.filters.q || this.filters.tags.length || this.filters.series || this.filters.cast || this.filters.label || this.filters.minRate > 0 || this.filters.year;
+      return this.filters.q || this.filters.tags.length || this.filters.series || this.filters.cast || this.filters.label || this.filters.company || this.filters.minRate > 0 || this.filters.year;
     },
     facetTitle() {
-      return { actors: '演员', tags: '分类', companies: '发行商' }[this.section] || '';
+      if (this.section === 'companies') return this.companyTab === 'company' ? '制作商' : '发行商';
+      return { actors: '演员', tags: '分类' }[this.section] || '';
     },
     groupNameList() {
       return this.orderedGroupNames.filter(g => g !== '未分组');
@@ -357,7 +362,9 @@ const app = createApp({
     },
     companyFiltered() {
       const q = this.filters.q.toLowerCase();
-      const list = this.meta.labelFacets || [];
+      // 发行商 = label（amane publisher），制作商 = company（amane studio）。
+      // company 一直有数据但此前没有任何浏览入口，只能靠搜索框 LIKE 命中
+      const list = (this.companyTab === 'company' ? this.meta.companyFacets : this.meta.labelFacets) || [];
       if (!q) return list;
       return list.filter(f => f.name.toLowerCase().includes(q));
     },
@@ -510,6 +517,7 @@ const app = createApp({
       if (this.filters.series) p.set('series', this.filters.series);
       if (this.filters.cast) p.set('cast', this.filters.cast);
       if (this.filters.label) p.set('label', this.filters.label);
+      if (this.filters.company) p.set('company', this.filters.company);
       if (this.filters.minRate > 0) p.set('minRate', this.filters.minRate);
       if (this.filters.year) p.set('year', this.filters.year);
       p.set('sort', this.filters.sort);
@@ -725,10 +733,64 @@ const app = createApp({
       this.reload();
     },
     pickLabelFacet(name) {
-      this.filters.label = name;
+      this.filters.label = this.companyTab === 'company' ? '' : name;
+      this.filters.company = this.companyTab === 'company' ? name : '';
       this.section = 'library';
       this.reload();
     },
+    setCompanyTab(t) {
+      if (this.companyTab === t) return;
+      this.companyTab = t;
+      this.facetFocus = null;
+      this.filters.q = '';
+    },
+    // 可锁字段：与后端 MovieLockableFields 一致。rating/review/comment 不在其中，
+    // 刮削本来就不覆盖它们
+    lockableFields() {
+      return [
+        { k: 'title', t: '片名' }, { k: 'originalTitle', t: '原题' }, { k: 'code', t: '番号' },
+        { k: 'cast', t: '演员' }, { k: 'director', t: '导演' }, { k: 'company', t: '制作商' },
+        { k: 'label', t: '发行商' }, { k: 'series', t: '系列' }, { k: 'releaseDate', t: '发行日' },
+        { k: 'year', t: '年份' }, { k: 'duration', t: '时长' }, { k: 'source', t: '来源' },
+        { k: 'tags', t: '标签' }
+      ];
+    },
+    async toggleMovieLock(k) {
+      const id = this.modal.editId;
+      if (!id) return;
+      const cur = this.modal.locks || [];
+      const next = cur.includes(k) ? cur.filter(x => x !== k) : [...cur, k];
+      this.modal.locks = next;
+      try {
+        const r = await api(`/api/movies/${id}/locks`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fields: next }) });
+        this.modal.locks = r.lockedFields || next;
+        // 内存列表是加锁前抓的，不回写的话重开编辑弹窗显示的是旧锁态，
+        // 用户以为没存上再点一次就等于把刚加的锁解掉
+        const row = this.movies.find(m => m.id === id);
+        if (row) row.lockedFields = [...this.modal.locks];
+      } catch (e) {
+        this.modal.locks = cur;
+        this.showToast(e.message);
+      }
+    },
+    // 误删恢复：删除接口回传快照目录名与 id 列表，这里原样回传即可精确还原（含封面目录）
+    async restoreMovies(dir, ids) {
+      if (!dir || !ids?.length) return;
+      try {
+        const r = await api('/api/movies/restore', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dir, ids }) });
+        await Promise.all([this.loadMovies(true), this.loadMeta()]);
+        this.batch.sel = [];
+        this.showToast('已恢复 ' + r.restored + ' 部' + (r.skipped ? '（跳过 ' + r.skipped + '）' : ''));
+      } catch (e) { this.showToast(e.message); }
+    },
+    async loadReport() {
+      this.reportBusy = true;
+      try {
+        this.report = await api('/api/scrape/report' + (this.reportDays > 0 ? '?days=' + this.reportDays : ''));
+      } catch (e) { this.showToast(e.message); }
+      finally { this.reportBusy = false; }
+    },
+    setReportDays(d) { this.reportDays = d; this.loadReport(); },
     goFacet(section, name) {
       this.detail = null;
       this.facetFocus = name;
@@ -1280,7 +1342,7 @@ const app = createApp({
       this.toggleTag(t);
     },
     clearFilters() {
-      this.filters = { q: '', tags: [], series: '', cast: '', label: '', minRate: 0, year: '', sort: this.filters.sort };
+      this.filters = { q: '', tags: [], series: '', cast: '', label: '', company: '', minRate: 0, year: '', sort: this.filters.sort };
       this.reload();
     },
     openDetail(m) { this.detail = m; },
@@ -1288,20 +1350,20 @@ const app = createApp({
       return { title: '', year: '', director: '', cast: '', company: '', series: '', originalTitle: '', label: '', source: '', code: '', releaseDate: '', duration: '', rating: 0, tags: [], review: '', comment: '', posterLink: '' };
     },
     openAdd() {
-      this.modal = { open: true, mode: 'add', editId: null, form: this.blankForm(), poster: '', posterFile: null, posterPreview: '' };
+      this.modal = { open: true, mode: 'add', editId: null, locks: [], form: this.blankForm(), poster: '', posterFile: null, posterPreview: '' };
       this.tagInput = '';
       this.resetScrape('');
       nextTick(() => this.$refs.titleInput?.focus());
     },
     openScrape() {
-      this.modal = { open: true, mode: 'scrape', editId: null, form: this.blankForm(), poster: '', posterFile: null, posterPreview: '' };
+      this.modal = { open: true, mode: 'scrape', editId: null, locks: [], form: this.blankForm(), poster: '', posterFile: null, posterPreview: '' };
       this.tagInput = '';
       this.resetScrape('');
       nextTick(() => this.$refs.scrapeInput?.focus());
     },
     openEdit(m) {
       this.modal = {
-        open: true, mode: 'edit', editId: m.id,
+        open: true, mode: 'edit', editId: m.id, locks: [...(m.lockedFields || [])],
         form: {
           title: m.title, year: m.year ? String(m.year) : '', director: m.director,
           cast: m.cast, company: m.company, series: m.series,
@@ -1446,27 +1508,29 @@ const app = createApp({
     async batchDelete() {
       const ids = this.batch.sel.slice();
       if (!ids.length || this.batch.busy) return;
-      if (!confirm('将选中的 ' + ids.length + ' 部影片彻底删除？记录与封面、剧照文件一并清除，不可恢复。')) return false;
+      if (!confirm('将选中的 ' + ids.length + ' 部影片彻底删除？记录与封面、剧照文件一并清除。')) return false;
       this.batch.busy = true;
       try {
         const r = await api('/api/movies/batch-delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids }) });
         this.batch.sel = [];
         await Promise.all([this.loadMovies(true), this.loadMeta()]);
-        this.showToast('已删除 ' + r.deleted + ' 部' + (r.skipped ? '（跳过 ' + r.skipped + ' 部）' : ''));
+        this.showToast('已删除 ' + r.deleted + ' 部' + (r.skipped ? '（跳过 ' + r.skipped + ' 部）' : ''),
+          r.restoreDir ? '恢复' : '', r.restoreDir ? () => this.restoreMovies(r.restoreDir, r.restoreIds) : null, 12000);
         return true;
       } catch (e) { this.showToast(e.message); return false; }
       finally { this.batch.busy = false; }
     },
     async removeMovie(m) {
-      if (!confirm('彻底删除《' + (m.title || m.code || '未命名') + '》？记录与封面、剧照文件一并清除，不可恢复。')) return;
+      if (!confirm('彻底删除《' + (m.title || m.code || '未命名') + '》？记录与封面、剧照文件一并清除。')) return;
       try {
-        await api('/api/movies/' + m.id, { method: 'DELETE' });
+        const r = await api('/api/movies/' + m.id, { method: 'DELETE' });
         this.movies = this.movies.filter(x => x.id !== m.id);
         this.total = Math.max(0, this.total - 1);
         if (this.detail?.id === m.id) this.detail = null;
         this.batch.sel = this.batch.sel.filter(id => id !== m.id);
         this.loadMeta();
-        this.showToast(`已删除《${m.title}》`);
+        this.showToast(`已删除《${m.title}》`, r.restoreDir ? '恢复' : '',
+          r.restoreDir ? () => this.restoreMovies(r.restoreDir, r.restoreIds) : null, 12000);
       } catch (e) {
         this.showToast(e.message);
       }

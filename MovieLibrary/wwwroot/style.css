@@ -1139,3 +1139,17 @@ input, select, textarea { font-family: inherit; }
   .sj-col:last-child { border-bottom: none; }
   .sj-list { height: clamp(130px, calc(100vh - 350px), 290px); }
 }
+
+/* 批次报告：时间窗胶囊 + 汇总行 + 按站命中率表 */
+.sj-report { padding: 10px 14px 14px; border-bottom: 1px solid var(--border-soft); }
+.sj-rp-hint, .sj-rp-sum { margin: 8px 0 0; font-size: 12px; line-height: 1.7; color: var(--muted); }
+.sj-rp-sum { color: var(--text); }
+.sj-rp-sites { width: 100%; margin-top: 10px; border-collapse: collapse; font-size: 12px; }
+.sj-rp-sites th, .sj-rp-sites td { padding: 4px 8px; text-align: left; border-bottom: 1px solid var(--border-soft); white-space: nowrap; }
+.sj-rp-sites th { color: var(--faint); font-weight: 500; }
+.sj-rp-sites td.bad { color: var(--danger, #e5484d); font-weight: 600; }
+.sj-rp-reason { white-space: normal !important; color: var(--muted); max-width: 420px; }
+
+/* 影片字段锁：编辑弹窗内一排胶囊，点一下即存，不占每个字段的行 */
+.lock-hint { margin-left: 6px; font-size: 11px; font-weight: 400; color: var(--faint); }
+.lockchips { padding: 2px 0; }

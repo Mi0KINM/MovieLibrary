@@ -29,6 +29,14 @@
 - 覆盖索引带谓词时**部分索引条件必须与查询谓词一致**才会被选中：`ux_movies_code_active` 定义是 `WHERE deleted_at IS NULL AND code <> ''`，番号去重查询只写 `code=? COLLATE NOCASE` 时是 44.99ms 全表 SCAN，补上 `AND code <> ''` 才变成 0.00ms 的 `SEARCH USING INDEX`（单补 COLLATE 或单补 `code<>''` 都不够，两者齐了才命中）。改去重/查重 SQL 时照抄索引的 WHERE。
 - **番号入库前一律经 `Api.NormCode` 归一**（trim + 转大写；FC2 家族再收敛）：`Fc2Rx` 把 `FC2PPV1234567 / FC2-1234567 / fc2 ppv 1234567 / FC2_1234567` 全归一成 `FC2-PPV-<数字>`，否则同一部片会因 PPV 写法差异绕过查重与 `ux_movies_code_active` 唯一索引落成重复条目。NormCode 是所有入口（手动增改、nfo、单片/批量刮削、文件夹导入）与落库侧（`Api.Data.cs::BindInput`）的唯一收敛点；刮削回填的 `lk.Code` 取 amane 的 `number`，但 BindInput 落库时会再过一次 NormCode、去重用的也是已 NormCode 的 query，两侧都规范。改番号解析/查重时认准这个 chokepoint，别在别处另起一套归一。
 
+## 检索口径与数据安全（2026-12-16 起）
+- **演员检索一律走 `movie_actors` 关联表**，`movies.cast` 只是显示用的冗余字符串。`/api/meta` 的演员聚合、`BuildMovieFilter` 的 cast 条件、演员详情页的作品查询三处都是关联表精确匹配（`idx_movie_actors_name`）；别再写 `cast LIKE '%name%'`（子串误命中 + 走不了索引）或在 C# 里 split 出另一套计数（会出现「演员墙 12 部、点进去 13 部」）。写入 chokepoint 是 `Api.ReplaceActors(conn, movieId, cast)`：InsertMovie / PUT /api/movies/{id} / 刮削写回都调它，刮削路径必须传**实际落库的 cast**（`cmd.Parameters["$cast"]`）而不是刮削结果，否则锁了 cast 仍会把站点值写进关联表。存量库靠 `Program.cs` 的 `Api.BackfillMovieActors(db)` 一次性回填（settings `movie_actors_backfilled`）。**回填不要包大事务**：`ReplaceActors` 自建命令不绑外层事务，包了会让首启直接崩掉整个应用（实测 exit=7、api 000、日志一条都没有），失败要 try/catch 吞掉且**不写标记**以便下次启动重试。
+- **影片字段锁 `movies.locked_fields`**（JSON 数组，白名单 `Api.MovieLockableFields` 13 项）：刮削写回按锁保留 `old.*`，挡住「重刮把手工改对的标题/演员/发行日冲掉」。rating/review/comment 不在白名单——刮削本来就保留它们，锁了是空操作。`POST /api/movies/{id}/locks` 立即落库（不等编辑弹窗保存），所以前端 `toggleMovieLock` 成功后必须把结果**回写 `this.movies` 对应行**：列表是加锁前抓的，不回写则同一会话内重开编辑弹窗显示旧锁态，用户以为没存上再点一次等于解锁。胶囊行只在 `modal.mode==='edit'` 渲染。
+- **删除有快照可恢复**：单条 DELETE 与 batch-delete 把行数据 + tags/actors/attachments 落成 `backups/delete-<时间戳>/movie-<id>.json`，`posters/{id}` 整目录 `Directory.Move` 进快照而不是删（只恢复 db 行会恢复出一堆没封面的条目；批前在线备份是整库级且不含 posters，救不了单条误删）。保留最新 `TrashKeep`(30) 份。`POST /api/movies/restore` 按 `{dir, ids}` 还原：dir 必须是单段 `delete-*`（挡路径穿越），列名按 `PRAGMA table_info(movies)` 白名单，影片用**原 id** 重插（movies 是 AUTOINCREMENT 故 id 不复用，且 path 嵌着 `/posters/{id}/`），attachments 不指定 id（自增 id 可能已被占用）。删除接口回传 `restoreDir/restoreIds`，toast 给 12 秒「恢复」按钮。
+- **制作商 = `movies.company`（amane studio），发行商 = `label`（amane publisher）**，两个不同维度：`/api/meta` 同时出 `companyFacets` 与 `labelFacets`，发行商分区顶部用胶囊 tab（`companyTab`）复用同一套 actor-grid，`facetTitle`/卡片 title/`companyFiltered` 都跟着 tab 变。**加筛选维度时 `.active-filters` 的胶囊别漏**（cast/label/company 三个都要），漏了会「列表被筛到 1 部却看不出被筛了、也无法一键清除」。
+- **批次报告**（刮削页 `.sj-report`）：时间窗 `?days=` + 摘要 + 按站表。按站数据解析自 `movies.scrape_report.perSite`，`status=='unregistered'` 的站**不计入分母**（根本没查过，算进去稀释命中率）。按需拉取，不跟 `/api/scrape/jobs` 的 2 秒轮询一起跑。
+- 封面落盘（base64 解码 + 缩略图，自带连接）与剧照下载（网络，内部并发 6）并行；但 `AddSamplesAsync` 必须留在原线程独占 conn——`SqliteConnection` 不是线程安全的，两个任务共用一个连接会炸。
+
 ## 构建部署
 ```bash
 cd MovieLibrary

@@ -87,12 +87,12 @@ public static partial class Api
             if (ctx.Request.Method != "GET" && ctx.Response.StatusCode < 400) BumpMeta();
         });
 
-        app.MapGet("/api/movies", (string? q, string?[] tag, string? series, string? cast, string? label, double? minRate, int? year, string? sort, int page, int pageSize) =>
+        app.MapGet("/api/movies", (string? q, string?[] tag, string? series, string? cast, string? label, double? minRate, int? year, string? sort, int page, int pageSize, string? company) =>
         {
             page = Math.Max(1, page);
             pageSize = Math.Clamp(pageSize, 1, 100);
             using var conn = db.Open();
-            var (whereSql, pars) = BuildMovieFilter(conn, q, tag, series, cast, label, minRate, year);
+            var (whereSql, pars) = BuildMovieFilter(conn, q, tag, series, cast, label, minRate, year, company);
             var order = sort switch
             {
                 "rating" => "m.rating DESC, m.id DESC",
@@ -132,10 +132,10 @@ public static partial class Api
         });
 
         // 批量选择的「全选」用：按当前筛选条件返回全部匹配 id（不分页）
-        app.MapGet("/api/movies/ids", (string? q, string?[] tag, string? series, string? cast, string? label, double? minRate, int? year) =>
+        app.MapGet("/api/movies/ids", (string? q, string?[] tag, string? series, string? cast, string? label, double? minRate, int? year, string? company) =>
         {
             using var conn = db.Open();
-            var (whereSql, pars) = BuildMovieFilter(conn, q, tag, series, cast, label, minRate, year);
+            var (whereSql, pars) = BuildMovieFilter(conn, q, tag, series, cast, label, minRate, year, company);
             using var cmd = conn.CreateCommand();
             cmd.CommandText = $"SELECT m.id FROM movies m {whereSql} ORDER BY m.id";
             foreach (var p in pars) cmd.Parameters.Add(new SqliteParameter(p.ParameterName, p.Value));
@@ -199,6 +199,7 @@ public static partial class Api
                 cmd.Parameters.AddWithValue("$id", id);
                 cmd.ExecuteNonQuery();
                 ReplaceTags(conn, id, input.Tags);
+                ReplaceActors(conn, id, input.Cast);
                 tx.Commit();
                 if (newPoster != old.Poster) DeletePosterFiles(old, postersDir);
                 return Results.Ok(GetMovie(conn, id));
@@ -217,9 +218,11 @@ public static partial class Api
             using var conn = db.Open();
             var movie = GetMovie(conn, id);
             if (movie is null) return Results.NotFound();
-            if (!HardDeleteMovie(conn, postersDir, id)) return Results.NotFound();
-            Log.Info($"已删除影片 #{id}《{movie.Title}》，记录与封面文件一并清除");
-            return Results.Ok(new { ok = true, id });
+            var trash = NewTrashDir(db);
+            if (!HardDeleteMovie(conn, postersDir, id, trash)) return Results.NotFound();
+            BumpMeta();
+            Log.Info($"已删除影片 #{id}《{movie.Title}》，记录与封面文件一并清除" + (trash is null ? "（快照不可用，本次不可恢复）" : ""));
+            return Results.Ok(new { ok = true, id, restoreDir = trash is null ? null : Path.GetFileName(trash), restoreIds = new[] { id } });
         });
 
         // 批量删除与单片走同一真删出口，逐条独立提交，重复 id 与不存在的记录计入 skipped
@@ -229,14 +232,44 @@ public static partial class Api
             var seen = new HashSet<int>();
             var deleted = 0;
             var skipped = 0;
+            var deletedIds = new List<int>();
+            // 整批共用一个回收目录：一次误操作可以一次性全部还原
+            var trash = NewTrashDir(db);
             foreach (var id in input.Ids ?? [])
             {
                 if (id <= 0 || !seen.Add(id)) { skipped++; continue; }
-                if (!HardDeleteMovie(conn, postersDir, id)) { skipped++; continue; }
+                if (!HardDeleteMovie(conn, postersDir, id, trash)) { skipped++; continue; }
                 deleted++;
+                deletedIds.Add(id);
                 Log.Info($"批量删除影片 #{id}，记录与封面文件一并清除");
             }
-            return Results.Ok(new { ok = true, deleted, skipped });
+            if (deleted > 0) BumpMeta();
+            return Results.Ok(new { ok = true, deleted, skipped, restoreDir = deleted > 0 && trash is not null ? Path.GetFileName(trash) : null, restoreIds = deletedIds });
+        });
+
+        // 误删恢复：删除时行数据与封面目录已整体挪进 backups/delete-<stamp>/，这里精确还原指定条目，
+        // 不做整库回滚——那会把快照之后的所有新增与编辑一起丢掉
+        app.MapPost("/api/movies/restore", (MovieRestoreInput input) =>
+        {
+            var (restored, skipped, titles) = RestoreDeletedMovies(db, postersDir, input.Dir, input.Ids ?? []);
+            if (restored > 0) BumpMeta();
+            return restored > 0
+                ? Results.Ok(new { ok = true, restored, skipped, titles })
+                : Results.BadRequest(new { ok = false, skipped, message = "没有可恢复的条目：快照不存在、已过期，或记录已被重新占用" });
+        });
+
+        // 影片字段锁：与演员页同构。锁定字段在刮削写回时保持原值，手动编辑不受限制。
+        // rating/review/comment 不在名单里——刮削本来就不覆盖它们，锁了是空操作。
+        app.MapPost("/api/movies/{id:int}/locks", (int id, MovieLocksInput input) =>
+        {
+            var fields = (input.Fields ?? []).Where(f => f is not null && MovieLockableFields.Contains(f)).Select(f => f!).Distinct().ToArray();
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE movies SET locked_fields=$lk WHERE id=$id AND deleted_at IS NULL";
+            cmd.Parameters.AddWithValue("$lk", JsonSerializer.Serialize(fields));
+            cmd.Parameters.AddWithValue("$id", id);
+            if (cmd.ExecuteNonQuery() == 0) return Results.NotFound();
+            return Results.Ok(new { ok = true, lockedFields = fields });
         });
 
         app.MapGet("/api/meta", () =>
@@ -278,18 +311,21 @@ public static partial class Api
             var labelFacets = new List<object>();
             using (var r = cmd.ExecuteReader())
                 while (r.Read()) labelFacets.Add(new { name = r.GetString(0), count = r.GetInt32(1) });
-            cmd.CommandText = "SELECT m.cast FROM movies m WHERE m.deleted_at IS NULL AND m.cast <> ''";
+            // 制作商 facet：company 列一直有数据（刮削写入 studio），此前没有任何浏览入口，只能靠搜索框 LIKE 命中
+            cmd.CommandText = "SELECT company, COUNT(*) AS n FROM movies WHERE deleted_at IS NULL AND company <> '' GROUP BY company ORDER BY n DESC, company COLLATE NOCASE";
+            var companyFacets = new List<object>();
+            using (var r = cmd.ExecuteReader())
+                while (r.Read()) companyFacets.Add(new { name = r.GetString(0), count = r.GetInt32(1) });
+            // 演员聚合走 movie_actors 关联表：与 cast 筛选同一口径（精确匹配），且不再全表扫 movies.cast 在 C# 里 split
+            cmd.CommandText = """
+                SELECT a.name, COUNT(*) AS n FROM movie_actors a
+                JOIN movies m ON m.id = a.movie_id
+                WHERE m.deleted_at IS NULL
+                GROUP BY a.name
+                """;
             var actorAgg = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             using (var r = cmd.ExecuteReader())
-                while (r.Read())
-                {
-                    foreach (var part in r.GetString(0).Split('/', '、', ',', '，', ' '))
-                    {
-                        var name = part.Trim();
-                        if (name.Length == 0) continue;
-                        actorAgg[name] = actorAgg.GetValueOrDefault(name) + 1;
-                    }
-                }
+                while (r.Read()) actorAgg[r.GetString(0)] = r.GetInt32(1);
             var actorCats = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             cmd.CommandText = "SELECT name, cat FROM actor_category";
             using (var r = cmd.ExecuteReader())
@@ -351,7 +387,7 @@ public static partial class Api
                 cc.Parameters.AddRange(cp.ToArray());
                 composites.Add(new { name = cname, level = c.Level, members = c.Members, count = Convert.ToInt32(cc.ExecuteScalar()) });
             }
-            var payload = new { tags, years, series, seriesFacets, labelFacets, actors, tagRules, seriesRules, deletedTags, tagGroups, tagGroupOrder, composites, stats = new { total, avg = Math.Round(avg, 2), thisYear } };
+            var payload = new { tags, years, series, seriesFacets, labelFacets, companyFacets, actors, tagRules, seriesRules, deletedTags, tagGroups, tagGroupOrder, composites, stats = new { total, avg = Math.Round(avg, 2), thisYear } };
             // 用构建前读到的版本号入缓存：构建期间若有写入（版本已前进），下次请求自然失效重建
             Volatile.Write(ref _metaCache, new MetaCache(ver, payload));
             return Results.Ok(payload);
@@ -664,11 +700,17 @@ public static partial class Api
                 cat = cc.ExecuteScalar() as string ?? "";
             }
             using var cmd = conn.CreateCommand();
-            // LIMIT 301 只为探测溢出：cast 是 TEXT 列，LIKE '%名%' 必然全表扫（万级库约 45ms），
-            // 高产演员一次吐上千条还会让 ReadMovies 连带 review/comment 全文与剧照全量返回。
-            // 取 301 条判断是否超 300，避免为拿总数再扫一遍全表。
-            cmd.CommandText = "SELECT m.* FROM movies m WHERE m.deleted_at IS NULL AND m.cast LIKE $like ORDER BY m.release_date DESC, m.id DESC LIMIT 301";
-            cmd.Parameters.AddWithValue("$like", "%" + name + "%");
+            // LIMIT 301 只为探测溢出。走 movie_actors 关联表精确匹配：既是索引查找（旧实现
+            // cast LIKE '%名%' 必然全表扫，万级库约 45ms），也与演员墙的 facet 计数同口径，
+            // 不会出现「墙上写 12 部、点进来 13 部」的子串误命中。
+            // 高产演员一次吐上千条还会让 ReadMovies 连带 review/comment 全文与剧照全量返回，
+            // 故取 301 条判断是否超 300，避免为拿总数再扫一遍。
+            cmd.CommandText = """
+                SELECT m.* FROM movies m WHERE m.deleted_at IS NULL
+                  AND EXISTS(SELECT 1 FROM movie_actors a WHERE a.movie_id=m.id AND a.name=$name)
+                ORDER BY m.release_date DESC, m.id DESC LIMIT 301
+                """;
+            cmd.Parameters.AddWithValue("$name", name);
             var allMovies = ReadMovies(conn, cmd);
             var moviesTruncated = allMovies.Count > 300;
             var movies = moviesTruncated ? allMovies.Take(300).ToList() : allMovies;

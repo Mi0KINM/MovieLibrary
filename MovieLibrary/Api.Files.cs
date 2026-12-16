@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net.Http;
 using System.Reflection;
 using System.Text;
@@ -91,8 +92,12 @@ public static partial class Api
     }
 
     // 删除即真删：记录连同封面目录、剧照文件、标签关联一并抹掉，不再经过回收站
-    private static bool HardDeleteMovie(SqliteConnection conn, string postersDir, int id)
+    // 真删前把行数据 + 关联表落成 tombstone，封面目录整体挪进 trashDir 而不是删掉。
+    // 批前备份（Api.Backup.cs）是整库级且不含 posters，救不了单条误删；只恢复 db 行的话
+    // posters/{id} 已被删光，等于恢复出一堆没封面的条目。
+    private static bool HardDeleteMovie(SqliteConnection conn, string postersDir, int id, string? trashDir = null)
     {
+        if (trashDir is not null && !WriteDeleteTombstone(conn, trashDir, id)) trashDir = null;
         using (var cmd = conn.CreateCommand())
         {
             cmd.CommandText = "DELETE FROM movies WHERE id=$id";
@@ -100,26 +105,215 @@ public static partial class Api
             if (cmd.ExecuteNonQuery() == 0) return false;
         }
         // 建表带 ON DELETE CASCADE，但连接未显式开 foreign_keys，子表仍显式清干净
-        using (var cmd = conn.CreateCommand())
-        {
-            cmd.CommandText = "DELETE FROM movie_tags WHERE movie_id=$id";
-            cmd.Parameters.AddWithValue("$id", id);
-            cmd.ExecuteNonQuery();
-        }
-        using (var cmd = conn.CreateCommand())
-        {
-            cmd.CommandText = "DELETE FROM attachments WHERE movie_id=$id";
-            cmd.Parameters.AddWithValue("$id", id);
-            cmd.ExecuteNonQuery();
-        }
+        foreach (var table in new[] { "movie_tags", "movie_actors", "attachments" })
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = $"DELETE FROM {table} WHERE movie_id=$id";
+                cmd.Parameters.AddWithValue("$id", id);
+                cmd.ExecuteNonQuery();
+            }
         var dir = Path.Combine(postersDir, id.ToString());
         try
         {
-            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            if (trashDir is not null && Directory.Exists(dir))
+            {
+                var dest = Path.Combine(trashDir, "posters", id.ToString());
+                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                Directory.Move(dir, dest);
+            }
+            else if (Directory.Exists(dir)) Directory.Delete(dir, true);
         }
-        catch (Exception ex) { Log.Error($"影片 #{id} 封面目录删除失败", ex); }
+        catch (Exception ex) { Log.Error($"影片 #{id} 封面目录清理失败", ex); }
         return true;
     }
+
+    private static bool WriteDeleteTombstone(SqliteConnection conn, string trashDir, int id)
+    {
+        try
+        {
+            var row = new Dictionary<string, object?>(StringComparer.Ordinal);
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "SELECT * FROM movies WHERE id=$id";
+                cmd.Parameters.AddWithValue("$id", id);
+                using var r = cmd.ExecuteReader();
+                if (!r.Read()) return false;
+                for (var i = 0; i < r.FieldCount; i++) row[r.GetName(i)] = r.IsDBNull(i) ? null : r.GetValue(i);
+            }
+            var tags = new List<string>();
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "SELECT tag FROM movie_tags WHERE movie_id=$id ORDER BY tag";
+                cmd.Parameters.AddWithValue("$id", id);
+                using var r = cmd.ExecuteReader();
+                while (r.Read()) tags.Add(r.GetString(0));
+            }
+            var atts = new List<object>();
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "SELECT kind,path,note,source_url,sort FROM attachments WHERE movie_id=$id ORDER BY sort, id";
+                cmd.Parameters.AddWithValue("$id", id);
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                    atts.Add(new { kind = r.GetString(0), path = r.GetString(1), note = r.GetString(2), source_url = r.GetString(3), sort = r.GetInt32(4) });
+            }
+            Directory.CreateDirectory(trashDir);
+            File.WriteAllText(Path.Combine(trashDir, $"movie-{id}.json"),
+                JsonSerializer.Serialize(new { movie = row, tags, attachments = atts }));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"影片 #{id} 删除快照写入失败（本次删除不可恢复）：" + RootMsg(ex));
+            return false;
+        }
+    }
+
+    // 一次删除操作（单条或一批）共用一个回收目录，便于整批一起恢复；只保留最近 TrashKeep 份
+    internal const int TrashKeep = 30;
+
+    internal static string? NewTrashDir(Db db)
+    {
+        try
+        {
+            var backups = Path.Combine(Path.GetDirectoryName(db.DbPath)!, "backups");
+            var dir = Path.Combine(backups, "delete-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture));
+            Directory.CreateDirectory(dir);
+            PruneTrashDirs(backups);
+            return dir;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("创建删除快照目录失败，本次删除不可恢复：" + RootMsg(ex));
+            return null;
+        }
+    }
+
+    private static void PruneTrashDirs(string backupsDir)
+    {
+        try
+        {
+            foreach (var d in Directory.GetDirectories(backupsDir, "delete-*")
+                         .OrderByDescending(p => Path.GetFileName(p), StringComparer.Ordinal)
+                         .Skip(TrashKeep))
+                Directory.Delete(d, true);
+        }
+        catch (Exception ex) { Log.Warn("清理过期删除快照失败：" + RootMsg(ex)); }
+    }
+
+    // 精确恢复：只还原指定条目，不做整库回滚（那会把快照之后的新增与编辑一起丢掉）。
+    // dirName 来自请求体，只接受 backups/ 下的 delete-* 单层目录名，杜绝路径穿越。
+    internal static (int Restored, int Skipped, List<string> Titles) RestoreDeletedMovies(Db db, string postersDir, string? dirName, int[] ids)
+    {
+        var titles = new List<string>();
+        var restored = 0;
+        var skipped = 0;
+        var name = (dirName ?? "").Trim();
+        if (!name.StartsWith("delete-", StringComparison.Ordinal) || name.Contains('/') || name.Contains('\\') || name.Contains(".."))
+            return (0, ids.Length, titles);
+        var backups = Path.Combine(Path.GetDirectoryName(db.DbPath)!, "backups");
+        var trashDir = Path.Combine(backups, name);
+        if (!Directory.Exists(trashDir)) return (0, ids.Length, titles);
+        using var conn = db.Open();
+        var cols = new HashSet<string>(StringComparer.Ordinal);
+        using (var info = conn.CreateCommand())
+        {
+            info.CommandText = "PRAGMA table_info(movies)";
+            using var r = info.ExecuteReader();
+            while (r.Read()) cols.Add(r.GetString(1));
+        }
+        foreach (var id in ids.Distinct())
+        {
+            var file = Path.Combine(trashDir, $"movie-{id}.json");
+            if (!File.Exists(file)) { skipped++; continue; }
+            JsonElement doc;
+            try { doc = JsonSerializer.Deserialize<JsonElement>(File.ReadAllText(file)); }
+            catch (Exception ex) { Log.Warn($"读取删除快照失败 movie-{id}.json：" + RootMsg(ex)); skipped++; continue; }
+            if (!doc.TryGetProperty("movie", out var mv) || mv.ValueKind != JsonValueKind.Object) { skipped++; continue; }
+            // 番号已被重新占用时不覆盖现役条目，交给用户手工比对
+            using (var dup = conn.CreateCommand())
+            {
+                dup.CommandText = "SELECT COUNT(*) FROM movies WHERE id=$id";
+                dup.Parameters.AddWithValue("$id", id);
+                if (Convert.ToInt64(dup.ExecuteScalar()) > 0) { skipped++; continue; }
+            }
+            // 列名一律取自 PRAGMA table_info 的白名单，tombstone 里多出来的键直接忽略
+            var fields = mv.EnumerateObject()
+                .Where(p => cols.Contains(p.Name) && p.Name != "id")
+                .ToList();
+            try
+            {
+                using var tx = conn.BeginTransaction();
+                using (var ins = conn.CreateCommand())
+                {
+                    ins.CommandText = $"INSERT INTO movies(id,{string.Join(",", fields.Select(f => f.Name))}) " +
+                                      $"VALUES($id,{string.Join(",", fields.Select(f => "$" + f.Name))})";
+                    ins.Parameters.AddWithValue("$id", id);
+                    foreach (var f in fields) ins.Parameters.AddWithValue("$" + f.Name, JsonValue(f.Value));
+                    ins.ExecuteNonQuery();
+                }
+                if (doc.TryGetProperty("tags", out var tg) && tg.ValueKind == JsonValueKind.Array)
+                    foreach (var t in tg.EnumerateArray())
+                    {
+                        var tag = t.GetString();
+                        if (string.IsNullOrWhiteSpace(tag)) continue;
+                        using var ti = conn.CreateCommand();
+                        ti.CommandText = "INSERT OR IGNORE INTO movie_tags(movie_id,tag) VALUES($id,$t)";
+                        ti.Parameters.AddWithValue("$id", id);
+                        ti.Parameters.AddWithValue("$t", tag);
+                        ti.ExecuteNonQuery();
+                    }
+                var cast = mv.TryGetProperty("cast", out var cv) ? cv.GetString() : null;
+                ReplaceActors(conn, id, cast);
+                if (doc.TryGetProperty("attachments", out var at) && at.ValueKind == JsonValueKind.Array)
+                    foreach (var a in at.EnumerateArray())
+                    {
+                        // 附件 id 不还原：自增 id 可能已被新附件占用，而 path 里已含 movie_id，换 id 不影响引用
+                        using var ai = conn.CreateCommand();
+                        ai.CommandText = "INSERT INTO attachments(movie_id,kind,path,note,source_url,sort) VALUES($id,$k,$p,$n,$s,$o)";
+                        ai.Parameters.AddWithValue("$id", id);
+                        ai.Parameters.AddWithValue("$k", a.TryGetProperty("kind", out var k) ? k.GetString() ?? "image" : "image");
+                        ai.Parameters.AddWithValue("$p", a.TryGetProperty("path", out var p) ? p.GetString() ?? "" : "");
+                        ai.Parameters.AddWithValue("$n", a.TryGetProperty("note", out var n) ? n.GetString() ?? "" : "");
+                        ai.Parameters.AddWithValue("$s", a.TryGetProperty("source_url", out var s) ? s.GetString() ?? "" : "");
+                        ai.Parameters.AddWithValue("$o", a.TryGetProperty("sort", out var so) && so.ValueKind == JsonValueKind.Number ? so.GetInt32() : 0);
+                        ai.ExecuteNonQuery();
+                    }
+                tx.Commit();
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"恢复影片 #{id} 失败", ex);
+                skipped++;
+                continue;
+            }
+            var src = Path.Combine(trashDir, "posters", id.ToString());
+            var dst = Path.Combine(postersDir, id.ToString());
+            try
+            {
+                if (Directory.Exists(src) && !Directory.Exists(dst))
+                {
+                    Directory.CreateDirectory(postersDir);
+                    Directory.Move(src, dst);
+                }
+            }
+            catch (Exception ex) { Log.Error($"影片 #{id} 封面目录恢复失败", ex); }
+            restored++;
+            titles.Add(mv.TryGetProperty("title", out var tt) ? tt.GetString() ?? ("#" + id) : "#" + id);
+        }
+        if (restored > 0) Log.Info($"已从 {name} 恢复 {restored} 部影片（跳过 {skipped}）");
+        return (restored, skipped, titles);
+    }
+
+    private static object JsonValue(JsonElement e) => e.ValueKind switch
+    {
+        JsonValueKind.Null or JsonValueKind.Undefined => DBNull.Value,
+        JsonValueKind.String => e.GetString() ?? "",
+        JsonValueKind.True => 1,
+        JsonValueKind.False => 0,
+        JsonValueKind.Number => e.TryGetInt64(out var l) ? l : e.GetDouble(),
+        _ => e.GetRawText()
+    };
 
     private const int PurgeMinMovies = 5;
 

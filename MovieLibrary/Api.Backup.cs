@@ -104,16 +104,24 @@ public static partial class Api
         }
     }
 
-    // 批次报告：从 scrape_jobs 聚合成功率、error_kind 分布、每项耗时 P50/P95、封面/剧照计数，
-    // 并列出可回灌的失败番号。供"每日小批"跑完核对，以及把失败清单再喂回队列重试。
-    internal static object BuildScrapeReport(Db db)
+    // 批次报告：从 scrape_jobs 聚合成功率、error_kind 分布、每项耗时 P50/P95、封面/剧照计数、
+    // 按站命中率，并列出可回灌的失败番号。供"每日小批"跑完核对，以及把失败清单再喂回队列重试。
+    // days>0 时只统计最近 N 天：全历史均值会被老批次稀释，看不出"今天这批"和"某站是不是刚挂了"。
+    internal static object BuildScrapeReport(Db db, int days = 0)
     {
         using var conn = db.Open();
+        var since = days > 0
+            ? DateTime.Now.AddDays(-days).ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
+            : "";
+        var win = since.Length > 0;
+        string W(string prefix) => win ? $" AND {prefix}created_at >= $since" : "";
+        void Bind(SqliteCommand c) { if (win) c.Parameters.AddWithValue("$since", since); }
 
         var byStatus = new Dictionary<string, int>(StringComparer.Ordinal);
         using (var c = conn.CreateCommand())
         {
-            c.CommandText = "SELECT status, COUNT(*) FROM scrape_jobs GROUP BY status";
+            c.CommandText = "SELECT status, COUNT(*) FROM scrape_jobs WHERE 1=1" + W("") + " GROUP BY status";
+            Bind(c);
             using var r = c.ExecuteReader();
             while (r.Read()) byStatus[r.GetString(0)] = r.GetInt32(1);
         }
@@ -121,7 +129,8 @@ public static partial class Api
         var byErrorKind = new Dictionary<string, int>(StringComparer.Ordinal);
         using (var c = conn.CreateCommand())
         {
-            c.CommandText = "SELECT error_kind, COUNT(*) FROM scrape_jobs WHERE status IN('fail','cancelled') GROUP BY error_kind";
+            c.CommandText = "SELECT error_kind, COUNT(*) FROM scrape_jobs WHERE status IN('fail','cancelled')" + W("") + " GROUP BY error_kind";
+            Bind(c);
             using var r = c.ExecuteReader();
             while (r.Read()) byErrorKind[r.IsDBNull(0) ? "unknown" : (r.GetString(0) == "" ? "unknown" : r.GetString(0))] = r.GetInt32(1);
         }
@@ -135,7 +144,8 @@ public static partial class Api
             c.CommandText = """
                 SELECT created_at, finished_at, covers, stills FROM scrape_jobs
                 WHERE status IN('done','fail','cancelled') AND finished_at <> ''
-                """;
+                """ + W("") ;
+            Bind(c);
             using var r = c.ExecuteReader();
             while (r.Read())
             {
@@ -146,23 +156,49 @@ public static partial class Api
             }
         }
 
-        // 纯刮削耗时：done 行关联的 movies.scrape_report.total_ms（不含队列等待与图片下载），更能看站点侧快慢
+        // 纯刮削耗时与按站命中：都出自 movies.scrape_report，一次扫描同时喂两组指标。
+        // scrapeMs 不含队列等待与图片下载，看站点侧快慢；按站聚合是调 routes 与判断
+        // 站点 cookie 是否失效（成功率突然归零）的直接依据——数据早就落库了，此前没被汇总。
         var scrapeMs = new List<double>();
+        var sites = new Dictionary<string, SiteTally>(StringComparer.Ordinal);
         using (var c = conn.CreateCommand())
         {
             c.CommandText = """
                 SELECT m.scrape_report FROM movies m
                 JOIN scrape_jobs j ON j.movie_id = m.id AND j.status = 'done'
                 WHERE m.scrape_report <> '{}'
-                """;
+                """ + W("j.");
+            Bind(c);
             using var r = c.ExecuteReader();
             while (r.Read())
             {
                 try
                 {
                     using var doc = JsonDocument.Parse(r.GetString(0));
-                    if (doc.RootElement.TryGetProperty("totalMs", out var tm) && tm.ValueKind == JsonValueKind.Number)
+                    var root = doc.RootElement;
+                    if (root.TryGetProperty("totalMs", out var tm) && tm.ValueKind == JsonValueKind.Number)
                         scrapeMs.Add(tm.GetDouble());
+                    if (!root.TryGetProperty("perSite", out var ps) || ps.ValueKind != JsonValueKind.Array) continue;
+                    foreach (var e in ps.EnumerateArray())
+                    {
+                        var site = e.TryGetProperty("site", out var sn) ? sn.GetString() ?? "" : "";
+                        if (site.Length == 0) continue;
+                        var status = e.TryGetProperty("status", out var st) ? st.GetString() ?? "" : "";
+                        // unregistered = 该站不属这个内容类型，压根没发请求，不能计入分母
+                        if (status == "unregistered") continue;
+                        if (!sites.TryGetValue(site, out var t)) sites[site] = t = new SiteTally();
+                        t.Queried++;
+                        if (status == "ok") t.Ok++;
+                        else if (status == "empty") t.Empty++;
+                        else
+                        {
+                            t.Error++;
+                            var reason = e.TryGetProperty("reason", out var rs) ? rs.GetString() ?? "" : "";
+                            if (reason.Length > 0) t.Reasons[reason] = t.Reasons.GetValueOrDefault(reason) + 1;
+                        }
+                        if (e.TryGetProperty("ms", out var msEl) && msEl.ValueKind == JsonValueKind.Number)
+                            t.Ms.Add(msEl.GetDouble());
+                    }
                 }
                 catch { }
             }
@@ -178,8 +214,9 @@ public static partial class Api
         {
             c.CommandText = """
                 SELECT code, error_kind, message FROM scrape_jobs
-                WHERE status IN('fail','cancelled') ORDER BY id DESC LIMIT 500
-                """;
+                WHERE status IN('fail','cancelled')
+                """ + W("") + " ORDER BY id DESC LIMIT 500";
+            Bind(c);
             using var r = c.ExecuteReader();
             while (r.Read())
             {
@@ -192,6 +229,7 @@ public static partial class Api
 
         return new
         {
+            window = new { days, since },
             totals = new
             {
                 all = byStatus.Values.Sum(),
@@ -209,10 +247,31 @@ public static partial class Api
             scrapeMs = Percentiles(scrapeMs),
             covers = new { total = (int)coversTotal, avgPerDone = doneCount > 0 ? Math.Round(coversTotal / doneCount, 2) : 0 },
             stills = new { total = (int)stillsTotal, avgPerDone = doneCount > 0 ? Math.Round(stillsTotal / doneCount, 2) : 0 },
+            // 按查询量降序：最常被打的站排前面，命中率异常一眼能看到
+            sites = sites.OrderByDescending(kv => kv.Value.Queried).ThenBy(kv => kv.Key, StringComparer.Ordinal)
+                .Select(kv => new
+                {
+                    site = kv.Key,
+                    queried = kv.Value.Queried,
+                    ok = kv.Value.Ok,
+                    empty = kv.Value.Empty,
+                    error = kv.Value.Error,
+                    hitRate = Math.Round((double)kv.Value.Ok / kv.Value.Queried * 100, 1),
+                    ms = Percentiles(kv.Value.Ms),
+                    reasons = kv.Value.Reasons.OrderByDescending(r => r.Value).Take(5)
+                        .ToDictionary(r => r.Key, r => r.Value)
+                }).ToList(),
             retryable = retryableCodes.Count,
             retryableCodes,
             failedItems
         };
+    }
+
+    private sealed class SiteTally
+    {
+        public int Queried, Ok, Empty, Error;
+        public List<double> Ms = [];
+        public Dictionary<string, int> Reasons = new(StringComparer.Ordinal);
     }
 
     // created_at / finished_at 均为 datetime('now','localtime') 的 "yyyy-MM-dd HH:mm:ss"；任一无效返回 -1
@@ -242,6 +301,6 @@ public static partial class Api
     // 端点注册（由 Api.MapAll 调用；这里独立成方法便于按 partial 组织）
     internal static void MapBatchEndpoints(WebApplication app, Db db)
     {
-        app.MapGet("/api/scrape/report", () => Results.Ok(BuildScrapeReport(db)));
+        app.MapGet("/api/scrape/report", (int? days) => Results.Ok(BuildScrapeReport(db, days is > 0 and <= 3650 ? days.Value : 0)));
     }
 }

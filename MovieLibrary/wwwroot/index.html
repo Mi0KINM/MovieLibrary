@@ -72,6 +72,7 @@
     <div class="active-filters">
       <span class="chip on" v-if="filters.cast" @click="filters.cast='';reload()" title="点击清除演员筛选">演员：{{ filters.cast }} ×</span>
       <span class="chip on" v-if="filters.label" @click="filters.label='';reload()" title="点击清除发行商筛选">发行商：{{ filters.label }} ×</span>
+      <span class="chip on" v-if="filters.company" @click="filters.company='';reload()" title="点击清除制作商筛选">制作商：{{ filters.company }} ×</span>
       <span class="chip on" v-for="t in filters.tags" :key="t" @click="toggleTag(t)" title="点击清除该标签筛选">{{ t }} ×</span>
     </div>
     <div class="filter-right">
@@ -325,8 +326,12 @@
           </div>
         </div>
       </template>
+      <div v-if="section==='companies'" class="facet-tabs">
+        <button :class="{on: companyTab==='label'}" @click="setCompanyTab('label')">发行商 {{ (meta.labelFacets || []).length }}</button>
+        <button :class="{on: companyTab==='company'}" @click="setCompanyTab('company')">制作商 {{ (meta.companyFacets || []).length }}</button>
+      </div>
       <div v-if="section==='companies'" class="actor-grid">
-        <button class="actor-card" :class="{focus: facetFocus===f.name}" v-for="f in facetSlice(companyFiltered, 'company')" :key="f.name" @click="pickLabelFacet(f.name)" title="点击按此发行商筛选片库">
+        <button class="actor-card" :class="{focus: facetFocus===f.name}" v-for="f in facetSlice(companyFiltered, 'company')" :key="f.name" @click="pickLabelFacet(f.name)" :title="'点击按此' + facetTitle + '筛选片库'">
           <div class="actor-cover">
             <div class="poster-ph actor-ph" :class="labelPhClass(f.name)" :style="labelPhColor(f.name)">
               <span v-if="labelPhClass(f.name)==='lp-h'" v-for="(w,i) in labelWords(f.name)" :key="i" :class="{off: i%2===1}">{{ w }}</span>
@@ -847,6 +852,37 @@
     </div>
 
     <div v-if="section==='scrape'" class="sj-page">
+      <div class="sj-report">
+        <div class="facet-tabs">
+          <button :class="{on: reportDays===0}" @click="setReportDays(0)">全部</button>
+          <button :class="{on: reportDays===1}" @click="setReportDays(1)">近 1 天</button>
+          <button :class="{on: reportDays===7}" @click="setReportDays(7)">近 7 天</button>
+          <button :class="{on: reportDays===30}" @click="setReportDays(30)">近 30 天</button>
+          <button class="btn ghost small" style="margin-left:auto" :disabled="reportBusy" @click="loadReport">{{ reportBusy ? '统计中…' : '批次报告' }}</button>
+        </div>
+        <p v-if="!report" class="sj-rp-hint">「批次报告」按上面的时间窗统计命中率、耗时分位与按站表现——数据取自已落库的 scrape_jobs 与 movies.scrape_report，不发起任何抓取。</p>
+        <template v-else>
+          <p class="sj-rp-sum">
+            命中 {{ report.hitRate }}%（{{ report.totals.done }}/{{ report.finished }}）
+            · 失败 {{ report.totals.fail }} · 排队 {{ report.totals.queued }}
+            · 单片刮削 P50 {{ report.scrapeMs.p50 || 0 }}ms / P95 {{ report.scrapeMs.p95 || 0 }}ms
+            · 墙钟 P50 {{ report.wallMs.p50 || 0 }}ms
+            · 封面 {{ report.covers.total }} · 剧照 {{ report.stills.total }}
+            · 可重试 {{ report.retryable }}
+          </p>
+          <table class="sj-rp-sites" v-if="report.sites.length">
+            <thead><tr><th>站点</th><th>查询</th><th>命中</th><th>空</th><th>错</th><th>命中率</th><th>P50</th><th>主要失败原因</th></tr></thead>
+            <tbody>
+              <tr v-for="s in report.sites" :key="s.site">
+                <td>{{ s.site }}</td><td>{{ s.queried }}</td><td>{{ s.ok }}</td><td>{{ s.empty }}</td><td>{{ s.error }}</td>
+                <td :class="{bad: s.hitRate < 10}">{{ s.hitRate }}%</td>
+                <td>{{ s.ms.p50 || 0 }}ms</td>
+                <td class="sj-rp-reason">{{ Object.entries(s.reasons || {}).map(([k, v]) => k + '×' + v).join(' · ') || '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </template>
+      </div>
       <div class="sj-top">
         <span class="sj-title">批量刮削</span>
         <button class="btn ghost small" @click="$refs.txtFile.click()" title="每行一个番号，也可空格 / 逗号分隔">导入 txt 名单</button>
@@ -1240,6 +1276,12 @@
         <div class="field">
           <label>我的点评</label>
           <textarea v-model="modal.form.comment" rows="3" placeholder="写点自己的看法…"></textarea>
+        </div>
+        <div class="field" v-if="modal.mode==='edit'">
+          <label title="锁定的字段在刮削写回时保持现值；手动编辑不受锁影响">字段锁 <span class="lock-hint">重刮不覆盖已锁字段</span></label>
+          <div class="chips lockchips">
+            <button type="button" class="chip" v-for="f in lockableFields()" :key="f.k" :class="{on: (modal.locks || []).includes(f.k)}" @click="toggleMovieLock(f.k)">{{ f.t }}</button>
+          </div>
         </div>
         </template>
         <div class="modal-btns" v-if="modal.mode!=='scrape'">

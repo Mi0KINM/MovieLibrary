@@ -70,12 +70,92 @@ public static partial class Api
             cmd.Parameters.AddWithValue("$id", id.Value);
             cmd.ExecuteNonQuery();
             ReplaceTags(conn, id.Value, input.Tags);
+            ReplaceActors(conn, id.Value, input.Cast);
             return id.Value;
         }
         var newId = Convert.ToInt64(cmd.ExecuteScalar());
         ReplaceTags(conn, (int)newId, input.Tags);
+        ReplaceActors(conn, (int)newId, input.Cast);
         return newId;
     }
+
+    // ── 演员关联表 ────────────────────────────────────────────────────────────
+    // movies.cast 保留为显示用的冗余字符串（顺序即署名顺序），检索与聚合一律走 movie_actors。
+    // 分隔符与旧的 C# split 聚合保持同一套，回填后 facet 计数不会跳变。
+    private static readonly char[] CastSeparators = ['/', '、', ',', '，', ' '];
+
+    internal static string[] SplitCastNames(string? cast) =>
+        (cast ?? "").Split(CastSeparators, StringSplitOptions.RemoveEmptyEntries)
+            .Select(n => n.Trim()).Where(n => n.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+
+    // 字段锁存储与 actor_info.locked_fields 同构：JSON 数组字符串，容忍空串与损坏值
+    internal static string[] ParseLocks(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return [];
+        try { return JsonSerializer.Deserialize<string[]>(json)?.Where(f => !string.IsNullOrWhiteSpace(f)).Distinct().ToArray() ?? []; }
+        catch { return []; }
+    }
+
+    // 可锁字段名单：键名与前端表单字段一致。rating/review/comment 不在其中——
+    // 刮削写回本来就保留这三个值，锁了是空操作，列出来只会让用户误以为它们有被覆盖的风险。
+    internal static readonly HashSet<string> MovieLockableFields = new(StringComparer.Ordinal)
+    {
+        "title", "year", "director", "cast", "company", "series",
+        "originalTitle", "label", "source", "code", "releaseDate", "duration", "tags"
+    };
+
+    internal static void ReplaceActors(SqliteConnection conn, int movieId, string? cast)
+    {
+        using var del = conn.CreateCommand();
+        del.CommandText = "DELETE FROM movie_actors WHERE movie_id=$id";
+        del.Parameters.AddWithValue("$id", movieId);
+        del.ExecuteNonQuery();
+        var names = SplitCastNames(cast);
+        if (names.Length == 0) return;
+        using var ins = conn.CreateCommand();
+        ins.CommandText = "INSERT OR IGNORE INTO movie_actors(movie_id,name,sort) VALUES($id,$n,$s)";
+        ins.Parameters.AddWithValue("$id", movieId);
+        var pName = ins.Parameters.Add("$n", SqliteType.Text);
+        var pSort = ins.Parameters.Add("$s", SqliteType.Integer);
+        for (var i = 0; i < names.Length; i++)
+        {
+            pName.Value = names[i];
+            pSort.Value = i;
+            ins.ExecuteNonQuery();
+        }
+    }
+
+    // 一次性回填：SQLite 没有 split 函数，只能在 C# 侧拆；settings 标记避免每次启动重扫万级库。
+    // 不包事务：逐条自动提交虽然慢些，但这是一次性迁移，而回填失败绝不能把整个应用挡在启动之外
+    // （万级库下包一个大事务还会让首启卡住数秒且失败即全丢）。
+    internal static void BackfillMovieActors(Db db)
+    {
+        try
+        {
+            if (db.GetSetting(MovieActorsBackfillKey, "") == "1") return;
+            var pairs = new List<(int Id, string Cast)>();
+            using (var conn = db.Open())
+            using (var c = conn.CreateCommand())
+            {
+                c.CommandText = "SELECT id, cast FROM movies WHERE deleted_at IS NULL AND cast <> ''";
+                using var r = c.ExecuteReader();
+                while (r.Read()) pairs.Add((r.GetInt32(0), r.GetString(1)));
+            }
+            if (pairs.Count == 0) { db.SetSetting(MovieActorsBackfillKey, "1"); return; }
+            using (var conn = db.Open())
+                foreach (var (id, cast) in pairs) ReplaceActors(conn, id, cast);
+            db.SetSetting(MovieActorsBackfillKey, "1");
+            Log.Info($"演员关联表回填完成：{pairs.Count} 部影片");
+        }
+        catch (Exception ex)
+        {
+            // 标记不写，下次启动重试；演员检索会暂时空掉，但主程序必须能起来
+            Log.Error("演员关联表回填失败，将在下次启动重试", ex);
+        }
+    }
+
+    private const string MovieActorsBackfillKey = "movie_actors_backfilled";
 
     internal static void ReplaceTags(SqliteConnection conn, int movieId, string[]? tags)
     {
@@ -192,7 +272,7 @@ public static partial class Api
         }
     }
 
-    private static (string WhereSql, List<SqliteParameter> Pars) BuildMovieFilter(SqliteConnection conn, string? q, string?[] tag, string? series, string? cast, string? label, double? minRate, int? year)
+    private static (string WhereSql, List<SqliteParameter> Pars) BuildMovieFilter(SqliteConnection conn, string? q, string?[] tag, string? series, string? cast, string? label, double? minRate, int? year, string? company = null)
     {
         var where = new List<string> { "m.deleted_at IS NULL" };
         var pars = new List<SqliteParameter>();
@@ -214,10 +294,14 @@ public static partial class Api
         }
         if (!string.IsNullOrWhiteSpace(series))
             Add("m.series = $series", "$series", series);
+        // 演员筛选走关联表精确匹配，与 /api/meta 的 facet 计数同口径；
+        // 旧的 m.cast LIKE '%name%' 会子串误命中（短名被长名包含）且走不了索引
         if (!string.IsNullOrWhiteSpace(cast))
-            Add("m.cast LIKE $cast", "$cast", $"%{cast.Trim()}%");
+            Add("EXISTS(SELECT 1 FROM movie_actors a WHERE a.movie_id=m.id AND a.name=$cast)", "$cast", cast.Trim());
         if (!string.IsNullOrWhiteSpace(label))
             Add("m.label = $label", "$label", label);
+        if (!string.IsNullOrWhiteSpace(company))
+            Add("m.company = $company", "$company", company);
         if (minRate is > 0)
             Add("m.rating >= $minRate", "$minRate", minRate.Value);
         if (year.HasValue)
@@ -352,7 +436,8 @@ public static partial class Api
                 r.GetString(r.GetOrdinal("source")),
                 r.GetString(r.GetOrdinal("comment")),
                 r.IsDBNull(r.GetOrdinal("crop_x")) ? null : r.GetDouble(r.GetOrdinal("crop_x")),
-                r.IsDBNull(r.GetOrdinal("crop_w")) ? null : r.GetDouble(r.GetOrdinal("crop_w"))));
+                r.IsDBNull(r.GetOrdinal("crop_w")) ? null : r.GetDouble(r.GetOrdinal("crop_w")),
+                ParseLocks(r.GetString(r.GetOrdinal("locked_fields")))));
         }
         r.Close();
         if (list.Count == 0) return list;

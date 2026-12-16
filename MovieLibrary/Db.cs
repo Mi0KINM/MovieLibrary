@@ -47,6 +47,7 @@ public sealed class Db
                 thumb TEXT NOT NULL DEFAULT '',
                 field_sources TEXT NOT NULL DEFAULT '{}',
                 scrape_report TEXT NOT NULL DEFAULT '{}',
+                locked_fields TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
                 deleted_at TEXT
             );
@@ -54,6 +55,15 @@ public sealed class Db
                 movie_id INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
                 tag TEXT NOT NULL COLLATE NOCASE,
                 PRIMARY KEY(movie_id, tag)
+            );
+            -- 演员关联表：movies.cast 是显示用的冗余字符串，检索与聚合一律走这里。
+            -- 旧路径按 5 种分隔符在 C# 里 split 出 facet 计数、筛选却用 LIKE '%name%'，
+            -- 两套口径会让「演员墙显示 12 部、点进去 13 部」，且 LIKE 走不了索引。
+            CREATE TABLE IF NOT EXISTS movie_actors(
+                movie_id INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
+                name TEXT NOT NULL COLLATE NOCASE,
+                sort INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(movie_id, name)
             );
             CREATE TABLE IF NOT EXISTS attachments(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -148,6 +158,7 @@ public sealed class Db
             CREATE INDEX IF NOT EXISTS idx_movies_year ON movies(year);
             CREATE INDEX IF NOT EXISTS idx_movies_rating ON movies(rating);
             CREATE INDEX IF NOT EXISTS idx_movie_tags_tag ON movie_tags(tag);
+            CREATE INDEX IF NOT EXISTS idx_movie_actors_name ON movie_actors(name);
             -- 万级片库实测：详情页按 movie_id 取剧照无索引时全表扫 24 万行（68ms），
             -- 建 (movie_id,sort,id) 覆盖索引后降到 0.03ms，且省掉 ORDER BY 的临时 B-树
             CREATE INDEX IF NOT EXISTS idx_attach_movie ON attachments(movie_id, sort, id);
@@ -233,6 +244,13 @@ public sealed class Db
                 alter.CommandText = $"ALTER TABLE movies ADD COLUMN {name} TEXT NOT NULL DEFAULT ''";
                 alter.ExecuteNonQuery();
             }
+        // 影片字段锁：与 actor_info.locked_fields 同构（JSON 数组字符串），刮削写回时跳过锁定字段
+        if (!cols.Contains("locked_fields"))
+        {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE movies ADD COLUMN locked_fields TEXT NOT NULL DEFAULT '[]'";
+            alter.ExecuteNonQuery();
+        }
         if (!cols.Contains("duration"))
         {
             using var alter = conn.CreateCommand();
@@ -447,7 +465,11 @@ public record MovieInput(string Title, int? Year, string? Director, string? Cast
 
 public record AttachmentDto(int Id, int MovieId, string Kind, string Path, int Sort, string SourceUrl = "");
 
-public record MovieDto(int Id, string Title, int? Year, string Director, string Cast, string Company, string Series, string Code, string ReleaseDate, int Duration, double Rating, string Review, string Poster, string Thumb, string[] Tags, string CreatedAt, AttachmentDto[] Attachments, string OriginalTitle = "", string Label = "", string Source = "", string Comment = "", double? CropX = null, double? CropW = null);
+public record MovieDto(int Id, string Title, int? Year, string Director, string Cast, string Company, string Series, string Code, string ReleaseDate, int Duration, double Rating, string Review, string Poster, string Thumb, string[] Tags, string CreatedAt, AttachmentDto[] Attachments, string OriginalTitle = "", string Label = "", string Source = "", string Comment = "", double? CropX = null, double? CropW = null, string[]? LockedFields = null);
+
+public record MovieLocksInput(string?[]? Fields);
+
+public record MovieRestoreInput(string? Dir, int[]? Ids);
 
 public record TagRenameInput(string Source, string Target);
 

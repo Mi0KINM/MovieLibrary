@@ -133,7 +133,13 @@ public static partial class Api
                 if (old is null)
                     return new ScrapeAutoResult(false, q, lk.Title, "同番号影片已不存在，请重试", 0, 0, false, -1);
                 oldPoster = old.Poster;
-                var mergedTags = old.Tags.Concat(tags).Where(t => t.Length > 0).Distinct().ToArray();
+                // 字段锁：手工修正过的值不被站点数据打回。演员侧早有同机制，影片侧此前没有，
+                // 于是任何一次重刮（单片重刮、retry-all、死号复查窗口）都会把改对的
+                // 标题/演员/发行日无条件冲掉，而批前备份只能整库回滚，救不了单条。
+                var locked = new HashSet<string>(old.LockedFields ?? [], StringComparer.Ordinal);
+                var mergedTags = locked.Contains("tags")
+                    ? old.Tags
+                    : old.Tags.Concat(tags).Where(t => t.Length > 0).Distinct().ToArray();
                 using var tx = conn.BeginTransaction();
                 using var cmd = conn.CreateCommand();
                 cmd.CommandText = """
@@ -143,11 +149,27 @@ public static partial class Api
                         code=$code, release_date=$release_date, duration=$duration,
                         rating=$rating, review=$review, comment=$comment, poster=$poster, thumb=$thumb WHERE id=$id
                     """;
-                BindInput(conn, cmd, new MovieInput(lk.Title, lk.Year, lk.Director, lk.Cast, lk.Company, lk.Series, lk.Code, lk.ReleaseDate, lk.Duration, old.Rating, old.Review, mergedTags, old.Poster, lk.OriginalTitle, lk.Label, lk.Source, old.Comment));
+                BindInput(conn, cmd, new MovieInput(
+                    locked.Contains("title") ? old.Title : lk.Title,
+                    locked.Contains("year") ? old.Year : lk.Year,
+                    locked.Contains("director") ? old.Director : lk.Director,
+                    locked.Contains("cast") ? old.Cast : lk.Cast,
+                    locked.Contains("company") ? old.Company : lk.Company,
+                    locked.Contains("series") ? old.Series : lk.Series,
+                    locked.Contains("code") ? old.Code : lk.Code,
+                    locked.Contains("releaseDate") ? old.ReleaseDate : lk.ReleaseDate,
+                    locked.Contains("duration") ? old.Duration : lk.Duration,
+                    old.Rating, old.Review, mergedTags, old.Poster,
+                    locked.Contains("originalTitle") ? old.OriginalTitle : lk.OriginalTitle,
+                    locked.Contains("label") ? old.Label : lk.Label,
+                    locked.Contains("source") ? old.Source : lk.Source,
+                    old.Comment));
                 cmd.Parameters["$thumb"].Value = old.Thumb;
                 cmd.Parameters.AddWithValue("$id", id);
                 cmd.ExecuteNonQuery();
                 ReplaceTags(conn, id, mergedTags);
+                // 关联表跟「实际落库的 cast」同步，而不是跟刮削结果同步，锁定 cast 时才不会写入站点值
+                ReplaceActors(conn, id, cmd.Parameters["$cast"].Value as string);
                 tx.Commit();
                 updated = true;
             }
@@ -162,12 +184,14 @@ public static partial class Api
                 srcCmd.Parameters.AddWithValue("$id", id);
                 srcCmd.ExecuteNonQuery();
             }
-            var covers = 0;
-            if (lk.CoverDataUrl.Length > 0 && oldPoster.Length == 0)
-            {
-                if (await SaveCoverFromDataUrlAsync(db, id, lk.CoverDataUrl)) covers = 1;
-            }
+            // 封面落盘（base64 解码 + 缩略图生成，全程用自己的连接）与剧照下载（网络，内部并发 6）
+            // 互不依赖，并行跑。AddSamplesAsync 留在当前线程独占 conn——SqliteConnection
+            // 不是线程安全的，两个任务共用一个连接会炸。
+            var coverTask = lk.CoverDataUrl.Length > 0 && oldPoster.Length == 0
+                ? SaveCoverFromDataUrlAsync(db, id, lk.CoverDataUrl)
+                : null;
             var samples = await AddSamplesAsync(conn, id, lk.SampleUrls ?? [], AmaneBase(db), AmaneToken(db), tok);
+            var covers = coverTask is not null && await coverTask ? 1 : 0;
             BumpMeta();
             KickActorAutoScrape(db, lk.Cast);
             return new ScrapeAutoResult(true, q, lk.Title, updated ? "已更新同番号条目" : "已入库", samples, covers, updated, id);

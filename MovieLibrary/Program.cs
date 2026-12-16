@@ -26,6 +26,9 @@ internal static class Program
         var postersDir = Path.Combine(dataDir, "posters");
         Directory.CreateDirectory(postersDir);
         var db = new Db(Path.Combine(dataDir, "movies.db"));
+        // 演员关联表一次性回填：检索与聚合已从 movies.cast 切到 movie_actors，
+        // 存量库必须先补齐，否则演员墙与演员筛选会集体空掉。属数据迁移，保持同步。
+        Api.BackfillMovieActors(db);
         var migrated = Api.MigrateToMovieFolders(db, postersDir);
         migrated |= Api.MergeDuplicateMovieCodes(db, postersDir);
         // 孤儿清理与头像修复挪到后台线程：两者都要全目录扫 posters + 全量读 attachments。
