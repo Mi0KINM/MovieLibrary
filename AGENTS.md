@@ -14,7 +14,11 @@
 - `Api.cs`：全部 HTTP 端点、刮削任务、缩略图生成（MakeThumbnail）。改后端基本只动这一个文件。
 - `Db.cs`：建表 + 启动迁移（ALTER 补列）+ 全部 DTO record。加字段要同时改建表、迁移列表、DTO、ReadMovies 映射。
 - `Program.cs` / `MainForm.cs`：入口与 WebView2 壳，很少动。
-- `wwwroot/app.js`（Vue 应用）、`index.html`、`style.css`。
+- `wwwroot/index.html`、`style.css`，JS 已按功能域拆成多文件（2026-12-17，`index.html` 里的 `<script>` 顺序就是依赖顺序，都在 `app.js` 之前）：
+  - `shared.js`：共享常量（`NET_CT`/`FIELD_CN`/`EK_CN`/`NET_REASON`/`NET_SKIP`/缩略图版本号）与无状态组件 `StarDisplay`/`StarInput`。
+  - `api.js`：全站唯一 fetch 封装 `api()` + `apiPost/apiPut/apiDel`，以及 `AMANE_BASE` 常量。
+  - `mixins/{actors,tags,import,settings,scrape}.js`：根组件 methods 按功能域拆出的 5 个 Vue mixin（`window.MlXxxMixin`），共 154 个方法。
+  - `app.js`：只剩根组件的 `data`/`computed`/`watch`/生命周期 + 61 个核心方法（导航、列表、影片弹窗、批量、附件、toast），922 行（拆分前 2544 行）。
 - `index.html` 里每个 overlay 弹窗**必须各自独立包一层 `<transition name="fade">`**：Vue 的 Transition 只渲染单个子节点，嵌套或共用会让后面的兄弟弹窗整块不渲染（66f8379 把对比来源套进了影片弹窗的 transition，导致刮削/手动输入/编辑弹窗点了没反应，2026-12-10 修复）。改弹窗结构后数一遍 transition 开合是否配平。
 - `build.sh`：一键构建部署。
 - `make-demo-db.py`：从 v2 真实库生成脱敏演示库（文本等长示例化、占位封面、剥离 Amane 配置）。
@@ -46,12 +50,19 @@
 - **轮询失败不再静默**：`loadJobs` 与导入 tick 的 `catch(e){}` 改走 `pollErr(kind,e)`，同类错误 30 秒只提示一次（每 2 秒弹一个 toast 等于没有提示），进度条冻住时用户至少知道是轮询挂了而不是「没有新进度」。
 - **库体检 `POST /api/maintenance/checkup?fix=`**（设置页第 5 个分页，进分页自动只读扫一次）：`Api.Files.cs::RunLibraryCheckup` 汇总孤儿封面文件 / 重复番号组 / 坏头像 / 无封面 / 缺元数据 / 无番号 / 关联表悬挂行 / 删除快照数，`fix=true` 才真删孤儿、跑 `MergeDuplicateMovieCodes`、清坏头像。为它把 `PurgeOrphanFiles` 拆成 `ScanOrphanFiles`（纯扫描）+ `DeleteOrphans`（删 + 收空目录）：启动时的自动清理带空库/小库/首次运行三重保护性早退，而体检是用户显式点的，要能先看报告再决定修不修，两者不能共用一个函数。返回体里修复结果字段叫 `applied` 不叫 `fixed`——`fixed` 是 C# 关键字，做匿名对象成员名直接编译不过。
 
+## 前端结构（2026-12-17 起）
+- **`app.js` 不再是 2500+ 行单根组件**：`methods` 里 154 个按功能域搬进 `wwwroot/mixins/{actors,tags,import,settings,scrape}.js`，各自 `window.MlXxxMixin = { methods: {...} }`，根组件一行 `mixins: [...]` 挂上。**只搬方法**——`data`/`computed`/`watch`/生命周期全留在 `app.js`：Vue 把 mixin 方法合并进同一个实例，`this` 语义与跨域互调（如 `gotoSettings` 调 settings mixin 的 `enterSettingsTab`）完全不变，而搬响应式状态收益最低、风险最高。加方法先想清楚属于哪个域，别再往 `app.js` 堆。
+- **`index.html` 的 `<script>` 顺序就是依赖顺序**：`vue.global.prod.js` → `shared.js` → `api.js` → 5 个 mixin → `app.js`。mixin 文件放子目录也照样被 `<EmbeddedResource Include="wwwroot\**\*" />` 递归打进去，`/mixins/xxx.js` 直接 200，不用改 csproj。
+- **fetch 一律走 `api.js` 的 `apiPost/apiPut/apiDel`**，别再手写 `{ method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(x) }`（漏 headers 就是静默 415）。`apiJson` 在 `body === undefined` 时**不带 Content-Type**，以保持无 body 的 POST 与改写前请求形状一致；所以「无 body 但要自定义超时」必须写成 `apiPost(url, undefined, 300000)`——把超时填进第二个参数会变成往 body 里塞一个数字。Amane 地址用 `AMANE_BASE` 常量，别在别处再硬编码 `http://127.0.0.1:18000`。
+- **四套标签管理器的重复收进 `selToggle`/`mgrDragStart`/`mgrRename` 三个共享实现**，但**对外仍保留 `toggleTagSel`/`onSeriesDragStart`/`commitCompRename` 这些具名薄壳**：`index.html` 模板按名字调用，而且具名才好 grep——用工厂生成方法名会让模板里的名字在源码里搜不到。`deleteTags`/`deleteSeries`/`deleteComps` 看着也像但**故意没合并**：返回值约定（comps 返回 bool）、payload 键名（`tags` vs `names`）、以及 `deleteComps` 还要顺手清 `compCreate.members` 都不同，靠开关参数区分反而更难读。`onRuleDragStart` 同理（payload 是 `{kind:'rule',source,series}`、effectAllowed 是 `move`）。
+
 ## 构建部署
 ```bash
 cd MovieLibrary
 ./build.sh > "$TEMP/ml-build.log" 2>&1; tail -6 "$TEMP/ml-build.log"
 ```
 - 必须重定向到文件再 tail，直接输出会被截断。
+- **tail 出来的 sha256 必须和上一次不同**：`&&` 链里前一步失败会让 build.sh 整条被短路跳过，而 `$TEMP/ml-build.log` 还是上一次的旧内容，看着像「构建成功、dev api 200」其实跑的仍是旧 dll（2026-12-17 拆前端时踩过：parity 脚本报错 → build 没跑 → 浏览器里 5 个 mixin 全局全 undefined）。要么用 `;` 分隔，要么认一下 sha 变没变。
 - build.sh 行为：taskkill 现有实例 → `dotnet publish -c Release -r win-x64 --self-contained false` → 拷贝 dll/exe/json 到 publish-dev 与 publish-v2，并同步 sidecar 源码（`scrape_core.py`/`server.py`/`requirements.txt`/`check_api.py`/`update-amane.sh`/bat；不碰实例自己的 `.venv`、`amane/`、`amane-lock.json`，`version.json` 仅在实例缺失时铺模板）→ sha256 三处一致性校验 → `--dev` 参数时重启 dev 并探活。
 - **框架依赖版多文件部署是强制的**：火绒安全会拦截单文件 exe 的运行时解包（CreateDirectory Error 5）。单文件 bundle 版已删除（2026-12-08），不要再生成或使用。
 
@@ -114,5 +125,5 @@ cd MovieLibrary
 ## 快速上手路径
 1. 读 `MovieLibrary/Api.cs` 的端点注册部分（MapGet/MapPost），了解全部功能面。
 2. 读 `Db.cs` 构造函数看完整表结构。
-3. `wwwroot/app.js` 按 data → computed → methods 顺序看，页面结构对照 `index.html`。
+3. `wwwroot/app.js` 按 data → computed → methods 顺序看（methods 只剩核心那 61 个，其余按功能域在 `wwwroot/mixins/*.js`），页面结构对照 `index.html`。
 4. 起 dev 实例体验：`cd publish-dev && cmd //c start "" MovieLibrary.exe`，浏览器开 `http://127.0.0.1:8931`（curl 记得 --noproxy）。

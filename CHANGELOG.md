@@ -1,5 +1,13 @@
 # 更新日志
 
+## 2026-12-17（P2 收尾：前端拆文件 + 统一 fetch 封装）
+- **`app.js` 从 2544 行拆到 922 行**：新增 `wwwroot/shared.js`（56 行，共享常量 + `StarDisplay`/`StarInput`）、`wwwroot/api.js`（45 行，fetch 封装 + `AMANE_BASE`）、`wwwroot/mixins/{actors,tags,import,settings,scrape}.js`（157/500/97/531/341 行）。根组件 `methods` 里 **154 个按功能域搬进 5 个 Vue mixin**，只留 61 个核心方法（导航/列表/影片弹窗/批量/附件/toast）；`data`/`computed`/`watch`/生命周期全部留在 `app.js`——Vue 把 mixin 方法合并进同一实例，`this` 与跨域互调语义不变，而搬响应式状态收益最低风险最高。
+- **63 处 fetch 调用收成 `apiPost/apiPut/apiDel`**：原先各自手写 `{ method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(x) }`（漏 headers 就是静默 415），现在源码里这类裸 headers 字面量 0 处；3 处硬编码 `http://127.0.0.1:18000` 换成 `AMANE_BASE` 常量。`apiJson` 在 `body === undefined` 时不带 Content-Type，保持无 body POST 的请求形状与改写前一致。
+- **四套标签管理器的重复收敛**：`toggleTagSel`/`toggleSeriesSel`/`toggleCompSel`/`toggleDeletedSel` 与 `onTagDragStart`/`onSeriesDragStart`/`onCompDragStart`/`onDeletedDragStart` 与三套 `commitXxxRename` 原先逐字重复，现收进 `selToggle`/`mgrDragStart`/`mgrRename` 三个共享实现（`mixins/tags.js` 533 → 500 行）。**对外保留具名薄壳**：模板按名字调用、且具名才好 grep，工厂生成方法名会让模板里的名字在源码里搜不到。`deleteTags`/`deleteSeries`/`deleteComps` 与 `onRuleDragStart` 故意没合并（返回值约定、payload 键名 `tags`/`names`、`deleteComps` 额外清 `compCreate.members`、rule 拖拽 payload 与 effectAllowed 都不同）。
+- 顺手修掉拆分脚本自身的一个 bug：无 body 但带超时的 POST 被错写成 `apiPost(url, timeout)`，超时落进 body 槽（既塞了个数字进请求体又丢了超时）；现已改为 `apiPost(url, undefined, timeout)`，仅 `/api/maintenance/checkup` 一处受影响，未流入任何已发布版本。
+- 验证：`./build.sh --dev` sha256 `3aebcbdb2f23` 三处一致、dev api 200；`/mixins/*.js` 经 EmbeddedFileProvider 直接 200（`wwwroot\**\*` 递归嵌入，子目录无需改 csproj）。浏览器实测：5 个 mixin 全局到位、`$options.mixins` 长度 5、**`methodCount` 215 与拆分前逐名一致**、mixin 方法在实例上 0 缺失；library/actors/tags/scrape/settings 五个 section 正常，设置页 checkup/net/routes/scrape/cover 五个分页的懒加载全部跨 mixin 边界成功（体检报告 `movieCount:6 noMeta:1`、网络诊断 37 行、路由 7 类）。写路径全绿：`POST /api/movies/43/locks` ×2 → 200（服务端先存 `["title"]` 再清空，列表行回写同步）、`PUT /api/scrape/routes` → 200（幂等重写 draft 不变）、`PUT /api/plugin/sidecar/autostart` ×2 → 200（改回原值）、`POST /api/maintenance/checkup`（body 传 `undefined`）→ 200、`apiDel` 探测不存在 id → 404 且抛标准错误文案（证明 DELETE 路由形状正确）。真实改名往返 `ハイビジョン → ハイビジョンZZTEST → 改回`：count 2 保留、标签总数 107 前后一致、`sel` 重映射到新名、toast 文案正确、演示库复原。每一轮零控制台错误/警告。单元测试 120/120 全绿。
+- **P2 八项至此全部完成。** 未做：publish-v2（用户真实库）未重启，仍在跑旧版本。
+
 ## 2026-12-17（P2 续：轮询合并、静默失败补提示、库体检入口）
 - **`/api/scrape/jobs` 只保留一条 2s 轮询**：详情抽屉重刮进度改挂到 `loadJobs` 的同一次结果上（`detailWatch` + `tickDetailScrape`），`detailScrapeTimer` 删除；终态时的 `flushMeta` 与 `loadJobs` 自己那次互斥，不会双份重拉 meta。
 - **启动不再白拉一次全量 meta**：`jobsPrimed` 挡住首轮把历史 done 计数当成「刚刮完」；配合分区拆分，片库页现在只拉 tags+facets（实测 `metaLoaded.actors=false`）。
