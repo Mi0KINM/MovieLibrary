@@ -168,7 +168,7 @@
           <h3 class="card-title">{{ m.title }}</h3>
           <p class="card-meta">{{ m.cast || '—' }}</p>
           <star-display :rating="m.rating"></star-display>
-          <div class="card-tags" v-if="m.series || m.tags.length">
+          <div class="card-tags">
             <span class="minitag series" v-if="m.series" @click.stop="pickSeriesView(m.series)" title="按系列筛选">{{ m.series }}</span>
             <span class="minitag" v-for="t in m.tags.slice(0,4)" :key="t" @click.stop="pickTagView(t)">{{ t }}</span>
           </div>
