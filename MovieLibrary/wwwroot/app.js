@@ -38,6 +38,7 @@ const app = createApp({
       tagsView: 'facets',
       groupOrder: [],
       view: localStorage.getItem('mv-view') || 'grid',
+      theme: localStorage.getItem('ml-theme') || 'day',
       detail: null,
       modal: {
         open: false, mode: 'add', editId: null,
@@ -423,6 +424,12 @@ const app = createApp({
       // 批量选择只作用于卡片网格，切到列表视图时一并退出，避免按钮亮着却无落区
       if (v !== 'grid') { this.batch.on = false; this.batch.sel = []; }
       localStorage.setItem('mv-view', v);
+    },
+    toggleTheme() {
+      this.theme = this.theme === 'night' ? 'day' : 'night';
+      if (this.theme === 'night') document.documentElement.setAttribute('data-theme', 'night');
+      else document.documentElement.removeAttribute('data-theme');
+      localStorage.setItem('ml-theme', this.theme);
     },
     phColor(m) {
       let h = 0;
