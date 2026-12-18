@@ -119,6 +119,15 @@
 
   <main class="body">
     <div v-show="section==='library'">
+    <div v-if="batch.on && view==='grid'" class="batchbar">
+      <span class="bb-info">已选 <b>{{ batch.sel.length }}</b> 部</span>
+      <button class="btn ghost small" :disabled="batch.busy" @click="batchSelectAll">全选{{ hasFilter ? '筛选结果' : '全部' }}</button>
+      <button class="btn ghost small" :disabled="!batch.sel.length" @click="batchClear">清空</button>
+      <button class="btn danger small" :disabled="!batch.sel.length || batch.busy" @click="batchDelete">删除所选 <i>{{ batch.sel.length }}</i></button>
+      <button class="btn ghost small" @click="toggleBatch">退出</button>
+      <span class="bb-hint">批量模式下点卡片即勾选；全选按当前筛选结果，含未翻页的部分</span>
+    </div>
+
     <div v-if="!loading && movies.length===0" class="empty">
       <svg viewBox="0 0 120 120" fill="none" stroke="currentColor" stroke-width="2.5">
         <circle cx="60" cy="52" r="34"/>
@@ -137,15 +146,6 @@
         <p class="empty-sub">导入或添加你的第一部作品，开始建立私人收藏</p>
         <button class="btn primary" @click="openAdd">添加第一部作品</button>
       </template>
-    </div>
-
-    <div v-if="batch.on && view==='grid'" class="batchbar">
-      <span class="bb-info">已选 <b>{{ batch.sel.length }}</b> 部</span>
-      <button class="btn ghost small" :disabled="batch.busy" @click="batchSelectAll">全选{{ hasFilter ? '筛选结果' : '全部' }}</button>
-      <button class="btn ghost small" :disabled="!batch.sel.length" @click="batchClear">清空</button>
-      <button class="btn danger small" :disabled="!batch.sel.length || batch.busy" @click="batchDelete">删除所选 <i>{{ batch.sel.length }}</i></button>
-      <button class="btn ghost small" @click="toggleBatch">退出</button>
-      <span class="bb-hint">批量模式下点卡片即勾选；全选按当前筛选结果，含未翻页的部分</span>
     </div>
 
     <div v-if="view==='grid' && movies.length" class="grid cols6">
@@ -1029,7 +1029,7 @@
   <transition name="fade">
     <div v-if="detail" class="overlay" @click.self="detail=null">
       <aside class="drawer">
-        <button class="drawer-close" @click="detail=null">×</button>
+        <button class="drawer-close" @click="detail=null"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="M6 6l12 12"/></svg></button>
         <div class="drawer-top">
           <div class="drawer-poster">
             <img v-if="detail.poster || detail.thumb" :src="tsrc(detail.poster || detail.thumb)" :alt="detail.title">
@@ -1141,7 +1141,7 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 19h16"/></svg>
             {{ cmp.loadAll ? '已加载图片' : '加载全部图片' }}
           </button>
-          <button class="drawer-close" @click="cmp.open=false">×</button>
+          <button class="drawer-close" @click="cmp.open=false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="M6 6l12 12"/></svg></button>
         </div>
         <div v-if="cmp.err" class="cmp-empty">{{ cmp.err }}</div>
         <div v-else-if="!cmp.ready" class="cmp-empty">各站抓取中…</div>
@@ -1429,7 +1429,7 @@
             <p class="crop-note" aria-live="polite">窗口宽度 {{ Math.round((cropEd.x1 - cropEd.x0) * 100) }}% · 起点 {{ Math.round(cropEd.x0 * 100) }}% · 输出 {{ cropOutText }}</p>
           </div>
           <div class="crop-ed-side">
-            <h4>小 cover 产出（368 宽）</h4>
+            <h4>小 cover 产出（横向宽 800 / 竖向高 539）</h4>
             <canvas ref="cropThumbCv" class="crop-thumb-cv"></canvas>
             <h4>卡片呈现</h4>
             <div class="crop-card"><canvas ref="cropCardCv"></canvas></div>

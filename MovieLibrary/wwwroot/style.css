@@ -32,6 +32,7 @@
   --upzone-hover: #f7ecd6;
   /* 尺寸阶梯（两主题共用）：字号 / 圆角 / 顶栏高度 */
   --topbar-h: 63px; /* 13px padding×2 + 36px 内容 + 1px 底边框 */
+  --filterbar-h: 57px; /* 实测值：9px padding×2 + 胶囊行高 + 边框 */
   --input-h: 36px;
   --fs-micro: 10.5px;
   --fs-tiny: 11.5px;
@@ -250,9 +251,11 @@ input, select, textarea { font-family: inherit; }
 .grid.cols6 { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 14px; }
 @media (max-width: 1240px) { .grid.cols6 { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
 .batchbar {
+  position: sticky; top: calc(var(--topbar-h) + var(--filterbar-h)); z-index: 38;
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   margin: 0 0 14px; padding: 9px 12px;
   background: var(--panel); border: 1px solid var(--border); border-radius: var(--r-lg);
+  box-shadow: 0 6px 18px rgba(36, 50, 40, .08);
 }
 .batchbar .bb-info { font-size: var(--fs-small); color: var(--muted); }
 .batchbar .bb-info b { color: var(--accent-deep); font-weight: 600; }
@@ -280,9 +283,10 @@ input, select, textarea { font-family: inherit; }
 @keyframes card-in { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
 .card:hover { transform: translateY(-5px); box-shadow: var(--card-hover-shadow); border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); }
 .card:active { transform: translateY(-1px) scale(.985); transition-duration: .08s; }
-.poster { position: relative; aspect-ratio: 368 / 536; overflow: hidden; background: var(--surface); } /* 与小 cover 的 front 裁切同比例，封面满格不裁边 */
-.poster::after { content: ""; position: absolute; inset: 0; z-index: 0; pointer-events: none; background: linear-gradient(to top, rgba(10, 12, 18, 0.3), rgba(10, 12, 18, 0.1) 22%, transparent 46%); }
-.poster img { width: 100%; height: 100%; object-fit: cover; object-position: center; display: block; transition: transform .3s ease; }
+/* 卡片盒子尺寸不变（368/536）；小 cover 归一后比例随源图，contain 整图呈现：不裁切、不补白，
+   盒子无底色、无整盒遮罩，留空处直接透页面背景（不展示画框） */
+.poster { position: relative; aspect-ratio: 368 / 536; overflow: hidden; }
+.poster img { width: 100%; height: 100%; object-fit: contain; display: block; transition: transform .3s ease; }
 .card:hover .poster img { transform: scale(1.04); }
 .poster-ph {
   width: 100%; height: 100%; display: flex; align-items: center; justify-content: center;
@@ -311,12 +315,12 @@ input, select, textarea { font-family: inherit; }
 .card-info { padding: 11px 13px 13px; flex: 1; display: flex; flex-direction: column; }
 .card-title { font-size: var(--fs-md); font-weight: 600; margin-bottom: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .card-code {
-  display: inline-block; margin: 0 0 4px; padding: 2px 7px; border-radius: var(--r-sm);
+  display: inline-block; align-self: flex-start; margin: 0 0 4px; padding: 2px 7px; border-radius: var(--r-sm);
   background: var(--goldchip-bg); color: var(--goldchip-ink); font-size: var(--fs-small); font-weight: 700;
   letter-spacing: .3px;
 }
 .card-meta { font-size: var(--fs-tiny); color: var(--muted); margin-bottom: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.card-tags { margin-top: auto; padding-top: 8px; display: flex; gap: 4px; flex-wrap: wrap; align-content: flex-start; min-height: 50px; } /* 钉底 + 预留两行标签，同行卡片底缘对齐 */
+.card-tags { padding-top: 8px; display: flex; gap: 4px; flex-wrap: wrap; align-content: flex-start; min-height: 50px; } /* 预留两行标签，行高少跳动；空位留在卡底 */
 .minitag {
   font-size: var(--fs-micro); background: var(--surface2); color: var(--muted);
   border-radius: var(--r-sm); padding: 2px 7px; cursor: pointer; transition: all .13s;
@@ -383,18 +387,20 @@ input, select, textarea { font-family: inherit; }
 }
 @keyframes drawer-in { from { transform: scale(.96); opacity: 0; } to { transform: none; opacity: 1; } }
 .drawer-close {
-  position: absolute; top: 12px; right: 12px; z-index: 2;
-  width: 32px; height: 32px; border-radius: 50%;
+  position: absolute; top: 19px; right: 12px; z-index: 2;
+  width: 30px; height: 30px; border-radius: var(--r-md);
   display: flex; align-items: center; justify-content: center;
   background: var(--surface); border: 1px solid var(--border);
-  color: var(--muted); font-size: var(--fs-lg); cursor: pointer;
-  transition: color .15s, border-color .15s, transform .2s cubic-bezier(.2, .9, .3, 1.05);
+  color: var(--muted); cursor: pointer;
+  transition: color .15s, border-color .15s, background .15s;
 }
-.drawer-close:hover { color: #ff8080; border-color: #ff8080; transform: rotate(90deg); }
+/* 与 .dacts .icon-btn 同规格：30×30 / r-md / 14px 图标，同一视觉行 */
+.drawer-close svg { width: 14px; height: 14px; }
+.drawer-close:hover { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); background: color-mix(in srgb, var(--danger) 8%, var(--surface)); }
 .drawer-top { display: flex; align-items: flex-start; border-bottom: 1px solid var(--border-soft); }
-/* 大 cover 高度统一：盒子固定为 ABP-340 全封面比例 800/539，横版溢出仅横向裁切，竖版居中留侧边 */
-.drawer-poster { flex-shrink: 0; width: 46%; aspect-ratio: 800 / 539; align-self: center; background: var(--surface); overflow: hidden; position: relative; display: flex; justify-content: center; }
-.drawer-poster img { display: block; height: 100%; width: auto; max-width: none; }
+/* 大 cover 盒子尺寸不变（800/539）；contain 整图呈现：横向自然以宽为基准、竖向以高为基准，不裁切不补白 */
+.drawer-poster { flex-shrink: 0; width: 46%; aspect-ratio: 800 / 539; align-self: center; overflow: hidden; position: relative; display: flex; justify-content: center; }
+.drawer-poster img { display: block; width: 100%; height: 100%; object-fit: contain; }
 .drawer-poster .poster-ph { width: 100%; height: 100%; }
 .drawer-rows { flex: 1; min-width: 0; padding: 18px 26px 14px; display: flex; flex-direction: column; justify-content: flex-start; }
 .drawer-rows h2 { font-size: var(--fs-display); font-weight: 700; letter-spacing: .5px; margin-bottom: 2px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -758,7 +764,7 @@ input, select, textarea { font-family: inherit; }
 .crop-ed-side { flex: 0 1 200px; min-width: 170px; }
 .crop-ed-side h4 { font-size: var(--fs-small); font-weight: 600; color: var(--faint); margin: 0 0 6px; }
 .crop-thumb-cv { width: 168px; height: auto; border-radius: var(--r-sm); display: block; background: var(--surface); margin-bottom: 14px; }
-.crop-card { width: 150px; aspect-ratio: 368 / 536; border-radius: var(--r-md); overflow: hidden; background: var(--surface); border: 1px solid var(--border); }
+.crop-card { width: 150px; aspect-ratio: 368 / 536; border-radius: var(--r-md); overflow: hidden; border: 1px solid var(--border); }
 .crop-card canvas { width: 100%; height: 100%; display: block; }
 .crop-scope { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border-soft); display: flex; gap: 16px; align-items: center; flex-wrap: wrap; font-size: var(--fs-body); }
 .crop-scope .k { color: var(--faint); font-size: var(--fs-small); }

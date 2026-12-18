@@ -1,5 +1,15 @@
 # 更新日志
 
+## 2026-12-19（cover 归一：ABP-340 基准、只缩放不裁切不补白）
+- **基准**：ABP-340 实测大 cover 800×539、小 cover 368×539，取**宽 800 / 高 539** 为归一基准（代码原先用的「卡片标准高 536」与真实值差 3px，基准片自己都不是不动点）。规则统一为 2×2 矩阵：横向大/小 cover 钉宽 800、竖向大/小 cover 钉高 539，ABP-340 在两条规则下均一个像素不动；正方形窗口走高基准（小源图放大倍率更低）。
+- **小 cover 不再补白**：`Api.Data.cs::MakeThumbnail` 删掉 `ResizeMode.Pad`/`PadColor.White`/`canvasH`，裁切窗口（单片 > 前缀规则 > 默认右 0.46 启发式，全部保留）之后按方向钉基准纯缩放。旧法在真实库 6 部里 3 部带烤进 JPEG 的上下白条（JAC-231/259LUXU-1826 各 ~43px、FC2 方图 ~84px 占全图 31%），像素级验过首末行纯白；重生成后 6 部首末行全部是内容像素。
+- **大 cover 纯 CSS contain、不动文件**：`.drawer-poster` 盒子比例 800/539 不变，`img` 从 `height:100%;width:auto`（横向溢出裁切：840×472 被裁掉 17% 宽）改 `width:100%;height:100%;object-fit:contain`，整图呈现、缝隙留空。Amane 下载的封面是唯一副本，重编码归一会永久丢分辨率（2184×1468→800×538），浏览器缩放无损，故文件一个字节不改。
+- **卡片/详情页盒子尺寸完全不变，cover contain 整图、留空透页面背景**：用户三轮纠正（「卡片大小不变」→「如果有空就留空，不强制补白边」→「不必展示画框，与背景色统一」）。最终形态：`.poster`（aspect 368/536）与 `.drawer-poster`（aspect 800/539）保留原盒，`object-fit` 由 `cover` 改 `contain`；盒子 `background: var(--surface)` 删除、`.poster::after` 整盒渐变遮罩删除（不删会在下留空处留下一条有色带，浅色主题下尤其明显），留空处直接透页面背景、无任何画框；裁切编辑器预览 canvas 同步改 contain + `clearRect` 透明底。contain 对宽于盒比例的图自然贴宽、窄的贴高，恰即「横向基准宽 800 / 竖向基准高 539」。无封面占位符底色来自 `phColor` 内联渐变，不受影响。中间试行的方案 1（盒子跟随图片、卡片底边参差 200–293px）按用户反馈回滚。
+- **前端同算法三处同步**：裁切编辑器的 canvas 复刻 `mixins/settings.js::renderCropPreview`（原先也画白底补白 + 368×536 卡片盒）、`app.js::cropOutText` 文案、`index.html` 标题，全部改成横向钉宽 800 / 竖向钉高 539；`.crop-card` 预览盒改跟随产出比例。
+- **测试**：`ThumbnailTests` 三个断言旧补白行为的用例改写（竖版 500×600 → 449×539 全蓝无白边、400 宽窗口 → 400×539、cropW=1 全宽 → 800×539 钉宽不补白），120/120 全绿。
+- **验证与迁移**：`./build.sh --dev` sha256 `de87b402c1f6` 三处一致、dev api 200。dev 与 v2 各跑一次全局重生成（6/6 done、0 failed），落盘尺寸与预测逐一对上：368/369/441/369/441/539 ×539（dev）；v2 的 JAC-231 是 378×539 而非 441——v2 有前缀规则 `JAC:{w:0.3935}`（窗口 331×472），规则路径完整保留，dev 演示库无规则故走默认 0.46。文件名经 `ReserveThumbName` 推进到 `_r2`/`_r3` 绕开 `/posters` immutable 长缓存。**操作前已备份** `backups/2026-12-19-cover-baseline-v2/`（movies.db 经 sqlite backup API + 全量 posters，37MB）。v2 短时拉起做完重生成即 taskkill，端口已释放、dev 已恢复运行。
+- 未提交 git（等用户指令）。
+
 ## 2026-12-17（P2 收尾：前端拆文件 + 统一 fetch 封装）
 - **`app.js` 从 2544 行拆到 922 行**：新增 `wwwroot/shared.js`（56 行，共享常量 + `StarDisplay`/`StarInput`）、`wwwroot/api.js`（45 行，fetch 封装 + `AMANE_BASE`）、`wwwroot/mixins/{actors,tags,import,settings,scrape}.js`（157/500/97/531/341 行）。根组件 `methods` 里 **154 个按功能域搬进 5 个 Vue mixin**，只留 61 个核心方法（导航/列表/影片弹窗/批量/附件/toast）；`data`/`computed`/`watch`/生命周期全部留在 `app.js`——Vue 把 mixin 方法合并进同一实例，`this` 与跨域互调语义不变，而搬响应式状态收益最低风险最高。
 - **63 处 fetch 调用收成 `apiPost/apiPut/apiDel`**：原先各自手写 `{ method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(x) }`（漏 headers 就是静默 415），现在源码里这类裸 headers 字面量 0 处；3 处硬编码 `http://127.0.0.1:18000` 换成 `AMANE_BASE` 常量。`apiJson` 在 `body === undefined` 时不带 Content-Type，保持无 body POST 的请求形状与改写前一致。

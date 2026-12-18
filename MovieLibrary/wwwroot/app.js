@@ -83,8 +83,9 @@ const app = createApp({
       const ed = this.cropEd;
       if (!ed.imgW) return '—';
       const fw = Math.max(1, Math.round(ed.imgW * (ed.x1 - ed.x0)));
-      const h = Math.max(1, Math.round(ed.imgH * 368 / fw));
-      return h < 536 ? '368x536（内容 ' + h + ' 高，上下留白）' : '368x' + h;
+      return fw > ed.imgH
+        ? '800x' + Math.max(1, Math.round(ed.imgH * 800 / fw)) + '（横向钉宽 800）'
+        : Math.max(1, Math.round(fw * 539 / ed.imgH)) + 'x539（竖向钉高 539）';
     },
     cropScopeTarget() {
       const ed = this.cropEd;

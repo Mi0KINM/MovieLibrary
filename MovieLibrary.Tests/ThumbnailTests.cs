@@ -57,17 +57,16 @@ public class ThumbnailTests : IDisposable
     }
 
     [Fact]
-    public void 竖版封面_不裁_不足536补白垂直居中()
+    public void 竖版封面_不裁_按高539缩放不补白()
     {
         var src = MakeSource("tall.png", 500, 600, Blue);
         var dest = System.IO.Path.Combine(_dir.Path, "thumb_tall.jpg");
         Api.MakeThumbnail(src, dest);
         using var t = Image.Load<Rgba32>(dest);
-        Assert.Equal(368, t.Width);
-        Assert.Equal(536, t.Height); // 等比高 442 不足 536，画布补足
-        AssertCloseColor(t[184, 5], new Rgba32(255, 255, 255, 255));  // 上补白
-        AssertCloseColor(t[184, 268], Blue);                           // 居中内容
-        AssertCloseColor(t[184, 530], new Rgba32(255, 255, 255, 255)); // 下补白
+        Assert.Equal(449, t.Width);  // 500x600 不裁，竖向钉高 539 -> 宽 500*539/600
+        Assert.Equal(539, t.Height);
+        AssertCloseColor(t[224, 5], Blue);   // 顶边是内容，不再是补白
+        AssertCloseColor(t[224, 533], Blue); // 底边同理
     }
 
     [Fact]
@@ -90,9 +89,9 @@ public class ThumbnailTests : IDisposable
         var destLeft = System.IO.Path.Combine(_dir.Path, "thumb_left.jpg");
         Api.MakeThumbnail(src, destLeft, 0, 0.5);
         using var tl = Image.Load<Rgba32>(destLeft);
-        Assert.Equal(368, tl.Width);
-        Assert.Equal(536, tl.Height); // 400 宽窗口等比 -> 496 高，不足 536 补白到 536
-        AssertCloseColor(tl[184, 268], Blue);
+        Assert.Equal(400, tl.Width);
+        Assert.Equal(539, tl.Height); // 400 宽窗口 < 539 高，竖向钉高 539，宽保持 400
+        AssertCloseColor(tl[200, 268], Blue);
 
         var destRight = System.IO.Path.Combine(_dir.Path, "thumb_right.jpg");
         Api.MakeThumbnail(src, destRight); // 默认裁右 0.46：left=432 起，全在红区
@@ -101,16 +100,16 @@ public class ThumbnailTests : IDisposable
     }
 
     [Fact]
-    public void cropW为1时全宽缩放横版也补白()
+    public void cropW为1时全宽按横向钉宽800不补白()
     {
         var src = MakeSource("wide.jpg", 800, 539, Red);
         var dest = System.IO.Path.Combine(_dir.Path, "thumb_w1.jpg");
         Api.MakeThumbnail(src, dest, 0, 1.0);
         using var t = Image.Load<Rgba32>(dest);
-        Assert.Equal(368, t.Width);
-        Assert.Equal(536, t.Height); // 800 全宽等比高 248 -> 补白到 536
-        AssertCloseColor(t[184, 5], new Rgba32(255, 255, 255, 255));
-        AssertCloseColor(t[184, 268], Red);
+        Assert.Equal(800, t.Width);  // 全宽窗口 800x539 是横向，钉宽 800 -> 原尺寸不动
+        Assert.Equal(539, t.Height);
+        AssertCloseColor(t[400, 5], Red);
+        AssertCloseColor(t[400, 268], Red);
     }
 
     [Fact]

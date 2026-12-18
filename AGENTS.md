@@ -103,12 +103,12 @@ cd MovieLibrary
 
 ## 关键机制：cover 裁切
 - 优先级：单片覆盖（movies.crop_x/crop_w）> 番号前缀规则（settings `cover_crop`，`{prefix:{w,x}}`，兼容旧数字格式，最长前缀匹配）> 默认启发式（宽高比 w*5>=h*6 取右 0.46 = ABP-340 标准，竖版不裁）。裁切只做横向。
-- thumb 输出：宽固定 368；内容等比高不足 536 时画布补足 368x536、垂直居中、上下填白（防卡片 object-fit cover 错误放大，FC2 横版封面场景）。
+- thumb 输出归一基准取 ABP-340 实测：裁切窗口之后横向（宽>高）钉宽 800、否则钉高 539，只缩放、不裁切、不补白（2026-12-19 起取代旧的「宽 368 + 高不足 536 画布补白」，旧法在真实库 6 部里 3 部带烤进 JPEG 的上下白条）。正方形窗口走高基准（小源图放大倍率更低）；ABP-340 自身（窗口 368×539）在两条规则下都是不动点。前端裁切编辑器有一份同算法的 canvas 复刻（`mixins/settings.js::renderCropPreview`）与 `app.js::cropOutText` 文案，改基准必须三处同改。
 - x=窗口左缘占比，w=窗口宽占比，x 默认 1-w（右对齐）。
 - cover_crop 规则序列化**必须带 CamelCase**（`PropertyNamingPolicy = JsonNamingPolicy.CamelCase`），LoadCropRules 按小写属性名解析。
 - 图片缓存：`/posters` 带 `Cache-Control: public, max-age=31536000, immutable`（文件名带落盘时间戳即版本），embedded 前端资源带 `no-cache` 回 304。前端 `tsrc(u)` 只在 `thumbVer>0` 时加 `?v=`，`thumbVer` 存 localStorage（`mlThumbVer`），仅全局 `cover-crop/regen` 会 bump；**单片裁切与全局 regen 都必须走 `ReserveThumbName` 换新文件名**（标准名只用一次，之后 `_rN` 递增，不复用已缓存过的旧名）并回写 `movies.thumb`。全局 regen 原先是 `dest = 现有 thumb 路径` 原地覆盖，配 immutable 缓存头等于白做（浏览器永不刷新）、并发读还会拿到半截 JPEG，2026-12-15 已改成与单片同一套机制。
 - **全局 regen 是后台任务**：万级库要串行重算约 14000 张缩略图，同步做会让 POST 阻塞数分钟（前端把超时放到 600s 只是把阻塞转嫁给用户）。`Api.Data.cs::StartRegenThumbs` 用 `Interlocked.CompareExchange` 抢占单例（重复 POST 返回 `started=false` 与在跑的 `total`，不叠加第二个任务）、自带连接（请求作用域连接在 POST 返回后即失效）、每 32 张 `Thread.Sleep(1)` 让出磁盘与 CPU、逐张计 `done`/`failed`。POST 立即返回 `{ok,started,running,total}`，进度走 GET `/api/cover-crop/regen/status` → `{running,total,done,failed,lastCount,startedAt,finishedAt}`。前端 `regenThumbs(onProgress)` 统一轮询（1 秒一次直到 `running=false`，完成后 bump `thumbVer` 并返回 `lastCount`），设置页封面分页与可视化裁切编辑器两处调用点都走它、进度写进行内提示。
-- 卡片容器 aspect 368/536；详情页大 cover 盒 aspect 800/539 + img height:100%。
+- 卡片与详情页盒子尺寸完全不变（`.poster` aspect 368/536、`.drawer-poster` aspect 800/539 + 宽 46%）；cover 归一后比例随源图，统一 `object-fit: contain` 整图呈现：**不裁切、不强制补白，且盒子无底色、`.poster::after` 整盒遮罩已删——留空处直接透页面背景，不展示画框**（2026-12-19 用户两次纠正：「卡片大小不变」「如果有空就留空」「不必展示画框，与背景色统一」；遮罩不删会在下留空处留下一条有色带）。contain 在固定盒内自然落实基准规则：比盒比例宽的图贴宽（横向基准宽 800）、窄的贴高（竖向基准高 539）。无封面占位符 `.poster-ph` 的底色是 `phColor` 内联渐变，不依赖盒子底色。大 cover 文件一个字节不改（纯 CSS，Amane 唯一副本的原始分辨率保留）。曾试行「盒子跟随图片、卡片底边参差」的方案 1，被用户纠正后回滚。
 - **大 cover 必须是未裁切原图**：Amane 元数据用词反直觉——`thumb_url`/`thumb_urls` 是全幅封套（约 800x538），`poster_url`/`poster_urls` 才是右侧正面裁切图。`AmaneCoverCandidates` 按 thumb 优先排候选，`PickCoverBytesAsync` 逐个下载取第一张横版（最多 6 次，横竖阈值同 `MakeThumbnail`），竖版只兜底。存进来的若是裁切图，裁切启发式永不触发，详情页大 cover 就等于小 cover。
 - **片库删除 = 直接删除**：`HardDeleteMovie` 删 `movies` 行 + 清 `movie_tags`/`attachments` + 整目录删 `posters/{id}`，无回收站、无撤销（2026-12-09 起，旧的软删除与 `recycle/` 那套已移除）。`deleted_at` 列与各读出口的过滤保留，但不再写入。
 

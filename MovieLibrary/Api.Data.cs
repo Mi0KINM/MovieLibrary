@@ -657,6 +657,10 @@ public static partial class Api
         return currentThumbFileName;
     }
 
+    // 封面归一基准（ABP-340 实测）：横向钉宽 800、竖向钉高 539，ABP-340 自身在两条规则下都是不动点
+    internal const int CoverBaseW = 800;
+    internal const int CoverBaseH = 539;
+
     internal static void MakeThumbnail(string source, string dest, double? cropX = null, double? cropW = null)
     {
         // 先只读头部拿尺寸做上限校验，再解码像素（ImageSharp 支持 webp，GDI+ 不支持）
@@ -678,23 +682,23 @@ public static partial class Api
         }
         var fw = Math.Clamp((int)Math.Round(img.Width * ratio), 1, img.Width);
         var left = Math.Clamp((int)Math.Round(img.Width * xStart), 0, img.Width - fw);
-        // 小 cover 宽度统一为 ABP-340 标准（800×0.46=368），高度按裁切窗口等比；
-        // 高度不足 536（卡片标准高）时补白到 368x536、垂直居中，避免前端 cover 放大
-        var width = 368;
-        var height = (int)Math.Round(img.Height * (double)width / fw);
-        var canvasH = Math.Max(height, 536);
+        // 小 cover 归一：裁切窗口横向（宽>高）按宽 800、否则按高 539，只缩放、不裁切、不补白；
+        // 正方形窗口走高基准，小源图放大倍率更低
+        int outW, outH;
+        if (fw > img.Height)
+        {
+            outW = CoverBaseW;
+            outH = (int)Math.Round(img.Height * (double)CoverBaseW / fw);
+        }
+        else
+        {
+            outH = CoverBaseH;
+            outW = (int)Math.Round(fw * (double)CoverBaseH / img.Height);
+        }
         img.Mutate(ctx =>
         {
             if (fw < img.Width) ctx.Crop(new Rectangle(left, 0, fw, img.Height));
-            // Pad 模式：等比缩放进 368xcanvasH、不足处白底填充、垂直居中，等价原两段式 DrawImage
-            ctx.Resize(new ResizeOptions
-            {
-                Mode = ResizeMode.Pad,
-                Size = new Size(width, canvasH),
-                PadColor = Color.White,
-                Position = AnchorPositionMode.Center,
-                Sampler = KnownResamplers.Bicubic
-            });
+            ctx.Resize(outW, outH, KnownResamplers.Bicubic);
         });
         img.SaveAsJpeg(dest, new JpegEncoder { Quality = 82 });
     }

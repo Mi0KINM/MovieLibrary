@@ -177,30 +177,26 @@ window.MlSettingsMixin = {
         if (!img || !ed.imgW) return;
         const fw = Math.max(1, Math.round(ed.imgW * (ed.x1 - ed.x0)));
         const fx = Math.round(ed.imgW * ed.x0);
-        const outW = 368;
-        const outH = Math.max(1, Math.round(ed.imgH * outW / fw));
-        // 与后端一致：高度不足 536 时补白到 368x536、垂直居中，避免卡片 cover 放大
-        const canvasH = Math.max(outH, 536);
+        // 与后端 MakeThumbnail 同基准：窗口横向（宽>高）钉宽 800、否则钉高 539，只缩放不补白
+        let outW, outH;
+        if (fw > ed.imgH) { outW = 800; outH = Math.max(1, Math.round(ed.imgH * 800 / fw)); }
+        else { outH = 539; outW = Math.max(1, Math.round(fw * 539 / ed.imgH)); }
         const tc = this.$refs.cropThumbCv;
         if (tc) {
-          tc.width = outW; tc.height = canvasH;
+          tc.width = outW; tc.height = outH;
           const t = tc.getContext('2d');
-          if (canvasH > outH) {
-            t.fillStyle = '#ffffff';
-            t.fillRect(0, 0, outW, canvasH);
-          }
           t.imageSmoothingQuality = 'high';
-          t.drawImage(img, fx, 0, fw, ed.imgH, 0, (canvasH - outH) / 2, outW, outH);
+          t.drawImage(img, fx, 0, fw, ed.imgH, 0, 0, outW, outH);
         }
         const cc = this.$refs.cropCardCv;
         if (cc && tc) {
+          // 卡片呈现：盒子尺寸不变，contain 整图（与 .poster 的 object-fit: contain 一致）
           const cw = 368, ch = 536;
           cc.width = cw; cc.height = ch;
           const c = cc.getContext('2d');
-          const scale = Math.max(cw / outW, ch / outH);
-          const dw = outW * scale, dh = outH * scale;
-          c.fillStyle = '#23262c';
-          c.fillRect(0, 0, cw, ch);
+          const scale = Math.min(cw / tc.width, ch / tc.height);
+          const dw = tc.width * scale, dh = tc.height * scale;
+          c.clearRect(0, 0, cw, ch);
           c.imageSmoothingQuality = 'high';
           c.drawImage(tc, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
         }
