@@ -176,6 +176,21 @@
       </article>
     </div>
 
+    <div v-else-if="loading && view==='grid'" class="grid cols6">
+      <div class="card sk-card" v-for="i in 12" :key="'sk'+i">
+        <div class="poster"></div>
+        <div class="card-info">
+          <div class="skbar" style="width:56px; height:15px; margin-bottom:5px"></div>
+          <div class="skbar" :style="{ width: (55 + (i*13)%40) + '%', height: '13px', marginBottom: '5px' }"></div>
+          <div class="skbar" :style="{ width: (35 + (i*7)%25) + '%', height: '11px' }"></div>
+          <div class="card-tags">
+            <div class="skbar" style="width:36px; height:14px"></div>
+            <div class="skbar" v-if="i%2" style="width:42px; height:14px"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <table v-if="view==='list' && movies.length" class="table">
       <thead><tr><th>片名</th><th>年份</th><th>导演</th><th>系列</th><th>评分</th><th>标签</th><th>剧情简介</th></tr></thead>
       <tbody>
