@@ -207,11 +207,14 @@
     </table>
 
     <div class="pager" v-if="movies.length || loading">
-      <button class="btn ghost small" :disabled="page<=1 || loading" @click="goToPage(1)">首页</button>
-      <button class="btn ghost small" :disabled="page<=1 || loading" @click="goToPage(page-1)">上一页</button>
-      <span class="pager-info">第 {{ page }} / {{ totalPages }} 页 · 共 {{ total }} 部</span>
-      <button class="btn ghost small" :disabled="page>=totalPages || loading" @click="goToPage(page+1)">下一页</button>
-      <button class="btn ghost small" :disabled="page>=totalPages || loading" @click="goToPage(totalPages)">末页</button>
+      <div class="pager-group">
+        <button class="pg-btn" :disabled="page<=1 || loading" @click="goToPage(1)">首页</button>
+        <button class="pg-btn" :disabled="page<=1 || loading" @click="goToPage(page-1)">上一页</button>
+        <span class="pg-cur">{{ page }} / {{ totalPages }}</span>
+        <button class="pg-btn" :disabled="page>=totalPages || loading" @click="goToPage(page+1)">下一页</button>
+        <button class="pg-btn" :disabled="page>=totalPages || loading" @click="goToPage(totalPages)">末页</button>
+      </div>
+      <span class="pager-info">共 {{ total }} 部</span>
     </div>
     </div>
     <div v-if="section!=='library'" class="facet-view" :class="{wide: section==='actors' || section==='tags' || section==='companies'}">
@@ -236,11 +239,14 @@
           <p v-if="!actorPaged.length" class="facet-empty">暂无数据</p>
         </div>
         <div class="pager" v-if="actorFiltered.length">
-          <button class="btn ghost small" :disabled="actorPage<=1" @click="goActorPage(1)">首页</button>
-          <button class="btn ghost small" :disabled="actorPage<=1" @click="goActorPage(actorPage-1)">上一页</button>
-          <span class="pager-info">第 {{ actorPage }} / {{ actorTotalPages }} 页 · 共 {{ actorFiltered.length }} 人</span>
-          <button class="btn ghost small" :disabled="actorPage>=actorTotalPages" @click="goActorPage(actorPage+1)">下一页</button>
-          <button class="btn ghost small" :disabled="actorPage>=actorTotalPages" @click="goActorPage(actorTotalPages)">末页</button>
+          <div class="pager-group">
+            <button class="pg-btn" :disabled="actorPage<=1" @click="goActorPage(1)">首页</button>
+            <button class="pg-btn" :disabled="actorPage<=1" @click="goActorPage(actorPage-1)">上一页</button>
+            <span class="pg-cur">{{ actorPage }} / {{ actorTotalPages }}</span>
+            <button class="pg-btn" :disabled="actorPage>=actorTotalPages" @click="goActorPage(actorPage+1)">下一页</button>
+            <button class="pg-btn" :disabled="actorPage>=actorTotalPages" @click="goActorPage(actorTotalPages)">末页</button>
+          </div>
+          <span class="pager-info">共 {{ actorFiltered.length }} 人</span>
         </div>
       </template>
       <template v-if="section==='actors' && actorDetail">
@@ -1501,7 +1507,8 @@
   </transition>
 
   <transition name="toast">
-    <div v-if="toast" class="toast">
+    <div v-if="toast" class="toast" :class="toast.kind">
+      <i v-if="toast.kind" class="toast-dot"></i>
       <span>{{ toast.text }}</span>
       <button v-if="toast.action" @click="toast.action">{{ toast.actionText }}</button>
     </div>

@@ -921,7 +921,13 @@ const app = createApp({
     },
     showToast(text, actionText, action, ms = 3500) {
       clearTimeout(this.toastTimer);
-      this.toast = { text, actionText, action: action ? () => { this.toast = null; action(); } : null };
+      const t = String(text || '');
+      let kind = '';
+      if (action) kind = 'err';
+      else if (/失败|错误|异常|无法|不能/.test(t)) kind = 'err';
+      else if (/^请|^暂无|^没有|限流|冷却|不支持|不参与|一次只/.test(t)) kind = 'warn';
+      else if (/^已|成功/.test(t)) kind = 'ok';
+      this.toast = { text, kind, actionText, action: action ? () => { this.toast = null; action(); } : null };
       this.toastTimer = setTimeout(() => { this.toast = null; }, ms);
     }
   }
