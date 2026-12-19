@@ -55,7 +55,7 @@ const app = createApp({
       ctList: Object.entries(NET_CT).map(([k, v]) => ({ k, v })),
       sidecar: { installed: false, venvReady: false, running: false, ownedByApp: false, pid: null, version: '', amane: '', runningVersion: '', runningAmane: '', drift: false, port: 0, baseUrl: '', dir: '', logTail: '', autoStart: true, busy: false },
       cropCfg: { rules: [], busy: false, ok: null, msg: '' },
-      cropEd: { open: false, scope: 'movie', movieId: 0, code: '', prefix: '', samples: [], sampleIdx: 0, x0: 0.54, x1: 1, imgW: 0, imgH: 0, busy: false, ok: null, msg: '' },
+      cropEd: { open: false, scope: 'movie', movieId: 0, code: '', prefix: '', samples: [], sampleIdx: 0, x0: 0.54, x1: 1, rot: 0, imgW: 0, imgH: 0, cropCardSrc: '', busy: false, ok: null, msg: '' },
       net: { loading: false, err: '', catalog: null, health: null, loaded: false, recheckSite: '' },
       routesCfg: { loading: false, err: '', ok: '', data: null, loaded: false, type: '', draft: {}, saving: false, drag: null },
       siteCfg: { loading: false, loaded: false, err: '', ok: '', configs: {}, sites: [], site: 'javdb', cookie: '', testCode: '', saving: false, testing: false, testResult: null, updated_at: null },
@@ -80,14 +80,6 @@ const app = createApp({
     cropMaskRStyle() { return { left: (this.cropEd.x1 * 100) + '%', right: '0' }; },
     cropSample() { return this.cropEd.samples[this.cropEd.sampleIdx] || null; },
     cropRatioText() { return (this.cropEd.x1 - this.cropEd.x0).toFixed(2); },
-    cropOutText() {
-      const ed = this.cropEd;
-      if (!ed.imgW) return '—';
-      const fw = Math.max(1, Math.round(ed.imgW * (ed.x1 - ed.x0)));
-      return fw > ed.imgH
-        ? '800x' + Math.max(1, Math.round(ed.imgH * 800 / fw)) + '（横向钉宽 800）'
-        : Math.max(1, Math.round(fw * 539 / ed.imgH)) + 'x539（竖向钉高 539）';
-    },
     cropScopeTarget() {
       const ed = this.cropEd;
       return ed.scope === 'movie'

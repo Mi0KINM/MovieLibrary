@@ -66,7 +66,7 @@ window.MlSettingsMixin = {
         try {
           const c = await api('/api/cover-crop');
           this.cropCfg.rules = Object.entries(c.rules || {})
-            .map(([prefix, s]) => ({ prefix, w: s.w, x: s.x }))
+            .map(([prefix, s]) => ({ prefix, w: s.w, x: s.x, rot: s.rot }))
             .sort((a, b) => a.prefix.localeCompare(b.prefix));
         } catch (e) { this.cropCfg.msg = e.message; this.cropCfg.ok = false; }
       },
@@ -98,7 +98,7 @@ window.MlSettingsMixin = {
             this.cropCfg.msg = `前缀 ${p} 的起点越界（应在 0 到 ${(1 - w).toFixed(2)} 之间）`;
             return;
           }
-          rules[p] = { w, x };
+          rules[p] = { w, x, rot: r.rot || 0 };
         }
         this.cropCfg.busy = true;
         this.cropCfg.msg = '';
@@ -107,7 +107,7 @@ window.MlSettingsMixin = {
           // 进度文案要走中性/成功配色：cropCfg.ok 可能是上一次失败留下的 false
           this.cropCfg.ok = true;
           const n = await this.regenThumbs((d, t) => { this.cropCfg.msg = `小 cover 重生成中 ${d}/${t}`; });
-          this.cropCfg.rules = Object.entries(rules).map(([prefix, s]) => ({ prefix, w: s.w, x: s.x })).sort((a, b) => a.prefix.localeCompare(b.prefix));
+          this.cropCfg.rules = Object.entries(rules).map(([prefix, s]) => ({ prefix, w: s.w, x: s.x, rot: s.rot })).sort((a, b) => a.prefix.localeCompare(b.prefix));
           this.cropCfg.ok = true;
           this.cropCfg.msg = `已保存，重新生成 ${n} 张小 cover`;
         } catch (e) {
@@ -156,7 +156,7 @@ window.MlSettingsMixin = {
           open: true, scope: movie ? 'movie' : 'prefix',
           movieId: movie ? movie.id : 0, code: movie ? movie.code : '',
           prefix, samples, sampleIdx: 0,
-          x0: 0.54, x1: 1, imgW: 0, imgH: 0, busy: false, ok: null, msg: ''
+          x0: 0.54, x1: 1, rot: 0, imgW: 0, imgH: 0, cropCardSrc: '', busy: false, ok: null, msg: ''
         };
         let rules = {};
         try { rules = (await api('/api/cover-crop')).rules || {}; } catch (e) { /* 用默认启发式 */ }
@@ -174,30 +174,54 @@ window.MlSettingsMixin = {
           ed.imgH = img.naturalHeight;
           this.cropEdImg = img;
           let w = null, x = null;
+          let best = null, bestLen = -1;
+          const codeU = (s.code || '').toUpperCase();
+          for (const [p, spec] of Object.entries(this.cropEdRules || {})) {
+            if (p.length > bestLen && codeU.startsWith(p)) { best = spec; bestLen = p.length; }
+          }
           if (s.cropW != null) {
             w = s.cropW; x = s.cropX;
-          } else {
-            const code = (s.code || '').toUpperCase();
-            let best = null, bestLen = -1;
-            for (const [p, spec] of Object.entries(this.cropEdRules || {})) {
-              if (p.length > bestLen && code.startsWith(p)) { best = spec; bestLen = p.length; }
-            }
-            if (best) { w = best.w; x = best.x; }
-          }
+          } else if (best) { w = best.w; x = best.x; }
+          // 旋转同后端口径：单片未设（null/undefined）回落前缀规则，显式 0 覆盖规则
+          const rot = s.cropRot != null ? s.cropRot : (best ? best.rot : 0);
           if (w == null) {
             const landscape = img.naturalWidth * 5 >= img.naturalHeight * 6;
             w = landscape ? 0.46 : 1;
           }
           x = Math.min(Math.max(x == null ? 1 - w : x, 0), 1 - w);
           ed.x0 = x; ed.x1 = x + w;
+          ed.rot = ((rot || 0) % 360 + 360) % 360;
+          this.cropEdSrc = img;
+          this.drawCropStage();
           this.renderCropPreview();
         };
         img.onerror = () => { ed.ok = false; ed.msg = '封面图加载失败'; };
         img.src = this.tsrc(s.poster);
       },
-      switchCropSample(i) {
-        this.cropEd.sampleIdx = i;
-        this.loadCropSample();
+      // 舞台画布 = 旋转后的封面栅格：裁切窗口坐标相对旋转后画面，与后端 MakeThumbnail 先旋转后裁切同序
+      drawCropStage() {
+        const ed = this.cropEd;
+        const img = this.cropEdSrc;
+        const cv = this.$refs.cropStageCv;
+        if (!img || !cv) return;
+        const swap = ed.rot === 90 || ed.rot === 270;
+        const w = swap ? img.naturalHeight : img.naturalWidth;
+        const h = swap ? img.naturalWidth : img.naturalHeight;
+        cv.width = w; cv.height = h;
+        const c = cv.getContext('2d');
+        c.setTransform(1, 0, 0, 1, 0, 0);
+        c.clearRect(0, 0, w, h);
+        c.translate(w / 2, h / 2);
+        c.rotate(ed.rot * Math.PI / 180);
+        c.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2);
+        ed.imgW = w; ed.imgH = h;
+        this.cropEdImg = cv;
+      },
+      rotateCrop(d) {
+        const ed = this.cropEd;
+        ed.rot = ((ed.rot + d) % 360 + 360) % 360;
+        this.drawCropStage();
+        this.renderCropPreview();
       },
       renderCropPreview() {
         const ed = this.cropEd;
@@ -209,27 +233,13 @@ window.MlSettingsMixin = {
         let outW, outH;
         if (fw > ed.imgH) { outW = 800; outH = Math.max(1, Math.round(ed.imgH * 800 / fw)); }
         else { outH = 539; outW = Math.max(1, Math.round(fw * 539 / ed.imgH)); }
-        const tc = this.$refs.cropThumbCv;
-        if (tc) {
-          tc.width = outW; tc.height = outH;
-          const t = tc.getContext('2d');
-          t.imageSmoothingQuality = 'high';
-          t.drawImage(img, fx, 0, fw, ed.imgH, 0, 0, outW, outH);
-        }
-        const cc = this.$refs.cropCardCv;
-        if (cc && tc) {
-          // 卡片呈现：与 fitPoster 同规则——竖向/方形图 cover 钉高裁左右，横宽图 contain 完整显示
-          const cw = 368, ch = 536;
-          cc.width = cw; cc.height = ch;
-          const c = cc.getContext('2d');
-          const scale = tc.height >= tc.width
-            ? Math.max(cw / tc.width, ch / tc.height)
-            : Math.min(cw / tc.width, ch / tc.height);
-          const dw = tc.width * scale, dh = tc.height * scale;
-          c.clearRect(0, 0, cw, ch);
-          c.imageSmoothingQuality = 'high';
-          c.drawImage(tc, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
-        }
+        // 产出栅格走离屏画布：卡片预览直接用片库同款 <img class="poster"> + fitPoster，显示即所得
+        const tc = document.createElement('canvas');
+        tc.width = outW; tc.height = outH;
+        const t = tc.getContext('2d');
+        t.imageSmoothingQuality = 'high';
+        t.drawImage(img, fx, 0, fw, ed.imgH, 0, 0, outW, outH);
+        ed.cropCardSrc = tc.toDataURL('image/jpeg', 0.85);
       },
       cropDragStart(mode, e) {
         e.preventDefault();
@@ -271,21 +281,21 @@ window.MlSettingsMixin = {
           if (ed.scope === 'movie') {
             const s = this.cropSample;
             if (!s) { ed.ok = false; ed.msg = '没有目标影片'; ed.busy = false; return; }
-            const r = await apiPost(`/api/movies/${s.id}/crop`, { x, w });
+            const r = await apiPost(`/api/movies/${s.id}/crop`, { x, w, rot: ed.rot });
             const m = this.movies.find(mm => mm.id === s.id);
             // 后端换了新缩略图文件名，就地替换即可，不必再动全局 thumbVer
-            if (m) { m.cropX = r.cropX; m.cropW = r.cropW; if (r.thumb) m.thumb = r.thumb; }
-            if (this.detail && this.detail.id === s.id) { this.detail.cropX = r.cropX; this.detail.cropW = r.cropW; if (r.thumb) this.detail.thumb = r.thumb; }
+            if (m) { m.cropX = r.cropX; m.cropW = r.cropW; m.cropRot = r.cropRot; if (r.thumb) m.thumb = r.thumb; }
+            if (this.detail && this.detail.id === s.id) { this.detail.cropX = r.cropX; this.detail.cropW = r.cropW; this.detail.cropRot = r.cropRot; if (r.thumb) this.detail.thumb = r.thumb; }
             ed.ok = true;
             ed.msg = '已保存本片裁切并重生成';
           } else {
             if (!ed.prefix) { ed.ok = false; ed.msg = '请填写番号前缀'; ed.busy = false; return; }
             const cur = (await api('/api/cover-crop')).rules || {};
-            cur[ed.prefix] = { w, x };
+            cur[ed.prefix] = { w, x, rot: ed.rot };
             await apiPost('/api/cover-crop', { rules: cur });
             ed.ok = true;
             const n = await this.regenThumbs((d, t) => { ed.msg = `小 cover 重生成中 ${d}/${t}`; });
-            this.cropCfg.rules = Object.entries(cur).map(([prefix, s]) => ({ prefix, w: s.w, x: s.x })).sort((a, b) => a.prefix.localeCompare(b.prefix));
+            this.cropCfg.rules = Object.entries(cur).map(([prefix, s]) => ({ prefix, w: s.w, x: s.x, rot: s.rot })).sort((a, b) => a.prefix.localeCompare(b.prefix));
             ed.ok = true;
             ed.msg = `已保存前缀规则，重新生成 ${n} 张小 cover`;
           }
@@ -304,10 +314,10 @@ window.MlSettingsMixin = {
         if (!s) return;
         ed.busy = true; ed.msg = '';
         try {
-          const r = await apiPost(`/api/movies/${s.id}/crop`, { x: null, w: null });
+          const r = await apiPost(`/api/movies/${s.id}/crop`, { x: null, w: null, rot: null });
           const m = this.movies.find(mm => mm.id === s.id);
-          if (m) { m.cropX = null; m.cropW = null; if (r.thumb) m.thumb = r.thumb; }
-          if (this.detail && this.detail.id === s.id) { this.detail.cropX = null; this.detail.cropW = null; if (r.thumb) this.detail.thumb = r.thumb; }
+          if (m) { m.cropX = null; m.cropW = null; m.cropRot = null; if (r.thumb) m.thumb = r.thumb; }
+          if (this.detail && this.detail.id === s.id) { this.detail.cropX = null; this.detail.cropW = null; this.detail.cropRot = null; if (r.thumb) this.detail.thumb = r.thumb; }
           ed.ok = true;
           ed.msg = '已清除单片自定义，回落到前缀/默认裁切';
           setTimeout(() => { this.cropEd.open = false; }, 700);

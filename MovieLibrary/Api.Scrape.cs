@@ -663,6 +663,8 @@ public static partial class Api
     }
 
     private static string PostersDirStatic = "";
+    // 演员头像与 posters 同级（{数据目录}/actors，URL /actors/...）：头像命名空间独立，不再混在封面目录里
+    internal static string ActorsDirStatic = "";
 
     private static int _importRunner;
 
@@ -834,7 +836,7 @@ public static partial class Api
             {
                 var thumbName = ThumbNameFor(coverName);
                 var pc = PrefixCropFor(db, input2.Code);
-                MakeThumbnail(Path.Combine(movieDir, coverName), Path.Combine(movieDir, thumbName), pc?.X, pc?.W);
+                MakeThumbnail(Path.Combine(movieDir, coverName), Path.Combine(movieDir, thumbName), pc?.X, pc?.W, pc?.Rot ?? 0);
                 thumbUrl = $"/posters/{movieFolder}/" + thumbName;
             }
             catch
@@ -981,10 +983,11 @@ public static partial class Api
             // 先查番号与裁切参数再定目录：封面必须落在规范目录（番号命名）下
             string? code;
             double? mx = null, mw = null;
+            int? mr = null;
             using (var cq = db.Open())
             using (var cmd0 = cq.CreateCommand())
             {
-                cmd0.CommandText = "SELECT code,crop_x,crop_w FROM movies WHERE id=$id";
+                cmd0.CommandText = "SELECT code,crop_x,crop_w,crop_rot FROM movies WHERE id=$id";
                 cmd0.Parameters.AddWithValue("$id", id);
                 using var cr = cmd0.ExecuteReader();
                 if (cr.Read())
@@ -992,6 +995,7 @@ public static partial class Api
                     code = cr.IsDBNull(0) ? null : cr.GetString(0);
                     mx = cr.IsDBNull(1) ? null : cr.GetDouble(1);
                     mw = cr.IsDBNull(2) ? null : cr.GetDouble(2);
+                    mr = cr.IsDBNull(3) ? null : cr.GetInt32(3);
                 }
                 else code = null;
             }
@@ -1003,9 +1007,9 @@ public static partial class Api
             string thumbUrl;
             try
             {
-                var ec = EffectiveCrop(mx, mw, db, code);
+                var ec = EffectiveCrop(mx, mw, mr, db, code);
                 var thumbName = ThumbNameFor(name);
-                MakeThumbnail(Path.Combine(dir, name), Path.Combine(dir, thumbName), ec?.X, ec?.W);
+                MakeThumbnail(Path.Combine(dir, name), Path.Combine(dir, thumbName), ec.X, ec.W, ec.Rot);
                 thumbUrl = $"/posters/{folder}/" + thumbName;
             }
             catch

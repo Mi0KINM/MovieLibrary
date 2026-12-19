@@ -32,6 +32,8 @@ public static partial class Api
     public static WebApplication Build(Db db, string postersDir, int port = 0)
     {
         PostersDirStatic = postersDir;
+        ActorsDirStatic = ActorsDirOf(postersDir);
+        Directory.CreateDirectory(ActorsDirStatic);
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
             ContentRootPath = AppContext.BaseDirectory
@@ -64,6 +66,13 @@ public static partial class Api
         {
             FileProvider = new PhysicalFileProvider(postersDir),
             RequestPath = "/posters",
+            OnPrepareResponse = ctx => ctx.Context.Response.Headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        });
+        // 演员头像同款策略：avatar_{时间戳}{ext} 命名，URL 即版本
+        app.UseStaticFiles(new StaticFileOptions
+        {
+            FileProvider = new PhysicalFileProvider(ActorsDirStatic),
+            RequestPath = "/actors",
             OnPrepareResponse = ctx => ctx.Context.Response.Headers["Cache-Control"] = "public, max-age=31536000, immutable"
         });
 
@@ -854,16 +863,16 @@ public static partial class Api
             var ext = Path.GetExtension(file.FileName).ToLowerInvariant();
             if (ext is not (".jpg" or ".jpeg" or ".png" or ".webp" or ".gif" or ".bmp")) return Results.BadRequest("不支持的图片格式");
             var dirName = SafeActorDirName(name);
-            var dir = Path.Combine(postersDir, "actors", dirName);
+            var dir = Path.Combine(ActorsDirStatic, dirName);
             Directory.CreateDirectory(dir);
             var fname = $"avatar_{DateTimeOffset.Now.ToUnixTimeMilliseconds()}{ext}";
             await using (var fs = File.Create(Path.Combine(dir, fname)))
                 await file.CopyToAsync(fs);
-            var url = $"/posters/actors/{dirName}/{fname}";
+            var url = $"/actors/{dirName}/{fname}";
             using var conn = db.Open();
             var old = ReadActorInfoRow(conn, name);
-            if (old.Avatar.StartsWith("/posters/actors/"))
-            { var p = PosterPathFromUrl(old.Avatar); if (p is not null) try { File.Delete(p); } catch { } }
+            if (AvatarPathFromUrl(old.Avatar) is { } oldPath)
+                try { File.Delete(oldPath); } catch { }
             var locked = new HashSet<string>(old.LockedFields, StringComparer.Ordinal);
             locked.Add("avatar");
             using var cmd = conn.CreateCommand();
@@ -911,8 +920,8 @@ public static partial class Api
             try
             {
                 var thumbName = ThumbNameFor(name);
-                var ec = EffectiveCrop(movie.CropX, movie.CropW, db, movie.Code);
-                MakeThumbnail(fullPath, Path.Combine(dir, thumbName), ec?.X, ec?.W);
+                var ec = EffectiveCrop(movie.CropX, movie.CropW, movie.CropRot, db, movie.Code);
+                MakeThumbnail(fullPath, Path.Combine(dir, thumbName), ec.X, ec.W, ec.Rot);
                 thumbUrl = $"/posters/{folder}/" + thumbName;
             }
             catch
@@ -1209,8 +1218,8 @@ public static partial class Api
         app.MapGet("/api/cover-crop", () =>
         {
             var rules = new Dictionary<string, object>();
-            foreach (var (p, (x, w)) in LoadCropRules(db))
-                rules[p] = new { w, x };
+            foreach (var (p, (x, w, rot)) in LoadCropRules(db))
+                rules[p] = new { w, x, rot };
             return Results.Ok(new { rules });
         });
 
@@ -1224,7 +1233,8 @@ public static partial class Api
                 if (spec.W <= 0 || spec.W > 1) return Results.BadRequest($"前缀 {p} 的裁切宽度无效（应在 0 到 1 之间）");
                 var x = spec.X ?? 1 - spec.W;
                 if (x < 0 || x > 1 - spec.W) return Results.BadRequest($"前缀 {p} 的裁切起点越界");
-                rules[p] = new CropSpec(spec.W, x);
+                if (NormRot(spec.Rot) != (spec.Rot ?? 0)) return Results.BadRequest($"前缀 {p} 的旋转角度无效（0/90/180/270）");
+                rules[p] = new CropSpec(spec.W, x, NormRot(spec.Rot));
             }
             db.SetSetting(CoverCropKey, JsonSerializer.Serialize(rules, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
             return Results.Ok(new { rules });
@@ -1252,11 +1262,13 @@ public static partial class Api
                 w = input.W;
                 x = Math.Clamp(input.X ?? 1 - w.Value, 0, 1 - w.Value);
             }
+            var rot = NormRot(input.Rot);
             using (var cmd = conn.CreateCommand())
             {
-                cmd.CommandText = "UPDATE movies SET crop_x=$x, crop_w=$w WHERE id=$id";
+                cmd.CommandText = "UPDATE movies SET crop_x=$x, crop_w=$w, crop_rot=$r WHERE id=$id";
                 cmd.Parameters.AddWithValue("$x", x is null ? DBNull.Value : x);
                 cmd.Parameters.AddWithValue("$w", w is null ? DBNull.Value : w);
+                cmd.Parameters.AddWithValue("$r", input.Rot is null ? DBNull.Value : rot);
                 cmd.Parameters.AddWithValue("$id", id);
                 cmd.ExecuteNonQuery();
             }
@@ -1268,13 +1280,13 @@ public static partial class Api
                 if (src is not null && old is not null && File.Exists(src)
                     && !string.Equals(Path.GetFullPath(src), Path.GetFullPath(old), StringComparison.OrdinalIgnoreCase))
                 {
-                    var ec = EffectiveCrop(x, w, db, movie.Code);
+                    var ec = EffectiveCrop(x, w, input.Rot, db, movie.Code);
                     // 长缓存下同名覆盖不会反映到前端，重生成一律落新文件名并回写 thumb
                     var dir = Path.GetDirectoryName(old)!;
                     var newName = ReserveThumbName(dir, Path.GetFileName(old));
                     try
                     {
-                        MakeThumbnail(src, Path.Combine(dir, newName), ec?.X, ec?.W);
+                        MakeThumbnail(src, Path.Combine(dir, newName), ec.X, ec.W, ec.Rot);
                         // 新 thumb 落在旧 thumb 同一目录（URL 前缀原样保留），与目录命名规则解耦
                         thumbUrl = movie.Thumb[..(movie.Thumb.LastIndexOf('/') + 1)] + newName;
                         using (var upd = conn.CreateCommand())
@@ -1292,7 +1304,7 @@ public static partial class Api
                     catch { thumbUrl = movie.Thumb; }
                 }
             }
-            return Results.Ok(new { ok = true, cropX = x, cropW = w, thumb = thumbUrl });
+            return Results.Ok(new { ok = true, cropX = x, cropW = w, cropRot = input.Rot is null ? (int?)null : rot, thumb = thumbUrl });
         });
 
         app.MapGet("/api/scrape/lookup", async (string? code, string? content_type) =>

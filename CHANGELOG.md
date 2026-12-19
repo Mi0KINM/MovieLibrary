@@ -1,5 +1,20 @@
 # 更新日志
 
+## 2026-12-20（封面制作：编辑器重构 + 旋转）
+- **弹窗重构**（按用户截图指令）：标题「封面裁切 — 可视化调整」→「封面制作」，详情抽屉入口按钮「调整小 cover」→「封面制作」；删除红框说明区（优先级提示段 + 样本封面下拉，前缀范围编辑固定用首个匹配样本）；删除蓝框「小 cover 产出」画布与「输出 …」文案，侧栏只留卡片呈现。
+- **卡片呈现 = 片库实际显示**：产出栅格改走离屏 canvas → dataURL，喂给片库同款 `<div class="poster"><img @load="fitPoster">`——object-fit/fit-tall 完全由现有 CSS 与 load 切类决定，CSS 再改预览自动跟随；旧的 canvas 手算复刻（`renderCropPreview` 卡片分支）与 `cropOutText` computed 删除。
+- **旋转功能**：新增 `movies.crop_rot`（INTEGER，启动迁移补列）与前缀规则 `rot` 字段（`{w,x,rot}`，旧格式兼容）。口径：0/90/180/270（`Api.NormRot` 归一），**旋转先于裁切**——`MakeThumbnail` 先 Rotate 再按窗口取，窗口坐标相对旋转后画面；前端舞台从 `<img>` 改为旋转栅格 canvas（`drawCropStage`），拖窗逻辑零改动。优先级同 x/w：单片 null 回落规则 rot、显式 0 覆盖规则。`EffectiveCrop` 改返回 `(X?, W?, Rot)` 结构（5 个调用点同步），`/api/movies/{id}/crop` 与 `/api/cover-crop` 收发 rot，重号合并保留 keeper/duplicate 的 crop_rot。编辑器舞台上方「左转/右转 90°」按钮 + 角度显示。
+- **测试**：`CropTests` 适配新签名并新增 2 个（rot 优先级/归一；`MakeThumbnail` 旋转先于裁切的产出尺寸 496×539 vs 270×539），139/139 全绿。
+- **验证**：`./build.sh --dev` sha256 `04549b196727` 三处一致、dev api 200；内置浏览器实测——弹窗标题/旋转栏/单卡片呈现齐全、说明区与产出画布已无、卡片预览 539×539 走 fit-tall+cover；MISM-459 实走全链路：右转 90° 保存后 db `crop_rot=90`、新 thumb `_r3.jpg` 尺寸 167×539 与编辑器预览逐像素同尺寸，重置（rot/x/w=null）后回落 369×539、`crop_rot=NULL`，dev 数据已复原。未提交 git（等用户指令）。
+
+## 2026-12-20（演员头像迁出 posters：与封面同级的独立 actors/ 命名空间）
+- **存储与 URL**：头像从 `posters/actors/{dirName}/` 搬到 `{数据目录}/actors/{dirName}/`（与 posters 同级），URL 前缀 `/posters/actors/` → `/actors/`；Build 里新增第三个 `UseStaticFiles` 伺服 `/actors`（同款 `max-age=31536000, immutable` 缓存头），`ActorsDirStatic` 与显式目录版 `ActorsDirOf(postersDir)` 双轨（启动迁移/体检跑在 Build 之前，不能依赖 statics）。三个写入点（手动上传、Gfriends 本地化、Amane 刮削写回）全部改走新目录 + 新 URL，旧头像删除经新的 `AvatarPathFromUrl` 双前缀解析。
+- **解析器双前缀兼容**：`AvatarPathFromUrl`（运行时）与 `AvatarPathOf`（启动/体检）都认 `/actors/` 新前缀并回落 `/posters/` 旧前缀——迁移冲突跳过的残留、用户手改库的旧 URL 都能继续解析。体检 missingAvatars 与 `RepairMissingActorAvatars` 同批换用 `AvatarPathOf`：不换则迁移后全库头像被误判丢失，`fix=true` 会清空全部头像触发大规模重下。
+- **启动迁移 `MigrateActorsDir`**（settings `actors_dir_migrated`）：排在 `MigratePosterFolders` 之后、后台头像修复之前同步执行。搬移与 URL 重写精确耦合——逐项只重写确实搬走的条目，失败/冲突项保持旧 URL；failed==0 且无冲突时再整段前缀重写（顺带归一手改 URL）并写标记，有失败不写标记下次重试；旧目录搬空即删。
+- **导出层适配**：`RunDataExport` 增加显式 actorsDir 参数，`FileFromUrl` 识别 `/actors/`（旧前缀走 postersDir 分支天然兼容），`StartExport` 传 `ActorsDirOf(postersDir)`。孤儿扫描对 posters 下 `actors` 子目录的跳过保留。前端零改动（头像 URL 全部来自 API，无硬编码）。
+- **测试**：新增 `ActorsDirMigrationTests` 4 个（搬移+重写+删旧目录+标记、幂等、同名冲突跳过且 URL 保持、无旧目录也归一手改 URL）+ `ExportTests` 新增新命名空间头像导出 1 个，137/137 全绿。
+- **验证**：`./build.sh --dev` sha256 `6f1575491ccc` 三处一致、dev api 200；dev 迁移落盘（标记写入、无旧目录），`/actors/` 静态 200 + immutable 头；探针上传头像实走全链路（文件落 `actors/{名}/`、URL 回写、meta 即时出新 URL、体检 missingAvatars=0），探针数据已清理；dev 数据包重导出 134 演员无错误。v2 预检：130 条旧 URL ↔ 磁盘 130 目录一一对应、无缺失，下次启动即干净迁移。未提交 git（等用户指令）。
+
 ## 2026-12-19（导出层：nfo 影片包 + 整库数据包）
 - 按此前确认的三条建议实施（内部存储不动，规范化靠导出落地）：新增 `Api.Export.cs`（`POST /api/export/start` + `GET /api/export/status`，kind=movies/data/all，dir 留空默认 `{数据目录}\export`），设置页新增第 6 个「导出」分页（目录输入 + 三个导出按钮 + 进度 + 报告面板，复用 st-net-sum/cfg-msg 既有样式）。
 - **建议一（影片包）**：每部片 `{番号}/`＝`movie.nfo`＋`poster.*`＋`thumb.*`＋`still-NN.*`（剧照按 sort 重排两位数序号，建议三）＋`sources.json`（附件原始下载 URL + field_sources 溯源）。nfo 与导入侧 `TryParseNfo` 逐字段对称（plot=review、genre=tags、studio=company、label、id=code、year 缺省从 release_date 推导、poster=封面文件名），单测直接拿导出目录喂 `TryParseNfo` 验证闭环——导出的库能被本应用文件夹导入原样吃回，也能被 Jellyfin/Emby/tMM 识别。

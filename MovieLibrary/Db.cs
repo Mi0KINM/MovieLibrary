@@ -272,11 +272,11 @@ public sealed class Db
             delIdx.CommandText = "CREATE INDEX IF NOT EXISTS idx_movies_deleted_at ON movies(deleted_at)";
             delIdx.ExecuteNonQuery();
         }
-        foreach (var name in new[] { "crop_x", "crop_w" })
+        foreach (var (name, type) in new[] { ("crop_x", "REAL"), ("crop_w", "REAL"), ("crop_rot", "INTEGER") })
             if (!cols.Contains(name))
             {
                 using var alter = conn.CreateCommand();
-                alter.CommandText = $"ALTER TABLE movies ADD COLUMN {name} REAL";
+                alter.CommandText = $"ALTER TABLE movies ADD COLUMN {name} {type}";
                 alter.ExecuteNonQuery();
             }
         // 刮削溯源列：字段来源映射与各站抓取报告，JSON 文本，默认空对象
@@ -468,7 +468,7 @@ public record MovieInput(string Title, int? Year, string? Director, string? Cast
 
 public record AttachmentDto(int Id, int MovieId, string Kind, string Path, int Sort, string SourceUrl = "");
 
-public record MovieDto(int Id, string Title, int? Year, string Director, string Cast, string Company, string Series, string Code, string ReleaseDate, int Duration, double Rating, string Review, string Poster, string Thumb, string[] Tags, string CreatedAt, AttachmentDto[] Attachments, string OriginalTitle = "", string Label = "", string Source = "", string Comment = "", double? CropX = null, double? CropW = null, string[]? LockedFields = null);
+public record MovieDto(int Id, string Title, int? Year, string Director, string Cast, string Company, string Series, string Code, string ReleaseDate, int Duration, double Rating, string Review, string Poster, string Thumb, string[] Tags, string CreatedAt, AttachmentDto[] Attachments, string OriginalTitle = "", string Label = "", string Source = "", string Comment = "", double? CropX = null, double? CropW = null, int? CropRot = null, string[]? LockedFields = null);
 
 public record MovieLocksInput(string?[]? Fields);
 
@@ -485,9 +485,9 @@ public record TagDeleteInput(string[] Tags);
 
 public record CompositeAddInput(string Name, string[] Members);
 public record CompositeDeleteInput(string[]? Names);
-public record CropSpec(double W, double? X);
+public record CropSpec(double W, double? X, int? Rot = null);
 public record CoverCropInput(Dictionary<string, CropSpec>? Rules);
-public record MovieCropInput(double? X, double? W);
+public record MovieCropInput(double? X, double? W, int? Rot = null);
 
 public record TagAddInput(string Tag);
 

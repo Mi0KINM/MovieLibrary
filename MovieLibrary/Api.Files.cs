@@ -587,10 +587,10 @@ public static partial class Api
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
-                var rel = RelativeUrl(r.GetString(1));
-                if (rel.Length == 0) continue;
-                var full = Path.Combine(postersDir, rel.Replace('/', Path.DirectorySeparatorChar));
-                if (!File.Exists(full)) missingAvatars.Add(r.GetString(0));
+                var av = r.GetString(1);
+                if (av.Length == 0) continue;
+                var full = AvatarPathOf(postersDir, av);
+                if (full is null || !File.Exists(full)) missingAvatars.Add(r.GetString(0));
             }
         }
 
@@ -639,9 +639,7 @@ public static partial class Api
             while (r.Read())
             {
                 var av = r.GetString(1);
-                var p = av.StartsWith("/posters/")
-                    ? Path.Combine(postersDir, av["/posters/".Length..].Replace('/', Path.DirectorySeparatorChar))
-                    : null;
+                var p = AvatarPathOf(postersDir, av);
                 if (p is null || !File.Exists(p)) stale.Add(r.GetString(0));
             }
         }
@@ -655,7 +653,75 @@ public static partial class Api
         BumpMeta();
     }
 
+    // 启动迁移：演员头像从 posters/actors/ 搬到同级 actors/，URL 前缀 /posters/actors/ → /actors/。
+    // 与 MigratePosterFolders 同款约束：每目录独立 try/catch 不包大事务，失败不写标记下次重试，幂等。
+    public static bool MigrateActorsDir(Db db, string postersDir, string actorsDir)
+    {
+        if (db.GetSetting("actors_dir_migrated", "") == "1") return false;
+        var legacy = Path.Combine(postersDir, "actors");
+        int moved = 0, conflicts = 0, failed = 0, rewritten = 0;
+        var movedNames = new List<string>();
+        if (Directory.Exists(legacy))
+        {
+            Directory.CreateDirectory(actorsDir);
+            foreach (var sub in Directory.EnumerateDirectories(legacy))
+            {
+                var name = Path.GetFileName(sub);
+                var dst = Path.Combine(actorsDir, name);
+                if (Directory.Exists(dst)) { conflicts++; continue; }
+                try { Directory.Move(sub, dst); moved++; movedNames.Add(name); }
+                catch (Exception ex) { failed++; Log.Error($"头像目录迁移失败：{name}", ex); }
+            }
+            foreach (var f in Directory.EnumerateFiles(legacy))
+            {
+                var name = Path.GetFileName(f);
+                var dst = Path.Combine(actorsDir, name);
+                if (File.Exists(dst)) { conflicts++; continue; }
+                try { File.Move(f, dst); moved++; movedNames.Add(name); }
+                catch (Exception ex) { failed++; Log.Error($"头像文件迁移失败：{name}", ex); }
+            }
+            try { if (!Directory.EnumerateFileSystemEntries(legacy).Any()) Directory.Delete(legacy); } catch { }
+        }
+        using (var conn = db.Open())
+        {
+            // 逐项重写确实搬走的条目：失败/冲突项保持旧 URL（旧前缀解析器仍指向 posters/actors/）
+            foreach (var name in movedNames)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "UPDATE actor_info SET avatar='/actors/' || substr(avatar, 17) WHERE avatar LIKE '/posters/actors/' || $n || '/%' OR avatar = '/posters/actors/' || $n";
+                cmd.Parameters.AddWithValue("$n", name);
+                rewritten += cmd.ExecuteNonQuery();
+            }
+            if (failed == 0 && conflicts == 0)
+            {
+                // 全量搬空：整段前缀重写，顺带把用户手改等来源的旧 URL 一并归一
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "UPDATE actor_info SET avatar='/actors/' || substr(avatar, 17) WHERE avatar LIKE '/posters/actors/%'";
+                rewritten += cmd.ExecuteNonQuery();
+            }
+        }
+        if (failed == 0) db.SetSetting("actors_dir_migrated", "1");
+        if (moved + rewritten > 0)
+            Log.Info($"头像目录迁移：搬移 {moved} 项（目标冲突跳过 {conflicts}，失败 {failed}），重写 {rewritten} 条 avatar URL");
+        return moved > 0;
+    }
+
     private static string RelativeUrl(string url) => url.StartsWith("/posters/") ? url["/posters/".Length..] : "";
+
+    // 演员头像目录与 posters 同级：{数据目录}/actors（postersDir 的父目录 + actors）
+    internal static string ActorsDirOf(string postersDir) =>
+        Path.Combine(Directory.GetParent(Path.TrimEndingDirectorySeparator(postersDir))?.FullName ?? postersDir, "actors");
+
+    // 头像 URL → 磁盘路径（显式目录版，启动迁移/体检在 Build 之前跑，不能依赖 ActorsDirStatic）：
+    // 新前缀 /actors/，兼容迁移前旧 /posters/actors/
+    internal static string? AvatarPathOf(string postersDir, string url)
+    {
+        if (url.StartsWith("/actors/"))
+            return Path.Combine(ActorsDirOf(postersDir), url["/actors/".Length..].Replace('/', Path.DirectorySeparatorChar));
+        if (url.StartsWith("/posters/"))
+            return Path.Combine(postersDir, url["/posters/".Length..].Replace('/', Path.DirectorySeparatorChar));
+        return null;
+    }
 
     private static string RelativePath(string postersDir, string fullPath) => Path.GetRelativePath(postersDir, fullPath).Replace('\\', '/');
 
@@ -722,7 +788,7 @@ public static partial class Api
     private sealed record MovieMergeRow(
         int Id, string Title, int? Year, string Director, string Cast, string Company, string Series,
         string OriginalTitle, string Label, string Source, string Code, string ReleaseDate, int Duration,
-        double Rating, string Review, string Comment, string Poster, string Thumb, double? CropX, double? CropW);
+        double Rating, string Review, string Comment, string Poster, string Thumb, double? CropX, double? CropW, int? CropRot);
 
     private static int MergeMovieGroup(SqliteConnection conn, string postersDir, string code)
     {
@@ -731,7 +797,7 @@ public static partial class Api
         {
             cmd.CommandText = """
                 SELECT id,title,year,director,"cast",company,series,original_title,label,source,code,release_date,
-                       duration,rating,review,comment,poster,thumb,crop_x,crop_w
+                       duration,rating,review,comment,poster,thumb,crop_x,crop_w,crop_rot
                 FROM movies WHERE deleted_at IS NULL AND UPPER(TRIM(code))=$code ORDER BY id
                 """;
             cmd.Parameters.AddWithValue("$code", code);
@@ -741,7 +807,8 @@ public static partial class Api
                 rows.Add(new MovieMergeRow(
                     r.GetInt32(0), S(1), r.IsDBNull(2) ? null : r.GetInt32(2), S(3), S(4), S(5), S(6),
                     S(7), S(8), S(9), S(10), S(11), r.GetInt32(12), r.GetDouble(13), S(14), S(15),
-                    S(16), S(17), r.IsDBNull(18) ? null : r.GetDouble(18), r.IsDBNull(19) ? null : r.GetDouble(19)));
+                    S(16), S(17), r.IsDBNull(18) ? null : r.GetDouble(18), r.IsDBNull(19) ? null : r.GetDouble(19),
+                    r.IsDBNull(20) ? null : r.GetInt32(20)));
         }
         if (rows.Count < 2) return 0;
         var keeper = rows[0];
@@ -781,7 +848,8 @@ public static partial class Api
                 Poster = poster,
                 Thumb = thumb,
                 CropX = keeper.CropX ?? duplicate.CropX,
-                CropW = keeper.CropW ?? duplicate.CropW
+                CropW = keeper.CropW ?? duplicate.CropW,
+                CropRot = keeper.CropRot ?? duplicate.CropRot
             };
 
             using (var tags = conn.CreateCommand())
@@ -835,7 +903,7 @@ public static partial class Api
             UPDATE movies SET title=$title, year=$year, director=$director, cast=$cast, company=$company,
                 series=$series, original_title=$original_title, label=$label, source=$source, code=$code,
                 release_date=$release_date, duration=$duration, rating=$rating, review=$review,
-                comment=$comment, poster=$poster, thumb=$thumb, crop_x=$cx, crop_w=$cw WHERE id=$id
+                comment=$comment, poster=$poster, thumb=$thumb, crop_x=$cx, crop_w=$cw, crop_rot=$cr WHERE id=$id
             """;
         up.Parameters.AddWithValue("$title", keeper.Title);
         up.Parameters.AddWithValue("$year", (object?)keeper.Year ?? DBNull.Value);
@@ -856,6 +924,7 @@ public static partial class Api
         up.Parameters.AddWithValue("$thumb", keeper.Thumb);
         up.Parameters.AddWithValue("$cx", keeper.CropX is null ? DBNull.Value : keeper.CropX);
         up.Parameters.AddWithValue("$cw", keeper.CropW is null ? DBNull.Value : keeper.CropW);
+        up.Parameters.AddWithValue("$cr", keeper.CropRot is null ? DBNull.Value : keeper.CropRot);
         up.Parameters.AddWithValue("$id", keeper.Id);
         up.ExecuteNonQuery();
         return rows.Count - 1;

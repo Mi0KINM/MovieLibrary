@@ -1071,7 +1071,7 @@
             <img v-if="detail.poster || detail.thumb" :src="tsrc(detail.poster || detail.thumb)" :alt="detail.title">
             <div v-else class="poster-ph big" :style="{background: phColor(detail)}">{{ detail.title.charAt(0) }}</div>
             <div class="card-rate" v-if="detail.rating>0">{{ detail.rating.toFixed(1) }}</div>
-            <button class="btn ghost crop-edit-btn" v-if="detail.poster" @click="openCropEditor({ movie: detail })">调整小 cover</button>
+            <button class="btn ghost crop-edit-btn" v-if="detail.poster" @click="openCropEditor({ movie: detail })">封面制作</button>
           </div>
           <div class="drawer-rows">
             <h2>{{ detail.code || detail.title }}<span class="dacts">
@@ -1443,18 +1443,16 @@
   <transition name="fade">
     <div v-if="cropEd.open" class="overlay" @click.self="cropEd.open=false">
       <div class="modal crop-modal">
-        <h3>封面裁切 — 可视化调整</h3>
-        <p class="imp-hint">拖动金色窗口的左右边缘或整体平移，选择横向裁切范围。优先级：单片自定义 &gt; 番号前缀规则 &gt; 默认（横版取右侧 46% / 竖版不裁）。</p>
-        <div class="crop-ed-top">
-          <label>样本封面</label>
-          <select :value="cropEd.sampleIdx" @change="switchCropSample(+$event.target.value)">
-            <option v-for="(s, i) in cropEd.samples" :value="i" :key="s.id">{{ s.code || s.title }}</option>
-          </select>
-        </div>
+        <h3>封面制作</h3>
         <div class="crop-ed-body">
           <div class="crop-ed-stage">
+            <div class="crop-rot-bar">
+              <button class="btn ghost small" :disabled="cropEd.busy" @click="rotateCrop(-90)">左转 90°</button>
+              <button class="btn ghost small" :disabled="cropEd.busy" @click="rotateCrop(90)">右转 90°</button>
+              <span class="crop-rot-val">{{ cropEd.rot }}°</span>
+            </div>
             <div class="crop-wrap" ref="cropWrap">
-              <img v-if="cropSample" :src="tsrc(cropSample.poster)" class="crop-img" draggable="false" alt="">
+              <canvas v-show="cropEd.imgW" ref="cropStageCv" class="crop-img"></canvas>
               <div class="crop-mask" :style="cropMaskLStyle"></div>
               <div class="crop-mask" :style="cropMaskRStyle"></div>
               <div class="crop-win" :style="cropWinStyle" @pointerdown="cropDragStart('move', $event)">
@@ -1462,13 +1460,11 @@
                 <div class="crop-handle r" @pointerdown.stop="cropDragStart('r', $event)"></div>
               </div>
             </div>
-            <p class="crop-note" aria-live="polite">窗口宽度 {{ Math.round((cropEd.x1 - cropEd.x0) * 100) }}% · 起点 {{ Math.round(cropEd.x0 * 100) }}% · 输出 {{ cropOutText }}</p>
+            <p class="crop-note" aria-live="polite">窗口宽度 {{ Math.round((cropEd.x1 - cropEd.x0) * 100) }}% · 起点 {{ Math.round(cropEd.x0 * 100) }}%</p>
           </div>
           <div class="crop-ed-side">
-            <h4>小 cover 产出（横向宽 800 / 竖向高 539）</h4>
-            <canvas ref="cropThumbCv" class="crop-thumb-cv"></canvas>
             <h4>卡片呈现</h4>
-            <div class="crop-card"><canvas ref="cropCardCv"></canvas></div>
+            <div class="poster crop-card"><img v-if="cropEd.cropCardSrc" :src="cropEd.cropCardSrc" @load="fitPoster" alt=""></div>
           </div>
         </div>
         <div class="crop-scope">

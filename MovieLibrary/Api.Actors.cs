@@ -50,11 +50,11 @@ public static partial class Api
         var (bytes, ext) = await DownloadRemoteImage(url);
         if (bytes.Length == 0) return false;
         var dirName = SafeActorDirName(name);
-        var dir = Path.Combine(PostersDirStatic, "actors", dirName);
+        var dir = Path.Combine(ActorsDirStatic, dirName);
         Directory.CreateDirectory(dir);
         var fname = $"avatar_{DateTimeOffset.Now.ToUnixTimeMilliseconds()}{ext}";
         await File.WriteAllBytesAsync(Path.Combine(dir, fname), bytes);
-        var av = $"/posters/actors/{dirName}/{fname}";
+        var av = $"/actors/{dirName}/{fname}";
         int changed;
         using (var conn = db.Open())
         using (var cmd = conn.CreateCommand())
@@ -308,13 +308,13 @@ public static partial class Api
         if (avatarBytes is { Length: > 0 } && !locked.Contains("avatar"))
         {
             var dirName = SafeActorDirName(name);
-            var dir = Path.Combine(PostersDirStatic, "actors", dirName);
+            var dir = Path.Combine(ActorsDirStatic, dirName);
             Directory.CreateDirectory(dir);
             var fname = $"avatar_{DateTimeOffset.Now.ToUnixTimeMilliseconds()}{avatarExt}";
             File.WriteAllBytes(Path.Combine(dir, fname), avatarBytes);
-            if (old.Avatar.StartsWith("/posters/actors/"))
-            { var p = PosterPathFromUrl(old.Avatar); if (p is not null) try { File.Delete(p); } catch { } }
-            avatarUrl = $"/posters/actors/{dirName}/{fname}";
+            if (AvatarPathFromUrl(old.Avatar) is { } oldPath)
+                try { File.Delete(oldPath); } catch { }
+            avatarUrl = $"/actors/{dirName}/{fname}";
             updated.Add("avatar");
         }
         else if (avatarBytes is { Length: > 0 } && locked.Contains("avatar")) skipped.Add("avatar");

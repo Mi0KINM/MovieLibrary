@@ -461,6 +461,7 @@ public static partial class Api
                 r.GetString(r.GetOrdinal("comment")),
                 r.IsDBNull(r.GetOrdinal("crop_x")) ? null : r.GetDouble(r.GetOrdinal("crop_x")),
                 r.IsDBNull(r.GetOrdinal("crop_w")) ? null : r.GetDouble(r.GetOrdinal("crop_w")),
+                r.IsDBNull(r.GetOrdinal("crop_rot")) ? null : r.GetInt32(r.GetOrdinal("crop_rot")),
                 ParseLocks(r.GetString(r.GetOrdinal("locked_fields")))));
         }
         r.Close();
@@ -568,14 +569,15 @@ public static partial class Api
 
     internal static (bool started, int total) StartRegenThumbs(Db db)
     {
-        var rows = new List<(int id, string code, string poster, string thumb, double? cx, double? cw)>();
+        var rows = new List<(int id, string code, string poster, string thumb, double? cx, double? cw, int? cr)>();
         using (var conn = db.Open())
         using (var cmd = conn.CreateCommand())
         {
-            cmd.CommandText = "SELECT id,code,poster,thumb,crop_x,crop_w FROM movies WHERE deleted_at IS NULL AND poster<>'' AND thumb<>''";
+            cmd.CommandText = "SELECT id,code,poster,thumb,crop_x,crop_w,crop_rot FROM movies WHERE deleted_at IS NULL AND poster<>'' AND thumb<>''";
             using var r = cmd.ExecuteReader();
             while (r.Read()) rows.Add((r.GetInt32(0), r.GetString(1), r.GetString(2), r.GetString(3),
-                r.IsDBNull(4) ? null : r.GetDouble(4), r.IsDBNull(5) ? null : r.GetDouble(5)));
+                r.IsDBNull(4) ? null : r.GetDouble(4), r.IsDBNull(5) ? null : r.GetDouble(5),
+                r.IsDBNull(6) ? null : r.GetInt32(6)));
         }
         if (System.Threading.Interlocked.CompareExchange(ref _regenRunning, 1, 0) != 0)
             return (false, System.Threading.Volatile.Read(ref _regenTotal));
@@ -591,7 +593,7 @@ public static partial class Api
             {
                 // 自带连接：请求作用域的那个在 POST 返回后就没了
                 using var conn = db.Open();
-                foreach (var (id, code, poster, thumb, cx, cw) in rows)
+                foreach (var (id, code, poster, thumb, cx, cw, cr) in rows)
                 {
                     System.Threading.Interlocked.Increment(ref _regenDone);
                     var src = PosterPathFromUrl(poster);
@@ -600,14 +602,14 @@ public static partial class Api
                     if (string.Equals(Path.GetFullPath(src), Path.GetFullPath(old), StringComparison.OrdinalIgnoreCase)) continue;
                     var dir = Path.GetDirectoryName(old);
                     if (dir is null) continue;
-                    var ec = EffectiveCrop(cx, cw, db, code);
+                    var ec = EffectiveCrop(cx, cw, cr, db, code);
                     // 与单片裁切同一套机制：/posters 带 immutable 长缓存，原地覆盖同名 thumb
                     // 浏览器永远不会刷新（全局重生成等于白做），并发读还会拿到半截 JPEG。
                     // 一律换新文件名、回写 movies.thumb、再删旧 thumb。
                     var newName = ReserveThumbName(dir, Path.GetFileName(old));
                     try
                     {
-                        MakeThumbnail(src, Path.Combine(dir, newName), ec?.X, ec?.W);
+                        MakeThumbnail(src, Path.Combine(dir, newName), ec.X, ec.W, ec.Rot);
                         using (var upd = conn.CreateCommand())
                         {
                             // 新 thumb 落在旧 thumb 同一目录（URL 前缀原样保留），与目录命名规则解耦
@@ -663,13 +665,20 @@ public static partial class Api
     internal const int CoverBaseW = 800;
     internal const int CoverBaseH = 539;
 
-    internal static void MakeThumbnail(string source, string dest, double? cropX = null, double? cropW = null)
+    internal static void MakeThumbnail(string source, string dest, double? cropX = null, double? cropW = null, int rot = 0)
     {
         // 先只读头部拿尺寸做上限校验，再解码像素（ImageSharp 支持 webp，GDI+ 不支持）
         var info = SixLabors.ImageSharp.Image.Identify(source);
         if (info is null || (long)info.Width * info.Height > MaxDecodePixels)
             throw new InvalidOperationException($"图片像素超过解码上限 {MaxDecodePixels}");
         using var img = SixLabors.ImageSharp.Image.Load<Rgba32>(source);
+        // 旋转先于裁切：裁切窗口坐标相对旋转后的画面（前端预览同序）
+        switch (NormRot(rot))
+        {
+            case 90: img.Mutate(ctx => ctx.Rotate(RotateMode.Rotate90)); break;
+            case 180: img.Mutate(ctx => ctx.Rotate(RotateMode.Rotate180)); break;
+            case 270: img.Mutate(ctx => ctx.Rotate(RotateMode.Rotate270)); break;
+        }
         // 裁切只做横向：有自定义窗口（单片覆盖或前缀规则）按窗口取；否则完整封面（宽高比≥1.2）默认取右侧 0.46 宽（ABP-340 标准），竖版不裁
         double ratio, xStart;
         if (cropW is > 0 and <= 1)
@@ -705,10 +714,10 @@ public static partial class Api
         img.SaveAsJpeg(dest, new JpegEncoder { Quality = 82 });
     }
 
-    // 读取前缀裁切规则（settings cover_crop）：兼容旧数字格式（视为右对齐）与 {w,x} 对象格式
-    internal static Dictionary<string, (double X, double W)> LoadCropRules(Db db)
+    // 读取前缀裁切规则（settings cover_crop）：兼容旧数字格式（视为右对齐）与 {w,x,rot} 对象格式
+    internal static Dictionary<string, (double X, double W, int Rot)> LoadCropRules(Db db)
     {
-        var result = new Dictionary<string, (double, double)>();
+        var result = new Dictionary<string, (double, double, int)>();
         Dictionary<string, JsonElement> raw;
         try { raw = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(db.GetSetting(CoverCropKey, "{}")) ?? []; }
         catch { return result; }
@@ -721,7 +730,7 @@ public static partial class Api
                 if (el.ValueKind == JsonValueKind.Number)
                 {
                     var v = el.GetDouble();
-                    if (v > 0 && v <= 1) result[p] = (1 - v, v);
+                    if (v > 0 && v <= 1) result[p] = (1 - v, v, 0);
                 }
                 else if (el.ValueKind == JsonValueKind.Object)
                 {
@@ -729,7 +738,8 @@ public static partial class Api
                     if (w <= 0 || w > 1) continue;
                     var x = el.TryGetProperty("x", out var xEl) && xEl.ValueKind == JsonValueKind.Number ? xEl.GetDouble() : 1 - w;
                     x = Math.Clamp(x, 0, 1 - w);
-                    result[p] = (x, w);
+                    var rot = el.TryGetProperty("rot", out var rEl) && rEl.ValueKind == JsonValueKind.Number ? NormRot(rEl.GetInt32()) : 0;
+                    result[p] = (x, w, rot);
                 }
             }
             catch { }
@@ -738,11 +748,11 @@ public static partial class Api
     }
 
     // 番号前缀规则：最长前缀优先，大小写不敏感；无匹配返回 null（走默认启发式）
-    internal static (double X, double W)? PrefixCropFor(Db db, string? code)
+    internal static (double X, double W, int Rot)? PrefixCropFor(Db db, string? code)
     {
         var c = (code ?? "").Trim().ToUpperInvariant();
         if (c.Length == 0) return null;
-        (double X, double W)? best = null;
+        (double X, double W, int Rot)? best = null;
         var bestLen = 0;
         foreach (var (prefix, crop) in LoadCropRules(db))
         {
@@ -753,12 +763,18 @@ public static partial class Api
         return best;
     }
 
-    // 生效裁切：单片覆盖 > 前缀规则 > null（默认启发式）
-    internal static (double X, double W)? EffectiveCrop(double? movieX, double? movieW, Db db, string? code)
+    internal static int NormRot(int? rot) => ((rot ?? 0) % 360 + 360) % 360;
+
+    // 裁切解析：单片 > 前缀规则 > 默认启发式（启发式在 MakeThumbnail 内，此处 X/W 返回 null）。
+    // 旋转同序：单片未设（null）回落规则 rot，显式 0 视为重置覆盖规则
+    internal static (double? X, double? W, int Rot) EffectiveCrop(double? movieX, double? movieW, int? movieRot, Db db, string? code)
     {
+        var rule = PrefixCropFor(db, code);
+        var rot = movieRot is not null ? NormRot(movieRot) : rule?.Rot ?? 0;
         if (movieW is > 0 and <= 1)
-            return (Math.Clamp(movieX ?? 1 - movieW.Value, 0, 1 - movieW.Value), movieW.Value);
-        return PrefixCropFor(db, code);
+            return (Math.Clamp(movieX ?? 1 - movieW.Value, 0, 1 - movieW.Value), movieW.Value, rot);
+        if (rule is not null) return (rule.Value.X, rule.Value.W, rot);
+        return (null, null, rot);
     }
 
     private static string? PosterPathFromUrl(string url)
@@ -767,11 +783,19 @@ public static partial class Api
         return Path.Combine(PostersDirStatic, url["/posters/".Length..].Replace('/', Path.DirectorySeparatorChar));
     }
 
+    // 头像 URL → 磁盘路径：新命名空间 /actors/ 为主，兼容迁移前的旧 /posters/actors/（含用户手动改库等场景）
+    internal static string? AvatarPathFromUrl(string url)
+    {
+        if (url.StartsWith("/actors/"))
+            return Path.Combine(ActorsDirStatic, url["/actors/".Length..].Replace('/', Path.DirectorySeparatorChar));
+        return PosterPathFromUrl(url);
+    }
+
     // 仅当本地头像文件确实存在时才返回其 URL，否则返回空（避免渲染破图）
     private static string LocalAvatarOrEmpty(string url)
     {
         if (string.IsNullOrEmpty(url)) return "";
-        var p = PosterPathFromUrl(url);
+        var p = AvatarPathFromUrl(url);
         return p is not null && File.Exists(p) ? url : "";
     }
 }

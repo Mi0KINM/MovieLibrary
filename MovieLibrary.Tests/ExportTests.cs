@@ -6,9 +6,10 @@ public class ExportTests : IDisposable
 {
     private readonly TempDb _db = new();
     private readonly TempDir _posters = new();
+    private readonly TempDir _actors = new();
     private readonly TempDir _out = new();
 
-    public void Dispose() { _db.Dispose(); _posters.Dispose(); _out.Dispose(); }
+    public void Dispose() { _db.Dispose(); _posters.Dispose(); _actors.Dispose(); _out.Dispose(); }
 
     private void Seed()
     {
@@ -91,7 +92,8 @@ public class ExportTests : IDisposable
     {
         Seed();
         var rep = new Api.ExportReport();
-        Api.RunDataExport(_db.Db, _posters.Path, _out.Path, rep, () => { });
+        // 种子里的头像是迁移前旧 URL（/posters/actors/），验证旧前缀仍能从 postersDir 解析
+        Api.RunDataExport(_db.Db, _posters.Path, _actors.Path, _out.Path, rep, () => { });
         Assert.Equal(1, rep.Actors);
         Assert.Equal(1, rep.Avatars);
 
@@ -112,6 +114,19 @@ public class ExportTests : IDisposable
         Assert.Contains("别名1", actors);
         Assert.Contains("\"amaneId\": 777", actors);
         Assert.Contains("演员1.jpg", actors);
+    }
+
+    [Fact]
+    public void 数据包导出_新命名空间头像从同级actors目录解析()
+    {
+        Seed();
+        File.WriteAllBytes(Path.Combine(_actors.Path, "hash2.jpg"), [2]);
+        _db.Exec("INSERT INTO actor_info(name,aliases,avatar) VALUES('演员2','[]','/actors/hash2.jpg')");
+        var rep = new Api.ExportReport();
+        Api.RunDataExport(_db.Db, _posters.Path, _actors.Path, _out.Path, rep, () => { });
+        Assert.Equal(2, rep.Actors);
+        Assert.Equal(2, rep.Avatars);   // 新 /actors/ 与旧 /posters/actors/ 各解析一个
+        Assert.True(File.Exists(Path.Combine(_out.Path, "actors", "演员2.jpg")));
     }
 
     [Fact]

@@ -95,7 +95,7 @@ public static partial class Api
             try
             {
                 if (wantMovies) RunMovieExport(db, postersDir, root, report, Tick);
-                if (wantData) RunDataExport(db, postersDir, root, report, Tick);
+                if (wantData) RunDataExport(db, postersDir, ActorsDirOf(postersDir), root, report, Tick);
                 _exportFinishedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
                 Log.Info($"导出完成（{kind} → {root}）：影片 {report.Exported} 部、剧照 {report.Stills} 张、演员 {report.Actors} 人（头像 {report.Avatars}），" +
                     $"跳过无番号 {report.SkippedNoCode}，无封面 {report.NoPoster}，缺元数据 {report.NoMeta}，失败 {report.Failed}");
@@ -129,11 +129,16 @@ public static partial class Api
         return Convert.ToInt32(cmd.ExecuteScalar());
     }
 
-    // URL → 磁盘路径（不用 PosterPathFromUrl：它绑 PostersDirStatic，单测里没跑 Build）
-    private static string? FileFromUrl(string postersDir, string url) =>
-        url.StartsWith("/posters/")
+    // URL → 磁盘路径（不用 PosterPathFromUrl：它绑 PostersDirStatic，单测里没跑 Build）。
+    // actorsDir 传入时额外识别头像新命名空间 /actors/（旧 /posters/actors/ 走 postersDir 分支天然兼容）
+    private static string? FileFromUrl(string postersDir, string url, string? actorsDir = null)
+    {
+        if (actorsDir is not null && url.StartsWith("/actors/"))
+            return Path.Combine(actorsDir, url["/actors/".Length..].Replace('/', Path.DirectorySeparatorChar));
+        return url.StartsWith("/posters/")
             ? Path.Combine(postersDir, url["/posters/".Length..].Replace('/', Path.DirectorySeparatorChar))
             : null;
+    }
 
     // ===== 建议一：影片导出 = nfo + 约定俗成文件名 =====
     // {番号}/movie.nfo + poster.jpg + thumb.jpg + still-NN.jpg + sources.json
@@ -295,7 +300,7 @@ public static partial class Api
     }
 
     // ===== 建议二：整库数据包（library.json + library.csv + actors.json + actors/{演员名}.jpg） =====
-    internal static void RunDataExport(Db db, string postersDir, string root, ExportReport report, Action tick)
+    internal static void RunDataExport(Db db, string postersDir, string actorsDir, string root, ExportReport report, Action tick)
     {
         using var conn = db.Open();
         var movieJson = new List<object>();
@@ -400,7 +405,7 @@ public static partial class Api
                 var avatarUrl = r.GetString(13);
                 if (avatarUrl.Length > 0)
                 {
-                    var src = FileFromUrl(postersDir, avatarUrl);
+                    var src = FileFromUrl(postersDir, avatarUrl, actorsDir);
                     if (src is not null && File.Exists(src))
                     {
                         var baseName = PosterFolderOf(name, 0);
