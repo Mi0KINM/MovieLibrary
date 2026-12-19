@@ -152,7 +152,7 @@
       <article class="card" v-for="(m,i) in movies" :key="m.id" :style="{'--delay': (i%pageSize)*30+'ms'}"
         :class="{sel: batch.on && batchSelSet.has(m.id)}" @click="batch.on ? batchToggle(m.id) : openDetail(m)">
         <div class="poster">
-          <img v-if="m.thumb || m.poster" :src="tsrc(m.thumb || m.poster)" loading="lazy" :alt="m.title">
+          <img v-if="m.thumb || m.poster" :src="tsrc(m.thumb || m.poster)" loading="lazy" :alt="m.title" @load="fitPoster">
           <div v-else class="poster-ph" :style="{background: phColor(m)}">{{ m.title.charAt(0) }}</div>
           <span v-if="batch.on" class="card-cbx" :class="{on: batchSelSet.has(m.id)}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
@@ -330,7 +330,7 @@
           <div class="grid">
             <article class="card" v-for="m in facetSlice(actorDetail.movies, 'adworks')" :key="m.id" @click="openDetail(m)">
               <div class="poster">
-                <img v-if="m.thumb || m.poster" :src="tsrc(m.thumb || m.poster)" loading="lazy" decoding="async" :alt="m.title">
+                <img v-if="m.thumb || m.poster" :src="tsrc(m.thumb || m.poster)" loading="lazy" decoding="async" :alt="m.title" @load="fitPoster">
                 <div v-else class="poster-ph" :style="{background: phColor(m)}">{{ m.title.charAt(0) }}</div>
                 <div class="card-rate" v-if="m.rating>0">{{ m.rating.toFixed(1) }}</div>
                 <div class="card-date" v-if="m.releaseDate" title="发行日期">{{ m.releaseDate }}</div>
@@ -656,6 +656,7 @@
           <button :class="{on: settingsTab==='net'}" @click="setSettingsTab('net')">网络检测</button>
           <button :class="{on: settingsTab==='routes'}" @click="setSettingsTab('routes')">源配置</button>
           <button :class="{on: settingsTab==='checkup'}" @click="setSettingsTab('checkup')">库体检</button>
+          <button :class="{on: settingsTab==='export'}" @click="setSettingsTab('export')">导出</button>
         </div>
       </div>
 
@@ -902,6 +903,41 @@
             <button class="btn primary" :disabled="!cu.report || cu.busy || cu.fixing || cuClean" @click="runCheckup(true)">{{ cu.fixing ? '修复中…' : '修复' }}</button>
           </div>
           <p class="st-empty" v-if="!cu.report && !cu.busy && !cu.err">尚未体检，点「开始体检」生成只读报告。</p>
+        </div>
+      </div>
+
+      <div class="st-body" v-show="settingsTab==='export'">
+        <div class="st-sec">
+          <h4>导出<span class="st-sub">影片包（nfo + 封面 + 剧照）/ 整库数据包（json + csv + 演员头像）</span></h4>
+          <p class="imp-hint">影片包按 <b>{番号}/</b> 目录导出 movie.nfo、poster、thumb、still-NN 剧照（按 sort 重排为两位数序号）与 sources.json（每个文件的原始下载 URL）。格式对齐文件夹导入：导出的库能被本应用原样重新导入，也能被 Jellyfin / Emby / tinyMediaManager 识别。数据包导出 library.json（全量关系 + schemaVersion）、library.csv（给表格软件浏览筛货）、actors.json 与按演员名重命名的头像。全程只复制 / 改名，不重编码任何图片；删除快照不参与导出；无番号条目不导出（报告单列，建议先补刮）。</p>
+          <div class="st-net-bar">
+            <input v-model.trim="exp.dir" class="poster-link" style="flex:1" placeholder="导出目录（留空 = 程序目录下 export\）" :disabled="exp.running" spellcheck="false">
+          </div>
+          <div class="st-net-sum" v-if="exp.status && exp.status.report">
+            <div class="st-net-cell"><b>{{ exp.status.report.exported }}</b><span>导出影片</span></div>
+            <div class="st-net-cell mute"><b>{{ exp.status.report.stills }}</b><span>剧照</span></div>
+            <div class="st-net-cell" :class="exp.status.report.skippedNoCode ? 'bad' : 'ok'"><b>{{ exp.status.report.skippedNoCode }}</b><span>无番号跳过</span></div>
+            <div class="st-net-cell mute"><b>{{ exp.status.report.noPoster }}</b><span>无封面</span></div>
+            <div class="st-net-cell mute"><b>{{ exp.status.report.noMeta }}</b><span>缺元数据</span></div>
+            <div class="st-net-cell" :class="exp.status.report.failed ? 'bad' : 'ok'"><b>{{ exp.status.report.failed }}</b><span>失败</span></div>
+            <div class="st-net-cell mute" v-if="exp.status.kind!=='movies'"><b>{{ exp.status.report.actors }}</b><span>演员</span></div>
+            <div class="st-net-cell mute" v-if="exp.status.kind!=='movies'"><b>{{ exp.status.report.avatars }}</b><span>头像（缺 {{ exp.status.report.avatarMissing }}）</span></div>
+          </div>
+          <div class="cu-detail" v-if="exp.status && exp.status.report && (exp.status.report.skippedSample.length || exp.status.report.failedSample.length)">
+            <div v-if="exp.status.report.skippedSample.length"><b>无番号条目（未导出，建议补刮或补番号）</b><ul><li v-for="s in exp.status.report.skippedSample" :key="s">{{ s }}</li></ul></div>
+            <div v-if="exp.status.report.failedSample.length"><b>失败明细</b><ul><li v-for="s in exp.status.report.failedSample" :key="s">{{ s }}</li></ul></div>
+          </div>
+          <p class="cfg-msg ok" v-if="exp.status && exp.status.finishedAt && !exp.status.running && !exp.err">
+            上次导出（{{ exp.status.kind }}）完成于 {{ exp.status.finishedAt }} → {{ exp.status.dir }}
+          </p>
+          <p class="cfg-msg" v-if="exp.running && exp.status">导出中… {{ exp.status.done }}/{{ exp.status.total }}</p>
+          <div class="st-net-bar">
+            <p class="cfg-msg err" v-if="exp.err">{{ exp.err }}</p>
+            <span class="st-spacer"></span>
+            <button class="btn ghost" :disabled="exp.running" @click="runExport('movies')">{{ exp.running && exp.status.kind==='movies' ? '导出中…' : '导出影片包' }}</button>
+            <button class="btn ghost" :disabled="exp.running" @click="runExport('data')">{{ exp.running && exp.status.kind==='data' ? '导出中…' : '导出整库数据' }}</button>
+            <button class="btn primary" :disabled="exp.running" @click="runExport('all')">{{ exp.running && exp.status.kind==='all' ? '导出中…' : '全部导出' }}</button>
+          </div>
         </div>
       </div>
     </div>

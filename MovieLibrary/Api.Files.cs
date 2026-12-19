@@ -91,13 +91,120 @@ public static partial class Api
         return r.Read() ? (r.GetInt64(0), r.GetString(1)) : null;
     }
 
+    // ── 封面目录命名：有番号用清洗后的番号作目录名，无番号回落 id ──────────────
+    // 目录名被烤进 DB URL（movies.poster/thumb、attachments.path 存 /posters/{folder}/{file}），
+    // 新文件写入一律用 PosterFolderOf（规范名），搬迁/删除一律用 FolderFromUrls 从 URL 反推
+    // （磁盘现状以 URL 为准——改名失败时目录可能还留在旧名下）。别再拼第二套。
+    internal static string PosterFolderOf(string? code, int id)
+    {
+        var c = (code ?? "").Trim();
+        if (c.Length == 0) return id.ToString();
+        var sb = new StringBuilder(c.Length);
+        foreach (var ch in c)
+            sb.Append(ch is '\\' or '/' or ':' or '*' or '?' or '"' or '<' or '>' or '|' || char.IsControl(ch) ? '_' : ch);
+        // Windows 目录名不允许以点/空格结尾；番号已过 NormCode（大写+FC2 收敛），正常不会触发
+        var s = sb.ToString().TrimEnd('.', ' ');
+        if (s.Length == 0) return id.ToString();
+        return s.Length > 100 ? s[..100] : s;
+    }
+
+    // 从 URL 列表反推影片文件当前所在目录名（第一个带目录段的 /posters/ URL 说了算），全空回落 id
+    internal static string FolderFromUrls(int id, params string?[] urls)
+    {
+        foreach (var u in urls)
+        {
+            var rel = RelativeUrl(u ?? "");
+            var slash = rel.IndexOf('/');
+            if (slash > 0) return rel[..slash];
+        }
+        return id.ToString();
+    }
+
+    private static void AddUrlFolder(HashSet<string> set, string? url)
+    {
+        var rel = RelativeUrl(url ?? "");
+        var slash = rel.IndexOf('/');
+        if (slash > 0) set.Add(rel[..slash]);
+    }
+
+    // 目录改名唯一出口：Directory.Move 成功后才重写三处 URL 前缀；失败保持旧目录原名、
+    // URL 不动（文件仍可访问），只记日志——改名永远不阻塞编辑/恢复主流程。
+    // 目标目录已存在（sanitize 折叠同名等极端情况）时放弃，回落维持现状。
+    // conn 不得处于外层事务中（调用点都在 Commit 之后）。
+    internal static bool TryRenamePosterFolder(SqliteConnection conn, string postersDir, int id, string fromFolder, string toFolder)
+    {
+        if (fromFolder.Length == 0 || string.Equals(fromFolder, toFolder, StringComparison.OrdinalIgnoreCase)) return false;
+        var src = Path.Combine(postersDir, fromFolder);
+        var dst = Path.Combine(postersDir, toFolder);
+        if (!Directory.Exists(src)) return false;
+        if (Directory.Exists(dst))
+        {
+            Log.Warn($"影片 #{id} 封面目录改名放弃：目标目录 {toFolder} 已存在");
+            return false;
+        }
+        try { Directory.Move(src, dst); }
+        catch (Exception ex) { Log.Warn($"影片 #{id} 封面目录改名失败 {fromFolder}→{toFolder}：" + RootMsg(ex)); return false; }
+        var oldP = "/posters/" + fromFolder + "/";
+        var newP = "/posters/" + toFolder + "/";
+        try
+        {
+            using var tx = conn.BeginTransaction();
+            using (var cmd = conn.CreateCommand())
+            {
+                // REPLACE 只命中原样前缀（文件名无斜杠不会二次出现）；LIKE 里的 _ 通配只会放宽
+                // 行内匹配，而行已被 id 钉死，无害
+                cmd.CommandText = "UPDATE movies SET poster=REPLACE(poster,$o,$n), thumb=REPLACE(thumb,$o,$n) WHERE id=$id";
+                cmd.Parameters.AddWithValue("$o", oldP);
+                cmd.Parameters.AddWithValue("$n", newP);
+                cmd.Parameters.AddWithValue("$id", id);
+                cmd.ExecuteNonQuery();
+            }
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "UPDATE attachments SET path=REPLACE(path,$o,$n) WHERE movie_id=$id";
+                cmd.Parameters.AddWithValue("$o", oldP);
+                cmd.Parameters.AddWithValue("$n", newP);
+                cmd.Parameters.AddWithValue("$id", id);
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+        catch (Exception ex)
+        {
+            // 目录已挪而 URL 未改：下次启动迁移或体检还能对上（URL 前缀与实际目录不一致会被重扫）
+            Log.Error($"影片 #{id} 封面目录改名后 URL 重写失败", ex);
+            return false;
+        }
+        return true;
+    }
+
     // 删除即真删：记录连同封面目录、剧照文件、标签关联一并抹掉，不再经过回收站
     // 真删前把行数据 + 关联表落成 tombstone，封面目录整体挪进 trashDir 而不是删掉。
     // 批前备份（Api.Backup.cs）是整库级且不含 posters，救不了单条误删；只恢复 db 行的话
-    // posters/{id} 已被删光，等于恢复出一堆没封面的条目。
+    // 封面目录已被删光，等于恢复出一堆没封面的条目。
     private static bool HardDeleteMovie(SqliteConnection conn, string postersDir, int id, string? trashDir = null)
     {
         if (trashDir is not null && !WriteDeleteTombstone(conn, trashDir, id)) trashDir = null;
+        // 删除前收集影片文件可能所在的全部目录名：规范目录（番号或 id）、id 目录、
+        // URL 反推目录——历史上改名失败会让文件分裂在旧目录下，漏一个就留孤儿
+        var folders = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { id.ToString() };
+        using (var q = conn.CreateCommand())
+        {
+            q.CommandText = "SELECT code, poster, thumb FROM movies WHERE id=$id";
+            q.Parameters.AddWithValue("$id", id);
+            using var r = q.ExecuteReader();
+            if (!r.Read()) return false;
+            folders.Add(PosterFolderOf(r.IsDBNull(0) ? "" : r.GetString(0), id));
+            AddUrlFolder(folders, r.IsDBNull(1) ? "" : r.GetString(1));
+            AddUrlFolder(folders, r.IsDBNull(2) ? "" : r.GetString(2));
+        }
+        using (var q = conn.CreateCommand())
+        {
+            q.CommandText = "SELECT path FROM attachments WHERE movie_id=$id";
+            q.Parameters.AddWithValue("$id", id);
+            using var r = q.ExecuteReader();
+            while (r.Read()) AddUrlFolder(folders, r.IsDBNull(0) ? "" : r.GetString(0));
+        }
         using (var cmd = conn.CreateCommand())
         {
             cmd.CommandText = "DELETE FROM movies WHERE id=$id";
@@ -112,18 +219,21 @@ public static partial class Api
                 cmd.Parameters.AddWithValue("$id", id);
                 cmd.ExecuteNonQuery();
             }
-        var dir = Path.Combine(postersDir, id.ToString());
-        try
+        foreach (var folder in folders)
         {
-            if (trashDir is not null && Directory.Exists(dir))
+            var dir = Path.Combine(postersDir, folder);
+            try
             {
-                var dest = Path.Combine(trashDir, "posters", id.ToString());
-                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-                Directory.Move(dir, dest);
+                if (trashDir is not null && Directory.Exists(dir))
+                {
+                    var dest = Path.Combine(trashDir, "posters", folder);
+                    Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                    Directory.Move(dir, dest);
+                }
+                else if (Directory.Exists(dir)) Directory.Delete(dir, true);
             }
-            else if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            catch (Exception ex) { Log.Error($"影片 #{id} 封面目录清理失败：{folder}", ex); }
         }
-        catch (Exception ex) { Log.Error($"影片 #{id} 封面目录清理失败", ex); }
         return true;
     }
 
@@ -287,17 +397,36 @@ public static partial class Api
                 skipped++;
                 continue;
             }
-            var src = Path.Combine(trashDir, "posters", id.ToString());
-            var dst = Path.Combine(postersDir, id.ToString());
-            try
+            // 封面目录还原：旧快照按 id 命名、新快照按番号命名，改名失败的历史快照还可能
+            // 两个目录都有——按 tombstone 收出全部候选目录，存在哪个还原哪个
+            var code = mv.TryGetProperty("code", out var codeEl) ? codeEl.GetString() ?? "" : "";
+            var posterU = mv.TryGetProperty("poster", out var pEl) ? pEl.GetString() ?? "" : "";
+            var thumbU = mv.TryGetProperty("thumb", out var tEl) ? tEl.GetString() ?? "" : "";
+            var folders = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                { id.ToString(), PosterFolderOf(code, id) };
+            AddUrlFolder(folders, posterU);
+            AddUrlFolder(folders, thumbU);
+            if (doc.TryGetProperty("attachments", out var at2) && at2.ValueKind == JsonValueKind.Array)
+                foreach (var a in at2.EnumerateArray())
+                    AddUrlFolder(folders, a.TryGetProperty("path", out var pp) ? pp.GetString() : null);
+            foreach (var folder in folders)
             {
-                if (Directory.Exists(src) && !Directory.Exists(dst))
+                var src = Path.Combine(trashDir, "posters", folder);
+                var dst = Path.Combine(postersDir, folder);
+                try
                 {
-                    Directory.CreateDirectory(postersDir);
-                    Directory.Move(src, dst);
+                    if (Directory.Exists(src) && !Directory.Exists(dst))
+                    {
+                        Directory.CreateDirectory(postersDir);
+                        Directory.Move(src, dst);
+                    }
                 }
+                catch (Exception ex) { Log.Error($"影片 #{id} 封面目录恢复失败：{folder}", ex); }
             }
-            catch (Exception ex) { Log.Error($"影片 #{id} 封面目录恢复失败", ex); }
+            // 老快照恢复出来还是 id 目录时，顺手升级到番号目录并重写 URL（失败不阻塞恢复）
+            var actual = FolderFromUrls(id, posterU, thumbU);
+            var target = PosterFolderOf(code, id);
+            TryRenamePosterFolder(conn, postersDir, id, actual, target);
             restored++;
             titles.Add(mv.TryGetProperty("title", out var tt) ? tt.GetString() ?? ("#" + id) : "#" + id);
         }
@@ -317,7 +446,7 @@ public static partial class Api
 
     private const int PurgeMinMovies = 5;
 
-    // 孤儿文件清理：空库/少量库/首次运行/刚迁移时跳过；只处理 posters/{数字id}/ 下的已知图片名
+    // 孤儿文件清理：空库/少量库/首次运行/刚迁移时跳过；只处理影片目录（posters/ 下除 actors 外）的已知图片名
     public static void PurgeOrphanFiles(Db db, string postersDir)
     {
         if (!Directory.Exists(postersDir)) return;
@@ -386,7 +515,8 @@ public static partial class Api
         foreach (var dir in Directory.EnumerateDirectories(postersDir))
         {
             var dirName = Path.GetFileName(dir);
-            if (dirName.Length == 0 || !dirName.All(char.IsDigit)) continue;
+            // 目录名不再限于数字 id（番号目录是任意清洗后字符串），只排除演员头像命名空间
+            if (dirName.Length == 0 || dirName.Equals("actors", StringComparison.OrdinalIgnoreCase)) continue;
             foreach (var file in Directory.EnumerateFiles(dir))
             {
                 var fileName = Path.GetFileName(file);
@@ -414,7 +544,7 @@ public static partial class Api
             foreach (var dir in Directory.EnumerateDirectories(postersDir))
             {
                 var dirName = Path.GetFileName(dir);
-                if (dirName.Length == 0 || !dirName.All(char.IsDigit)) continue;
+                if (dirName.Length == 0 || dirName.Equals("actors", StringComparison.OrdinalIgnoreCase)) continue;
                 try { if (!Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir); } catch { }
             }
         return deleted;
@@ -615,16 +745,20 @@ public static partial class Api
         }
         if (rows.Count < 2) return 0;
         var keeper = rows[0];
+        // 合并目标目录 = keeper 文件当前实际所在目录（可能是 id 目录也可能是番号目录，
+        // 启动迁移稍后会统一收敛到番号），不硬编码任何一种命名
+        var keeperFolder = FolderFromUrls(keeper.Id, keeper.Poster, keeper.Thumb, FirstAttachmentPath(conn, keeper.Id));
         foreach (var duplicate in rows.Skip(1))
         {
+            var dupFolder = FolderFromUrls(duplicate.Id, duplicate.Poster, duplicate.Thumb, FirstAttachmentPath(conn, duplicate.Id));
             var poster = keeper.Poster;
             var thumb = keeper.Thumb;
             if (poster.Length == 0 && duplicate.Poster.Length > 0)
-                poster = MoveMovieFile(postersDir, duplicate.Id, keeper.Id, duplicate.Poster);
+                poster = MoveMovieFile(postersDir, dupFolder, keeperFolder, duplicate.Poster);
             if (thumb.Length == 0)
             {
                 if (duplicate.Thumb.Length > 0 && duplicate.Thumb != duplicate.Poster)
-                    thumb = MoveMovieFile(postersDir, duplicate.Id, keeper.Id, duplicate.Thumb);
+                    thumb = MoveMovieFile(postersDir, dupFolder, keeperFolder, duplicate.Thumb);
                 else if (poster.Length > 0)
                     thumb = poster;
             }
@@ -671,7 +805,7 @@ public static partial class Api
             }
             foreach (var a in atts)
             {
-                var np = MoveMovieFile(postersDir, duplicate.Id, keeper.Id, a.Path);
+                var np = MoveMovieFile(postersDir, dupFolder, keeperFolder, a.Path);
                 using var au = conn.CreateCommand();
                 au.CommandText = "UPDATE attachments SET movie_id=$keep,path=$p WHERE id=$id";
                 au.Parameters.AddWithValue("$keep", keeper.Id);
@@ -688,7 +822,7 @@ public static partial class Api
             }
             try
             {
-                var dupDir = Path.Combine(postersDir, duplicate.Id.ToString());
+                var dupDir = Path.Combine(postersDir, dupFolder);
                 if (Directory.Exists(dupDir) && !Directory.EnumerateFileSystemEntries(dupDir).Any())
                     Directory.Delete(dupDir);
             }
@@ -727,13 +861,21 @@ public static partial class Api
         return rows.Count - 1;
     }
 
-    private static string MoveMovieFile(string postersDir, int fromId, int toId, string url)
+    private static string FirstAttachmentPath(SqliteConnection conn, int movieId)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT path FROM attachments WHERE movie_id=$id ORDER BY sort, id LIMIT 1";
+        cmd.Parameters.AddWithValue("$id", movieId);
+        return cmd.ExecuteScalar() as string ?? "";
+    }
+
+    private static string MoveMovieFile(string postersDir, string fromFolder, string toFolder, string url)
     {
         var rel = RelativeUrl(url);
-        if (rel.Length == 0 || !rel.StartsWith(fromId + "/", StringComparison.Ordinal)) return url;
+        if (rel.Length == 0 || !rel.StartsWith(fromFolder + "/", StringComparison.OrdinalIgnoreCase)) return url;
         var src = Path.Combine(postersDir, rel.Replace('/', Path.DirectorySeparatorChar));
         if (!File.Exists(src)) return url;
-        var dir = Path.Combine(postersDir, toId.ToString());
+        var dir = Path.Combine(postersDir, toFolder);
         try
         {
             Directory.CreateDirectory(dir);
@@ -744,14 +886,14 @@ public static partial class Api
                 var stem = Path.GetFileNameWithoutExtension(name);
                 var ext = Path.GetExtension(name);
                 var n = 1;
-                do { dest = Path.Combine(dir, $"{stem}_dup{fromId}_{n++}{ext}"); } while (File.Exists(dest));
+                do { dest = Path.Combine(dir, $"{stem}_dup{n++}{ext}"); } while (File.Exists(dest));
             }
             File.Move(src, dest);
-            return $"/posters/{toId}/{Path.GetFileName(dest)}";
+            return $"/posters/{toFolder}/{Path.GetFileName(dest)}";
         }
         catch (Exception ex)
         {
-            Log.Error($"合并影片 #{fromId} -> #{toId} 时文件迁移失败：{rel}", ex);
+            Log.Error($"合并影片文件迁移失败 {fromFolder} -> {toFolder}：{rel}", ex);
             return url;
         }
     }
@@ -801,6 +943,46 @@ public static partial class Api
         }
         tx.Commit();
         return movedAny;
+    }
+
+    // 存量封面目录迁移：posters/{id} → posters/{番号}。每片独立 try/catch、不包大事务
+    // （BackfillMovieActors 的教训：包大事务会让首启直接崩掉整个应用）；有失败不写标记，
+    // 下次启动重试。幂等：URL 前缀已是规范目录的影片是纯字符串比较，零磁盘访问。
+    public static bool MigratePosterFolders(Db db, string postersDir)
+    {
+        if (db.GetSetting("poster_folders_migrated", "") == "1") return false;
+        var moved = 0;
+        var failed = 0;
+        var conflicts = 0;
+        using var conn = db.Open();
+        var rows = new List<(int Id, string Code, string Poster, string Thumb)>();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT id, code, poster, thumb FROM movies WHERE deleted_at IS NULL AND code <> ''";
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) rows.Add((r.GetInt32(0), r.GetString(1), r.GetString(2), r.GetString(3)));
+        }
+        foreach (var m in rows)
+        {
+            var target = PosterFolderOf(m.Code, m.Id);
+            var actual = FolderFromUrls(m.Id, m.Poster, m.Thumb, FirstAttachmentPath(conn, m.Id));
+            if (string.Equals(actual, target, StringComparison.OrdinalIgnoreCase)) continue;
+            var srcDir = Path.Combine(postersDir, actual);
+            if (!Directory.Exists(srcDir)) continue; // 无文件可搬（无封面或文件已丢失），URL 不动
+            if (Directory.Exists(Path.Combine(postersDir, target)))
+            {
+                // 目标目录被占（sanitize 折叠同名等极端情况）：维持 id/旧目录命名，体检可见
+                conflicts++;
+                continue;
+            }
+            if (TryRenamePosterFolder(conn, postersDir, m.Id, actual, target)) moved++;
+            else failed++;
+        }
+        if (moved > 0 || conflicts > 0 || failed > 0)
+            Log.Info($"封面目录迁移：改名 {moved} 个，目标冲突跳过 {conflicts} 个，失败 {failed} 个");
+        if (failed == 0) db.SetSetting("poster_folders_migrated", "1");
+        else Log.Warn("封面目录迁移存在失败项，未写完成标记，下次启动重试");
+        return moved > 0;
     }
 
 }

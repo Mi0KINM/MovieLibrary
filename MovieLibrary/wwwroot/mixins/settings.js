@@ -24,6 +24,28 @@ window.MlSettingsMixin = {
         if (this.settingsTab === 'scrape' && !this.siteCfg.loaded && !this.siteCfg.loading) this.loadSiteConfig();
         // 体检是只读的，进分页就自动扫一次，省掉「点进来还要再点一下」
         if (this.settingsTab === 'checkup' && !this.cu.report && !this.cu.busy && !this.cu.fixing) this.runCheckup(false);
+        // 导出是后台任务：进分页拉一次状态（在跑则自动续上轮询）
+        if (this.settingsTab === 'export') this.pollExport();
+      },
+      async runExport(kind) {
+        if (this.exp.running) return;
+        this.exp.err = '';
+        try {
+          const r = await apiPost('/api/export/start', { dir: this.exp.dir.trim(), kind });
+          this.exp.dir = r.dir || this.exp.dir;
+          this.exp.running = true;
+          this.pollExport();
+        } catch (e) { this.exp.err = e.message; }
+      },
+      async pollExport() {
+        clearTimeout(this.exp.timer);
+        try {
+          const s = await api('/api/export/status');
+          this.exp.status = s;
+          this.exp.running = s.running;
+          if (s.err) this.exp.err = s.err;
+          if (s.running) this.exp.timer = setTimeout(() => this.pollExport(), 1000);
+        } catch (e) { this.exp.err = e.message; this.exp.running = false; }
       },
       resetScrape(code) {
         this.scrape = { code: code || '', ct: '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [], trace: null };
@@ -51,6 +73,12 @@ window.MlSettingsMixin = {
       tsrc(u) {
         if (!u) return u;
         return this.thumbVer ? u + (u.includes('?') ? '&' : '?') + 'v=' + this.thumbVer : u;
+      },
+      // 卡片小 cover 按图形比例选缩放模式：竖向/方形图钉高裁左右（与 abp-340 等高），横宽图维持 contain 完整显示。
+      // CSS 无法按 naturalWidth/Height 分支，只能在 load 时切类；src 变化（重刮/换封面）会再次触发 load，类随之更新。
+      fitPoster(e) {
+        const img = e.target;
+        img.classList.toggle('fit-tall', img.naturalHeight >= img.naturalWidth && img.naturalWidth > 0);
       },
       async saveCoverCrop() {
         if (this.cropCfg.busy) return;
@@ -190,11 +218,13 @@ window.MlSettingsMixin = {
         }
         const cc = this.$refs.cropCardCv;
         if (cc && tc) {
-          // 卡片呈现：盒子尺寸不变，contain 整图（与 .poster 的 object-fit: contain 一致）
+          // 卡片呈现：与 fitPoster 同规则——竖向/方形图 cover 钉高裁左右，横宽图 contain 完整显示
           const cw = 368, ch = 536;
           cc.width = cw; cc.height = ch;
           const c = cc.getContext('2d');
-          const scale = Math.min(cw / tc.width, ch / tc.height);
+          const scale = tc.height >= tc.width
+            ? Math.max(cw / tc.width, ch / tc.height)
+            : Math.min(cw / tc.width, ch / tc.height);
           const dw = tc.width * scale, dh = tc.height * scale;
           c.clearRect(0, 0, cw, ch);
           c.imageSmoothingQuality = 'high';

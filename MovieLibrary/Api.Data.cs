@@ -610,8 +610,10 @@ public static partial class Api
                         MakeThumbnail(src, Path.Combine(dir, newName), ec?.X, ec?.W);
                         using (var upd = conn.CreateCommand())
                         {
+                            // 新 thumb 落在旧 thumb 同一目录（URL 前缀原样保留），与目录命名规则解耦
+                            var urlDir = thumb.StartsWith("/posters/") ? thumb[..(thumb.LastIndexOf('/') + 1)] : $"/posters/{id}/";
                             upd.CommandText = "UPDATE movies SET thumb=$t WHERE id=$id";
-                            upd.Parameters.AddWithValue("$t", $"/posters/{id}/{newName}");
+                            upd.Parameters.AddWithValue("$t", urlDir + newName);
                             upd.Parameters.AddWithValue("$id", id);
                             upd.ExecuteNonQuery();
                         }

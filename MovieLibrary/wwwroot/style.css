@@ -287,6 +287,7 @@ input, select, textarea { font-family: inherit; }
    盒子无底色、无整盒遮罩，留空处直接透页面背景（不展示画框） */
 .poster { position: relative; aspect-ratio: 368 / 536; overflow: hidden; }
 .poster img { width: 100%; height: 100%; object-fit: contain; display: block; transition: transform .3s ease; }
+.poster img.fit-tall { object-fit: cover; }
 .card:hover .poster img { transform: scale(1.04); }
 .poster-ph {
   width: 100%; height: 100%; display: flex; align-items: center; justify-content: center;

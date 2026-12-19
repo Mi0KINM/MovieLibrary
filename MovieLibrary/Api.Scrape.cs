@@ -822,7 +822,8 @@ public static partial class Api
                 return folder + "：番号 " + input2.Code + " 已存在"
                     + (dup is null ? "，已跳过" : $"（影片 #{dup.Value.Id}《{dup.Value.Title}》），已跳过");
             }
-            var movieDir = Path.Combine(postersDir, id.ToString());
+            var movieFolder = PosterFolderOf(input2.Code, id);
+            var movieDir = Path.Combine(postersDir, movieFolder);
             Directory.CreateDirectory(movieDir);
             var ts = DateTimeOffset.Now.ToUnixTimeMilliseconds();
             var coverExt = Path.GetExtension(cover).ToLowerInvariant();
@@ -834,16 +835,16 @@ public static partial class Api
                 var thumbName = ThumbNameFor(coverName);
                 var pc = PrefixCropFor(db, input2.Code);
                 MakeThumbnail(Path.Combine(movieDir, coverName), Path.Combine(movieDir, thumbName), pc?.X, pc?.W);
-                thumbUrl = $"/posters/{id}/" + thumbName;
+                thumbUrl = $"/posters/{movieFolder}/" + thumbName;
             }
             catch
             {
-                thumbUrl = $"/posters/{id}/" + coverName;
+                thumbUrl = $"/posters/{movieFolder}/" + coverName;
             }
             using (var cmd = conn.CreateCommand())
             {
                 cmd.CommandText = "UPDATE movies SET poster=$poster, thumb=$thumb WHERE id=$id";
-                cmd.Parameters.AddWithValue("$poster", $"/posters/{id}/" + coverName);
+                cmd.Parameters.AddWithValue("$poster", $"/posters/{movieFolder}/" + coverName);
                 cmd.Parameters.AddWithValue("$thumb", thumbUrl);
                 cmd.Parameters.AddWithValue("$id", id);
                 cmd.ExecuteNonQuery();
@@ -854,7 +855,7 @@ public static partial class Api
                 var ext = Path.GetExtension(img).ToLowerInvariant();
                 var name = $"hl_{ts}_{sort}{ext}";
                 File.Copy(img, Path.Combine(movieDir, name), true);
-                InsertAttachmentRow(conn, new AttachmentDto(0, id, ext == ".gif" ? "gif" : "image", $"/posters/{id}/" + name, sort));
+                InsertAttachmentRow(conn, new AttachmentDto(0, id, ext == ".gif" ? "gif" : "image", $"/posters/{movieFolder}/" + name, sort));
                 sort++;
             }
             tx.Commit();
@@ -899,7 +900,15 @@ public static partial class Api
         var existing = ReadAttachments(conn, id);
         var sort = existing.Length;
         var downloaded = new HashSet<string>(existing.Select(a => a.SourceUrl).Where(s => s.Length > 0), StringComparer.OrdinalIgnoreCase);
-        var dir = Path.Combine(PostersDirStatic, id.ToString());
+        string? code;
+        using (var cq = conn.CreateCommand())
+        {
+            cq.CommandText = "SELECT code FROM movies WHERE id=$id";
+            cq.Parameters.AddWithValue("$id", id);
+            code = cq.ExecuteScalar() as string;
+        }
+        var folder = PosterFolderOf(code, id);
+        var dir = Path.Combine(PostersDirStatic, folder);
         Directory.CreateDirectory(dir);
         // 重复剧照检测按文件尺寸初筛：只有尺寸与已有文件撞上时才读盘算 SHA1。
         // 原实现对目录内每个文件无条件 ReadAllBytes+SHA1，重刮已有影片时白读几 MB 纯 IO；
@@ -952,7 +961,7 @@ public static partial class Api
             var ext = ExtFromBytes(bytes);
             var name = $"hl_{DateTimeOffset.Now.ToUnixTimeMilliseconds()}_{sort}{ext}";
             await File.WriteAllBytesAsync(Path.Combine(dir, name), bytes);
-            InsertAttachmentRow(conn, new AttachmentDto(0, id, ext == ".gif" ? "gif" : "image", $"/posters/{id}/" + name, sort, u));
+            InsertAttachmentRow(conn, new AttachmentDto(0, id, ext == ".gif" ? "gif" : "image", $"/posters/{folder}/" + name, sort, u));
             sort++;
             added++;
         }
@@ -969,42 +978,44 @@ public static partial class Api
             var bytes = Convert.FromBase64String(dataUrl[(comma + 1)..]);
             if (bytes.Length == 0) return false;
             var ext = ExtFromBytes(bytes);
-            var dir = Path.Combine(PostersDirStatic, id.ToString());
+            // 先查番号与裁切参数再定目录：封面必须落在规范目录（番号命名）下
+            string? code;
+            double? mx = null, mw = null;
+            using (var cq = db.Open())
+            using (var cmd0 = cq.CreateCommand())
+            {
+                cmd0.CommandText = "SELECT code,crop_x,crop_w FROM movies WHERE id=$id";
+                cmd0.Parameters.AddWithValue("$id", id);
+                using var cr = cmd0.ExecuteReader();
+                if (cr.Read())
+                {
+                    code = cr.IsDBNull(0) ? null : cr.GetString(0);
+                    mx = cr.IsDBNull(1) ? null : cr.GetDouble(1);
+                    mw = cr.IsDBNull(2) ? null : cr.GetDouble(2);
+                }
+                else code = null;
+            }
+            var folder = PosterFolderOf(code, id);
+            var dir = Path.Combine(PostersDirStatic, folder);
             Directory.CreateDirectory(dir);
             var name = $"poster_{DateTimeOffset.Now.ToUnixTimeMilliseconds()}{ext}";
             await File.WriteAllBytesAsync(Path.Combine(dir, name), bytes);
             string thumbUrl;
             try
             {
-                string? code;
-                double? mx = null, mw = null;
-                using (var cq = db.Open())
-                using (var cmd0 = cq.CreateCommand())
-                {
-                    cmd0.CommandText = "SELECT code,crop_x,crop_w FROM movies WHERE id=$id";
-                    cmd0.Parameters.AddWithValue("$id", id);
-                    using var cr = cmd0.ExecuteReader();
-                    if (cr.Read())
-                    {
-                        code = cr.IsDBNull(0) ? null : cr.GetString(0);
-                        mx = cr.IsDBNull(1) ? null : cr.GetDouble(1);
-                        mw = cr.IsDBNull(2) ? null : cr.GetDouble(2);
-                    }
-                    else code = null;
-                }
                 var ec = EffectiveCrop(mx, mw, db, code);
                 var thumbName = ThumbNameFor(name);
                 MakeThumbnail(Path.Combine(dir, name), Path.Combine(dir, thumbName), ec?.X, ec?.W);
-                thumbUrl = $"/posters/{id}/" + thumbName;
+                thumbUrl = $"/posters/{folder}/" + thumbName;
             }
             catch
             {
-                thumbUrl = $"/posters/{id}/" + name;
+                thumbUrl = $"/posters/{folder}/" + name;
             }
             using var conn = db.Open();
             using var cmd = conn.CreateCommand();
             cmd.CommandText = "UPDATE movies SET poster=$p, thumb=$t WHERE id=$id";
-            cmd.Parameters.AddWithValue("$p", $"/posters/{id}/" + name);
+            cmd.Parameters.AddWithValue("$p", $"/posters/{folder}/" + name);
             cmd.Parameters.AddWithValue("$t", thumbUrl);
             cmd.Parameters.AddWithValue("$id", id);
             cmd.ExecuteNonQuery();

@@ -31,6 +31,8 @@ internal static class Program
         Api.BackfillMovieActors(db);
         var migrated = Api.MigrateToMovieFolders(db, postersDir);
         migrated |= Api.MergeDuplicateMovieCodes(db, postersDir);
+        // 封面目录改名放在重号合并之后：合并会消掉同番号的重复行，避免两行抢同一个番号目录
+        migrated |= Api.MigratePosterFolders(db, postersDir);
         // 孤儿清理与头像修复挪到后台线程：两者都要全目录扫 posters + 全量读 attachments。
         // 万级库下 posters 有十几万文件，实测枚举 4000 目录/8.8 万文件要 665ms，
         // 按当前 21.9 文件/片外推到 14000 片约 30.8 万文件 ≈ 2.3 秒，而这段时间窗口还没出现

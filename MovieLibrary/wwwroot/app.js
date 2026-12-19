@@ -50,6 +50,7 @@ const app = createApp({
       scrape: { code: '', ct: '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [], trace: null },
       settingsTab: 'scrape',
       cu: { busy: false, fixing: false, report: null, err: '', fixedMsg: '' },
+      exp: { dir: '', running: false, err: '', status: null, timer: null },
       scrapeCfg: { amaneBaseUrl: AMANE_BASE, amaneToken: '', amaneExe: '', concurrency: 4, backend: 'sidecar', scrapeContentType: '', busy: false, ok: null, msg: '' },
       ctList: Object.entries(NET_CT).map(([k, v]) => ({ k, v })),
       sidecar: { installed: false, venvReady: false, running: false, ownedByApp: false, pid: null, version: '', amane: '', runningVersion: '', runningAmane: '', drift: false, port: 0, baseUrl: '', dir: '', logTail: '', autoStart: true, busy: false },

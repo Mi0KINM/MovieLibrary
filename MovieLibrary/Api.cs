@@ -213,6 +213,15 @@ public static partial class Api
                 ReplaceActors(conn, id, input.Cast);
                 tx.Commit();
                 if (newPoster != old.Poster) DeletePosterFiles(old, postersDir);
+                // 番号变更（含后补/清空）→ 封面目录跟随改名并重写 URL；失败不阻塞编辑（见 TryRenamePosterFolder）
+                var newCode = NormCode(input.Code);
+                if (!string.Equals(newCode, old.Code ?? "", StringComparison.OrdinalIgnoreCase))
+                {
+                    var actual = FolderFromUrls(id, old.Poster, old.Thumb,
+                        old.Attachments is { Length: > 0 } atts ? atts[0].Path : null);
+                    if (TryRenamePosterFolder(conn, postersDir, id, actual, PosterFolderOf(newCode, id)))
+                        Log.Info($"影片 #{id} 番号 {old.Code}→{newCode}，封面目录已改名为 {PosterFolderOf(newCode, id)}");
+                }
                 return Results.Ok(GetMovie(conn, id));
             }
             catch (SqliteException ex) when (ex.SqliteErrorCode == 19)
@@ -285,6 +294,20 @@ public static partial class Api
 
         // 库体检：默认只读报告，?fix=true 才真删孤儿文件 / 合并重号 / 清坏头像（见 Api.Files.cs::RunLibraryCheckup）
         app.MapPost("/api/maintenance/checkup", (bool? fix) => Results.Ok(RunLibraryCheckup(db, postersDir, fix ?? false)));
+
+        // 导出（见 Api.Export.cs）：后台任务，POST 立即返回，进度走 GET /api/export/status。
+        // dir 留空 = {数据目录}\export；kind = movies（nfo 影片包）/ data（整库数据包）/ all
+        app.MapPost("/api/export/start", (ExportInput input) =>
+        {
+            var kind = (input.Kind ?? "all").Trim().ToLowerInvariant();
+            if (kind is not ("movies" or "data" or "all"))
+                return Results.BadRequest(new { ok = false, err = "kind 仅支持 movies / data / all" });
+            var (started, total, dir, err) = StartExport(db, postersDir, input.Dir, kind);
+            return err is not null && !started
+                ? Results.BadRequest(new { ok = false, err })
+                : Results.Ok(new { ok = true, started, total, dir });
+        });
+        app.MapGet("/api/export/status", () => Results.Ok(ExportStatus));
 
         // /api/meta 曾是一个巨型聚合包：任何写操作 BumpMeta 就要整包重算 + 整包重传，而包里最贵的是
         // composites（每个复合标签一次 COUNT）与 actors（每人一次 GfriendsIndex.Lookup）——万级库下这两块
@@ -878,7 +901,8 @@ public static partial class Api
             if (ext is not (".jpg" or ".jpeg" or ".png" or ".webp" or ".gif" or ".bmp"))
                 return Results.BadRequest("不支持的图片格式");
             var name = $"poster_{DateTimeOffset.Now.ToUnixTimeMilliseconds()}{ext}";
-            var dir = Path.Combine(postersDir, id.ToString());
+            var folder = PosterFolderOf(movie.Code, id);
+            var dir = Path.Combine(postersDir, folder);
             Directory.CreateDirectory(dir);
             var fullPath = Path.Combine(dir, name);
             await using (var fs = File.Create(fullPath))
@@ -889,20 +913,20 @@ public static partial class Api
                 var thumbName = ThumbNameFor(name);
                 var ec = EffectiveCrop(movie.CropX, movie.CropW, db, movie.Code);
                 MakeThumbnail(fullPath, Path.Combine(dir, thumbName), ec?.X, ec?.W);
-                thumbUrl = $"/posters/{id}/" + thumbName;
+                thumbUrl = $"/posters/{folder}/" + thumbName;
             }
             catch
             {
-                thumbUrl = $"/posters/{id}/" + name;
+                thumbUrl = $"/posters/{folder}/" + name;
             }
             DeletePosterFiles(movie, postersDir);
             using var cmd = conn.CreateCommand();
             cmd.CommandText = "UPDATE movies SET poster=$poster, thumb=$thumb WHERE id=$id";
-            cmd.Parameters.AddWithValue("$poster", "/posters/" + id + "/" + name);
+            cmd.Parameters.AddWithValue("$poster", "/posters/" + folder + "/" + name);
             cmd.Parameters.AddWithValue("$thumb", thumbUrl);
             cmd.Parameters.AddWithValue("$id", id);
             cmd.ExecuteNonQuery();
-            return Results.Ok(new { poster = "/posters/" + id + "/" + name, thumb = thumbUrl });
+            return Results.Ok(new { poster = "/posters/" + folder + "/" + name, thumb = thumbUrl });
         }).DisableAntiforgery();
 
         app.MapDelete("/api/movies/{id:int}/poster", (int id) =>
@@ -928,11 +952,13 @@ public static partial class Api
         app.MapPost("/api/movies/{id:int}/attachments", async (int id, HttpRequest request) =>
         {
             using var conn = db.Open();
-            if (GetMovie(conn, id) is null) return Results.NotFound();
+            var movie = GetMovie(conn, id);
+            if (movie is null) return Results.NotFound();
             if (!request.HasFormContentType) return Results.BadRequest("需要 multipart 表单");
             var form = await request.ReadFormAsync();
             if (form.Files.Count == 0) return Results.BadRequest("缺少文件");
             var sort = ReadAttachments(conn, id).Length;
+            var folder = PosterFolderOf(movie.Code, id);
             var added = new List<AttachmentDto>();
             foreach (var file in form.Files)
             {
@@ -942,11 +968,11 @@ public static partial class Api
                 if (ext is not (".jpg" or ".jpeg" or ".png" or ".webp" or ".gif" or ".bmp"))
                     return Results.BadRequest("不支持的图片格式");
                 var name = $"hl_{DateTimeOffset.Now.ToUnixTimeMilliseconds()}_{sort}{ext}";
-                var dir = Path.Combine(postersDir, id.ToString());
+                var dir = Path.Combine(postersDir, folder);
                 Directory.CreateDirectory(dir);
                 await using (var fs = File.Create(Path.Combine(dir, name)))
                     await file.CopyToAsync(fs);
-                var dto = new AttachmentDto(0, id, ext == ".gif" ? "gif" : "image", $"/posters/{id}/" + name, sort);
+                var dto = new AttachmentDto(0, id, ext == ".gif" ? "gif" : "image", $"/posters/{folder}/" + name, sort);
                 dto = dto with { Id = InsertAttachmentRow(conn, dto) };
                 added.Add(dto);
                 sort++;
@@ -1249,7 +1275,8 @@ public static partial class Api
                     try
                     {
                         MakeThumbnail(src, Path.Combine(dir, newName), ec?.X, ec?.W);
-                        thumbUrl = $"/posters/{id}/{newName}";
+                        // 新 thumb 落在旧 thumb 同一目录（URL 前缀原样保留），与目录命名规则解耦
+                        thumbUrl = movie.Thumb[..(movie.Thumb.LastIndexOf('/') + 1)] + newName;
                         using (var upd = conn.CreateCommand())
                         {
                             upd.CommandText = "UPDATE movies SET thumb=$t WHERE id=$id";
@@ -1484,7 +1511,8 @@ public static partial class Api
                     if (portrait.Length == 0) portrait = bytes;
                 }
                 if (portrait.Length == 0) return Results.Ok(new { ok = false, error = "封面下载失败：该源候选均不可用" });
-                var dir = Path.Combine(postersDir, id.ToString());
+                var folder = PosterFolderOf(old.Code, id);
+                var dir = Path.Combine(postersDir, folder);
                 Directory.CreateDirectory(dir);
                 var ts = DateTimeOffset.Now.ToUnixTimeMilliseconds();
                 var coverName = $"poster_{ts}{ExtForBytes(portrait)}";
@@ -1495,13 +1523,13 @@ public static partial class Api
                     var thumbName = ThumbNameFor(coverName);
                     var pc = PrefixCropFor(db, old.Code);
                     MakeThumbnail(Path.Combine(dir, coverName), Path.Combine(dir, thumbName), pc?.X, pc?.W);
-                    thumbUrl = $"/posters/{id}/" + thumbName;
+                    thumbUrl = $"/posters/{folder}/" + thumbName;
                 }
-                catch { thumbUrl = $"/posters/{id}/" + coverName; }
+                catch { thumbUrl = $"/posters/{folder}/" + coverName; }
                 using (var cmd = conn.CreateCommand())
                 {
                     cmd.CommandText = "UPDATE movies SET poster=$poster, thumb=$thumb WHERE id=$id";
-                    cmd.Parameters.AddWithValue("$poster", $"/posters/{id}/" + coverName);
+                    cmd.Parameters.AddWithValue("$poster", $"/posters/{folder}/" + coverName);
                     cmd.Parameters.AddWithValue("$thumb", thumbUrl);
                     cmd.Parameters.AddWithValue("$id", id);
                     cmd.ExecuteNonQuery();
@@ -1520,9 +1548,9 @@ public static partial class Api
                         del.CommandText = "DELETE FROM attachments WHERE id=$aid";
                         del.Parameters.AddWithValue("$aid", a.Id);
                         del.ExecuteNonQuery();
-                        if (a.Path.StartsWith("/posters/"))
+                        if (PosterPathFromUrl(a.Path) is { } fp)
                         {
-                            try { File.Delete(Path.Combine(postersDir, id.ToString(), Path.GetFileName(a.Path))); } catch { }
+                            try { File.Delete(fp); } catch { }
                         }
                     }
                 }

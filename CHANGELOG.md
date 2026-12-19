@@ -1,5 +1,25 @@
 # 更新日志
 
+## 2026-12-19（导出层：nfo 影片包 + 整库数据包）
+- 按此前确认的三条建议实施（内部存储不动，规范化靠导出落地）：新增 `Api.Export.cs`（`POST /api/export/start` + `GET /api/export/status`，kind=movies/data/all，dir 留空默认 `{数据目录}\export`），设置页新增第 6 个「导出」分页（目录输入 + 三个导出按钮 + 进度 + 报告面板，复用 st-net-sum/cfg-msg 既有样式）。
+- **建议一（影片包）**：每部片 `{番号}/`＝`movie.nfo`＋`poster.*`＋`thumb.*`＋`still-NN.*`（剧照按 sort 重排两位数序号，建议三）＋`sources.json`（附件原始下载 URL + field_sources 溯源）。nfo 与导入侧 `TryParseNfo` 逐字段对称（plot=review、genre=tags、studio=company、label、id=code、year 缺省从 release_date 推导、poster=封面文件名），单测直接拿导出目录喂 `TryParseNfo` 验证闭环——导出的库能被本应用文件夹导入原样吃回，也能被 Jellyfin/Emby/tMM 识别。
+- **建议二（数据包）**：`library.json`（schemaVersion=1 + movies 内嵌 tags/actors/attachments + tags/tagRules/seriesRules/tagComposites + actor_info 全量）、`library.csv`（番号/标题/原始标题/演员/标签/系列/制作商/发行商/评分/时长/发行日/剧照数/添加时间，UTF-8 BOM）、`actors.json` + `actors/{演员名}.jpg`（哈希式内部头像目录导出时按可读名归一，重名 `_2` 递增）。
+- **建议三（校验与边界）**：无番号条目不导出、报告单列（计数 + 最多 50 条样例，提示先补刮）；无封面/缺元数据计数进报告；删除快照不参与导出；只复制/改名、零重编码；重复导出仅清自有命名模式（movie.nfo/sources.json/poster.*/thumb.*/still-*），指向既有资料夹也不会误删用户文件。后台任务壳与全局重生成同款（单例防重入、自带连接、每条目 tick），万级库 POST 立即返回、前端 1s 轮询。
+- **测试**：新增 `ExportTests` 4 个（nfo 对称回读、重复导出不残留、数据包三件套 + 头像归名、既有目录只清自有模式），132/132 全绿。踩坑两个：`cast` 是 SQLite 关键字，SELECT 列表裸写报 `near ","` 语法错，须 `"cast"`；导出 JSON 需 `UnsafeRelaxedJsonEscaping`，否则中文全变 `\uXXXX`。
+- **验证**：`./build.sh --dev` sha256 `1f2b59ea335b` 三处一致、dev api 200；dev 实跑 kind=all——6 部全部导出（92 剧照、134 演员、0 失败），nfo 被 ElementTree 回读字段全对，JAC-231 缺封面文件（此前 PUT 测试的沙箱残留）如实计入 noPoster:1 而非中断。未提交 git（等用户指令）。
+
+## 2026-12-19（卡片小 cover 显示：竖向图钉高裁左右）
+- 用户指出「竖向小 cover 高度以 ABP-340 为准」未在显示层落实：文件尺寸早已合规（全部钉高 539），但卡片 `object-fit: contain` 下 449×539 等竖图在 368 宽盒内被缩到 ~442 高，比 ABP-340（368×539 ≈ 盒比例 368/536）矮一截。固定盒内「完整、不变形、齐高」三者最多取二，经确认选**裁左右**。
+- **实现**：卡片 img 挂 `@load="fitPoster"`（`mixins/settings.js`，index.html 片库网格与演员作品两处），naturalHeight ≥ naturalWidth（竖向/方形，与后端「正方形走高基准」口径一致）时加 `fit-tall` 类 → `object-fit: cover`：显示高度撑满盒子与 ABP-340 齐平、超宽左右居中裁掉；横宽图维持 contain 完整显示。CSS 无法按 naturalWidth/Height 分支，只能 load 时切类；src 变化（重刮/换封面）再触发 load 自动更新，naturalWidth=0（加载失败）不加类。裁切编辑器卡片预览 canvas（`renderCropPreview`）同步为同一规则（竖/方 `Math.max` 缩放、横图 `Math.min`）。
+- **不动的部分**：封面文件零改动（纯显示层）；抽屉大 cover（`.drawer-poster`，未挂处理器）维持 contain 整图；盒子尺寸、无底色、无遮罩均维持上一轮形态。
+- **验证**：`./build.sh --dev` sha256 `9e37a2f34ef5` 三处一致、dev api 200；内置浏览器实测 dev 片库 5 张卡（FC2 539×539、259LUXU 441×539、MISM/JQJ 369×539、ABP-340 368×539）全部 `fit-tall` + computed `object-fit: cover`，卡片无 console 错误（仅一条 JAC-231 poster 404，系此前 PUT 测试序列中旧 URL 被当作换封面合法删除文件的 dev 沙箱残留，与本次无关，v2 不受影响）。未提交 git（等用户指令）。
+
+## 2026-12-19（封面目录按番号命名）
+- **存储目录从 `posters/{id}` 改为 `posters/{番号}`**（无番号回落 id）：文件系统直接可读可手动浏览，与番号查重口径一致。目录名唯一收敛点 `PosterFolderOf(code,id)`（非法字符清洗 + 截断 + 回落），全后端约 15 处写入/搬迁点收编——封面上传、附件上传、文件夹导入、刮削封面落盘（`SaveCoverFromDataUrlAsync` 改为先查番号再定目录）、剧照下载（`AddSamplesAsync` 补查番号）、对比应用、裁切与全局缩略图重生成（后两者改为沿用旧 thumb 的 URL 目录前缀，与命名规则解耦）。
+- **番号变更 → 目录跟随改名**：PUT /api/movies/{id} 里 code 变化（含后补/清空）时经 `TryRenamePosterFolder` 改目录并三处 URL 前缀重写（movies.poster/thumb + attachments.path）；Move 成功才改 URL，失败或目标被占保持现状、不阻塞编辑。删除/恢复/重号合并全部按「URL 反推实际目录」搬迁（`FolderFromUrls`），改名失败的历史分裂目录也不漏：删除前收齐规范目录 + id 目录 + URL 目录全部候选逐一挪进快照；老快照恢复出来是 id 目录时顺手升级到番号目录。
+- **存量一次性迁移** `MigratePosterFolders`：启动时把 active 且有番号的影片目录改名 + URL 重写，settings `poster_folders_migrated` 标记；排在重号合并之后（避免两行抢同一番号目录），每片独立 try/catch 不包大事务，失败不写标记下次重试，幂等。孤儿扫描从「只认数字 id 目录」放宽为「除 actors 外全部目录」，否则番号目录会被整体误报。
+- **验证**：单测新增 8 个（清洗/回落/截断/URL 反推/迁移重写/幂等/目标被占维持原状），128/128 全绿；dev 实机——6 目录全部改名为番号、三处 URL 重写、marker 落库，静态图片 200，体检 0 孤儿误报，删除→快照（快照内目录即番号名）→恢复往返完好（17 附件齐全），PUT 番号 JAC-231→JAC-231X→改回，目录与全部 URL 两次跟随改名。产物 sha256 `7ed85b7f648e` 三处一致；v2 已部署新 dll，下次启动自动迁移。
+
 ## 2026-12-19（cover 归一：ABP-340 基准、只缩放不裁切不补白）
 - **基准**：ABP-340 实测大 cover 800×539、小 cover 368×539，取**宽 800 / 高 539** 为归一基准（代码原先用的「卡片标准高 536」与真实值差 3px，基准片自己都不是不动点）。规则统一为 2×2 矩阵：横向大/小 cover 钉宽 800、竖向大/小 cover 钉高 539，ABP-340 在两条规则下均一个像素不动；正方形窗口走高基准（小源图放大倍率更低）。
 - **小 cover 不再补白**：`Api.Data.cs::MakeThumbnail` 删掉 `ResizeMode.Pad`/`PadColor.White`/`canvasH`，裁切窗口（单片 > 前缀规则 > 默认右 0.46 启发式，全部保留）之后按方向钉基准纯缩放。旧法在真实库 6 部里 3 部带烤进 JPEG 的上下白条（JAC-231/259LUXU-1826 各 ~43px、FC2 方图 ~84px 占全图 31%），像素级验过首末行纯白；重生成后 6 部首末行全部是内容像素。
