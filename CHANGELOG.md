@@ -1,5 +1,12 @@
 # 更新日志
 
+## 2026-12-27（刮削每小时配额：滚动窗口平滑限速）
+- **功能**（方案 A，用户确认）：设置「每小时上限」后队列按滚动 60 分钟窗口限速消化（300 ≈ 每 12 秒放行 1 个，全天不停即 7200/天），配合每日小批扩库到 14000+ 的长期目标。0=不限（默认），上限钳 3600；番号来源不变，仍走现有批量刮削一次入队。
+- **后端**：settings `scrape_hourly_quota` 走 `/api/scrape/config` 的 `hourlyQuota` 字段；`scrape_jobs.started_at` 启动迁移补列、`ClaimJobAsync` 认领时落库（窗口计数查库，**重启不清零**）；`JobWorkerLoopAsync` 认领改走 `ClaimWithQuotaAsync` 闸门——`QuotaWaitSeconds` 满员返回等待秒数（最老一条滑出窗口的剩余时间，单轮封顶 30s 响应暂停/配额修改），配额检查与认领在同一把信号量内（多 worker 同时过闸会整体超配额）。暂停优先（闸门内 paused 即退出）、限流冷却在闸门之外、自动重试回流任务同样过闸。`BuildJobsPayload` 附带 `quota`/`windowCount`，搭现有 2s 轮询不加新轮询。
+- **前端**：设置页「刮削」分页新增「每小时上限」输入（0=不限 · 最大 3600）+ 口径说明；刮削页进度行追加「本小时 x/y」（quota=0 隐藏）。PUT 各分支响应体不带 hourlyQuota，保存后本地按后端口径钳一遍。
+- **测试**：新增 `QuotaTests` 5 个（解析钳制、配额 0 直通、窗口未满/满员/窗口外不计、旧行空 started_at 不计、认领写 started_at 并计入窗口），144/144 全绿。
+- **验证**：`./build.sh --dev` sha256 `48148fa6655e` 三处一致、dev api 200；dev 实测——配额 1 时入队 2 个测试番号，第 1 条认领（started_at 落库、windowCount=1）、第 2 条被闸住保持 queued；改配额 0 后 30 秒内第 2 条被认领（windowCount=2）；UI 保存链路（设置页改 250 → 落库 250 → 刮削页显示「本小时 0/250」）与控制台零错误；测试任务已删、配额已复原 0。已知口径：删除/清空近 1 小时任务行会腾出配额。
+
 ## 2026-12-20（封面制作：编辑器重构 + 旋转）
 - **弹窗重构**（按用户截图指令）：标题「封面裁切 — 可视化调整」→「封面制作」，详情抽屉入口按钮「调整小 cover」→「封面制作」；删除红框说明区（优先级提示段 + 样本封面下拉，前缀范围编辑固定用首个匹配样本）；删除蓝框「小 cover 产出」画布与「输出 …」文案，侧栏只留卡片呈现。
 - **卡片呈现 = 片库实际显示**：产出栅格改走离屏 canvas → dataURL，喂给片库同款 `<div class="poster"><img @load="fitPoster">`——object-fit/fit-tall 完全由现有 CSS 与 load 切类决定，CSS 再改预览自动跟随；旧的 canvas 手算复刻（`renderCropPreview` 卡片分支）与 `cropOutText` computed 删除。

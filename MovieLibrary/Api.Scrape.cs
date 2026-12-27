@@ -33,7 +33,7 @@ public static partial class Api
     private const string CoverCropKey = "cover_crop";
     private const string ScrapeContentTypeKey = "scrape_content_type";
     private const string AmaneDefaultBase = "http://127.0.0.1:18000";
-    private record ScrapeConfigInput(string? AmaneBaseUrl, string? AmaneToken, string? AmaneExe, int? Concurrency, string? Backend, string? SidecarBaseUrl, string? ScrapeContentType);
+    private record ScrapeConfigInput(string? AmaneBaseUrl, string? AmaneToken, string? AmaneExe, int? Concurrency, string? Backend, string? SidecarBaseUrl, string? ScrapeContentType, int? HourlyQuota);
     private record ScrapeSamplesInput(string[]? Urls);
     private record MergeMediaInput(string[]? CoverUrls, string[]? StillUrls, bool ReplaceStills);
 
@@ -240,6 +240,38 @@ public static partial class Api
             ? Math.Min(n, MaxJobsConcurrency)
             : DefaultJobsConcurrency;
 
+    // 每小时配额：滚动 60 分钟窗口内最多认领的任务数（平滑限速，不是整点突发一批），0=不限（默认，旧行为不变）。
+    // 窗口计数基于 scrape_jobs.started_at（认领时落库），重启不清零；满员时 worker 异步等待最老一条滑出窗口。
+    private const string HourlyQuotaKey = "scrape_hourly_quota";
+    internal const int MaxHourlyQuota = 3600;
+
+    internal static int HourlyQuotaOf(SqliteConnection conn) =>
+        int.TryParse(SettingRaw(conn, HourlyQuotaKey), out var n) && n > 0
+            ? Math.Min(n, MaxHourlyQuota)
+            : 0;
+
+    internal static int HourlyQuota(Db db)
+    {
+        using var conn = db.Open();
+        return HourlyQuotaOf(conn);
+    }
+
+    // 返回 0=窗口有空位可认领；>0=需等待的秒数（最老认领滑出窗口的剩余时间，单轮封顶 30s 以响应暂停与配额修改）
+    internal static int QuotaWaitSeconds(SqliteConnection conn, int quota)
+    {
+        if (quota <= 0) return 0;
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT COUNT(*),
+                   COALESCE(strftime('%s', MIN(started_at)) + 3600 - strftime('%s', 'now', 'localtime'), 0)
+            FROM scrape_jobs
+            WHERE started_at <> '' AND started_at >= datetime('now', 'localtime', '-1 hour')
+            """;
+        using var r = cmd.ExecuteReader();
+        if (!r.Read() || r.GetInt32(0) < quota) return 0;
+        return Math.Clamp(r.GetInt32(1), 1, 30);
+    }
+
     // Amane 侧 worker 池默认 10 并发，串行跑队列等于只用一个槽
     private static void KickJobsRunner(Db db)
     {
@@ -274,7 +306,7 @@ public static partial class Api
             (int id, string code)? claim;
             try
             {
-                claim = await ClaimJobAsync(db);
+                claim = await ClaimWithQuotaAsync(db);
             }
             catch (Exception ex)
             {
@@ -572,18 +604,39 @@ public static partial class Api
     }
 
     // UPDATE...RETURNING 单语句完成出队与置位，并发 worker 不会认领到同一行
-    private static async Task<(int id, string code)?> ClaimJobAsync(Db db)
+    internal static async Task<(int id, string code)?> ClaimJobAsync(Db db)
     {
         using var conn = db.Open();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            UPDATE scrape_jobs SET status='running'
+            UPDATE scrape_jobs SET status='running', started_at=datetime('now','localtime')
             WHERE id = (SELECT id FROM scrape_jobs WHERE status='queued' ORDER BY id LIMIT 1)
             RETURNING id, code
             """;
         using var r = await cmd.ExecuteReaderAsync();
         if (!await r.ReadAsync()) return null;
         return (r.GetInt32(0), r.GetString(1));
+    }
+
+    private static readonly SemaphoreSlim _quotaGate = new(1, 1);
+
+    // 配额检查与认领在同一把锁内完成：多 worker 同时过闸会整体超出配额（最多超并发数），认领串行化后窗口计数才精确
+    private static async Task<(int id, string code)?> ClaimWithQuotaAsync(Db db)
+    {
+        while (!JobsPaused)
+        {
+            int waitSec;
+            await _quotaGate.WaitAsync();
+            try
+            {
+                using var conn = db.Open();
+                waitSec = QuotaWaitSeconds(conn, HourlyQuotaOf(conn));
+                if (waitSec == 0) return await ClaimJobAsync(db);
+            }
+            finally { _quotaGate.Release(); }
+            await Task.Delay(TimeSpan.FromSeconds(waitSec));
+        }
+        return null;
     }
 
     private static async Task FinishJobAsync(Db db, int id, ScrapeAutoResult res)
@@ -659,7 +712,21 @@ public static partial class Api
         var done = counts.GetValueOrDefault("done");
         // 已取消不单列计数，与失败合并成一个数字（行内仍按 status 区分展示）
         var fail = counts.GetValueOrDefault("fail") + counts.GetValueOrDefault("cancelled");
-        return new { items, paused = JobsPaused, counts = new { running, queued, hold, done, fail }, total = counts.Values.Sum() };
+        int windowCount;
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT COUNT(*) FROM scrape_jobs WHERE started_at <> '' AND started_at >= datetime('now','localtime','-1 hour')";
+            windowCount = Convert.ToInt32(cmd.ExecuteScalar());
+        }
+        return new
+        {
+            items,
+            paused = JobsPaused,
+            counts = new { running, queued, hold, done, fail },
+            total = counts.Values.Sum(),
+            quota = HourlyQuotaOf(conn),
+            windowCount
+        };
     }
 
     private static string PostersDirStatic = "";

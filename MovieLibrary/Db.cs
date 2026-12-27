@@ -131,6 +131,7 @@ public sealed class Db
                 movie_id INTEGER,
                 error_kind TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+                started_at TEXT NOT NULL DEFAULT '',
                 finished_at TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS import_jobs(
@@ -296,6 +297,13 @@ public sealed class Db
         {
             using var alter = conn.CreateCommand();
             alter.CommandText = "ALTER TABLE scrape_jobs ADD COLUMN error_kind TEXT NOT NULL DEFAULT ''";
+            alter.ExecuteNonQuery();
+        }
+        // 认领时刻：每小时配额闸门的滚动窗口按它计数（重启不清零），旧行留空串不计入
+        if (!jobCols.Contains("started_at"))
+        {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE scrape_jobs ADD COLUMN started_at TEXT NOT NULL DEFAULT ''";
             alter.ExecuteNonQuery();
         }
         using var attInfo = conn.CreateCommand();

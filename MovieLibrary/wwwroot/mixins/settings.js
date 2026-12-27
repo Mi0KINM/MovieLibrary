@@ -51,13 +51,14 @@ window.MlSettingsMixin = {
         this.scrape = { code: code || '', ct: '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [], trace: null };
       },
       async loadSettings() {
-        this.scrapeCfg = { amaneBaseUrl: AMANE_BASE, amaneToken: '', amaneExe: '', concurrency: 4, backend: 'sidecar', scrapeContentType: '', busy: false, ok: null, msg: '' };
+        this.scrapeCfg = { amaneBaseUrl: AMANE_BASE, amaneToken: '', amaneExe: '', concurrency: 4, hourlyQuota: 0, backend: 'sidecar', scrapeContentType: '', busy: false, ok: null, msg: '' };
         try {
           const r = await api('/api/scrape/config');
           this.scrapeCfg.amaneBaseUrl = r.amaneBaseUrl || AMANE_BASE;
           this.scrapeCfg.amaneToken = r.amaneToken || '';
           this.scrapeCfg.amaneExe = r.amaneExe || '';
           this.scrapeCfg.concurrency = r.concurrency || 4;
+          this.scrapeCfg.hourlyQuota = r.hourlyQuota || 0;
           if (r.backend === 'amane' || r.backend === 'sidecar') this.scrapeCfg.backend = r.backend;
           this.scrapeCfg.scrapeContentType = r.scrapeContentType || '';
         } catch (e) { this.scrapeCfg.msg = e.message; this.scrapeCfg.ok = false; }
@@ -333,11 +334,13 @@ window.MlSettingsMixin = {
         this.scrapeCfg.busy = true;
         this.scrapeCfg.msg = '';
         try {
-          const r = await apiPut('/api/scrape/config', { backend: this.scrapeCfg.backend, amaneBaseUrl: this.scrapeCfg.amaneBaseUrl, amaneToken: this.scrapeCfg.amaneToken, amaneExe: this.scrapeCfg.amaneExe, concurrency: Number(this.scrapeCfg.concurrency) || 4, scrapeContentType: this.scrapeCfg.scrapeContentType || '' });
+          const r = await apiPut('/api/scrape/config', { backend: this.scrapeCfg.backend, amaneBaseUrl: this.scrapeCfg.amaneBaseUrl, amaneToken: this.scrapeCfg.amaneToken, amaneExe: this.scrapeCfg.amaneExe, concurrency: Number(this.scrapeCfg.concurrency) || 4, scrapeContentType: this.scrapeCfg.scrapeContentType || '', hourlyQuota: Math.min(Math.max(Number(this.scrapeCfg.hourlyQuota) || 0, 0), 3600) });
           this.scrapeCfg.ok = r.ok;
           this.scrapeCfg.msg = r.message;
           if (r.amaneBaseUrl) this.scrapeCfg.amaneBaseUrl = r.amaneBaseUrl;
           this.scrapeCfg.concurrency = r.concurrency;
+          // PUT 各分支响应体不带 hourlyQuota，本地按后端口径钳一遍即可（后端已落库同值）
+          this.scrapeCfg.hourlyQuota = Math.min(Math.max(Number(this.scrapeCfg.hourlyQuota) || 0, 0), 3600);
           await this.loadSidecar();
         } catch (e) {
           this.scrapeCfg.ok = false;

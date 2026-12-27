@@ -1131,6 +1131,7 @@ public static partial class Api
                 amaneToken = db.GetSetting(AmaneTokenKey, ""),
                 amaneExe = db.GetSetting(AmaneExeKey, ""),
                 concurrency = JobsConcurrency(db),
+                hourlyQuota = HourlyQuota(db),
                 paused = JobsPaused,
                 backend = BackendOf(db),
                 sidecarBaseUrl = SidecarBase(db),
@@ -1147,6 +1148,7 @@ public static partial class Api
             if (input.AmaneToken is not null) db.SetSetting(AmaneTokenKey, input.AmaneToken.Trim());
             if (input.AmaneExe is not null) db.SetSetting(AmaneExeKey, input.AmaneExe.Trim());
             if (input.Concurrency is int cq) db.SetSetting(JobsConcurrencyKey, Math.Clamp(cq, 1, MaxJobsConcurrency).ToString());
+            if (input.HourlyQuota is int hq) db.SetSetting(HourlyQuotaKey, Math.Clamp(hq, 0, MaxHourlyQuota).ToString());
             if (input.ScrapeContentType is not null) db.SetSetting(ScrapeContentTypeKey, NormalizeContentType(input.ScrapeContentType));
             var concurrency = JobsConcurrency(db);
             _amaneHealthyAt = DateTime.MinValue;

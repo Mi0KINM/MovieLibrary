@@ -696,6 +696,12 @@
         </div>
 
         <div class="st-sec">
+          <h4>每小时上限<span class="st-sub">0=不限 · 最大 3600</span></h4>
+          <input class="st-num" v-model.number="scrapeCfg.hourlyQuota" type="number" min="0" max="3600" step="50" @keyup.enter="saveScrapeConfig">
+          <p class="imp-hint">滚动 60 分钟窗口内最多开刮的任务数，队列按此节奏平滑消化（300 ≈ 每 12 秒放行 1 个，全天不停即 7200/天）；0 表示不限速。窗口按认领时刻计数、重启不清零；暂停与站点限流冷却期间不消耗配额，改完上限对正在排队的批次即时生效。</p>
+        </div>
+
+        <div class="st-sec">
           <h4>批量内容类型<span class="st-sub">默认自动</span></h4>
           <select class="sc-ct wide" v-model="scrapeCfg.scrapeContentType">
             <option value="">自动推断（按番号前缀逐条判定）</option>
@@ -988,7 +994,7 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9.5 9.5l5 5M14.5 9.5l-5 5"/></svg>
         </button>
         <span class="sj-paused" v-if="jobsPaused">暂停中</span>
-        <span class="tm-stats">进度 {{ jobsFinished }} / {{ jobTotal }} · 进行中 {{ jobCounts.running }} · 排队 {{ jobCounts.queued }} · 暂缓 {{ jobCounts.hold }} · 失败 {{ jobCounts.fail }}</span>
+        <span class="tm-stats">进度 {{ jobsFinished }} / {{ jobTotal }} · 进行中 {{ jobCounts.running }} · 排队 {{ jobCounts.queued }} · 暂缓 {{ jobCounts.hold }} · 失败 {{ jobCounts.fail }}<template v-if="jobQuota"> · 本小时 {{ jobWindow }}/{{ jobQuota }}</template></span>
       </div>
       <div class="sj-paste">
         <textarea class="sj-ta" rows="3" v-model="jobAdd" placeholder="输入番号，每行一个或空格 / 逗号分隔，如 SSNI-111 ABP-440" @keydown.ctrl.enter="addJobInput"></textarea>
