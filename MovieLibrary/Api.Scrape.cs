@@ -80,7 +80,7 @@ public static partial class Api
 
     private record ScrapeAutoInput(string? Code, string? ContentType = "");
 
-    private record ScrapeJobsInput(string[]? Codes);
+    private record ScrapeJobsInput(string[]? Codes, bool Force = false);
 
     private record ScrapeJobsClearInput(string? Status);
 
@@ -296,6 +296,7 @@ public static partial class Api
             using var c2 = chk.CreateCommand();
             c2.CommandText = "SELECT 1 FROM scrape_jobs WHERE status IN('queued','running') LIMIT 1";
             if (c2.ExecuteScalar() is not null) KickJobsRunner(db);
+            else await ProcessDupJobs(db); // 队列排空：统一处理重复番号挂起任务的剧照补全
         });
     }
 
@@ -315,6 +316,19 @@ public static partial class Api
             }
             if (claim is null) return;
             var (id, code) = claim.Value;
+            // 本地判重（纯查库，不打站点）：番号已在库 → 挂起为 dup，批次排空后统一查剧照补全。
+            // force=1（详情页手动重刮）不延后，仍走完整元数据重刮
+            int dupMovie = -1;
+            try
+            {
+                using var dconn = db.Open();
+                dupMovie = TryDeferDupJob(dconn, id, code);
+            }
+            catch (Exception ex)
+            {
+                Log.Info($"刮削任务 #{id} 判重失败，按正常刮削处理：" + RootMsg(ex));
+            }
+            if (dupMovie >= 0) continue;
             var cts = new CancellationTokenSource();
             _jobCancels[id] = cts;
             var cancelled = false;
@@ -363,6 +377,118 @@ public static partial class Api
             : "UPDATE scrape_jobs SET status='queued' WHERE id=$id AND status='hold'";
         cmd.Parameters.AddWithValue("$id", id);
         return cmd.ExecuteNonQuery() > 0;
+    }
+
+    // ── 批量刮削的重复番号延后处理 ──────────────────────────────────────────
+    // 认领后、网络 lookup 前本地判重：番号已在库 → 任务挂起为 dup（不打站点、不刮元数据），
+    // started_at 清回空串把配额槽位退掉（没发生元数据刮削就不该占每小时配额）。
+    // 队列排空后由 ProcessDupJobs 统一检查剧照完整性并补全。返回挂起的 movie_id，-1=未挂起。
+    internal static int TryDeferDupJob(SqliteConnection conn, int jobId, string code)
+    {
+        using (var chk = conn.CreateCommand())
+        {
+            chk.CommandText = "SELECT force FROM scrape_jobs WHERE id=$id AND status='running'";
+            chk.Parameters.AddWithValue("$id", jobId);
+            var v = chk.ExecuteScalar();
+            if (v is null or DBNull || Convert.ToInt64(v) == 1) return -1;
+        }
+        var existing = FindActiveMovieByCode(conn, NormCode(code));
+        if (existing is null) return -1;
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            UPDATE scrape_jobs SET status='dup', movie_id=$m, message='重复番号：批次结束后检查剧照', started_at=''
+            WHERE id=$id AND status='running' AND force=0
+            """;
+        cmd.Parameters.AddWithValue("$m", existing.Value.Id);
+        cmd.Parameters.AddWithValue("$id", jobId);
+        return cmd.ExecuteNonQuery() > 0 ? (int)existing.Value.Id : -1;
+    }
+
+    private static int _dupPass;
+
+    // 批次排空后统一处理 dup 任务：pending_samples 非空 → 补下失败剧照；空 → 视为完整跳过。
+    // 只拉图不刮元数据，不占每小时配额（与设置页批量补下同口径）；暂停即中止，
+    // dup 行持久在库，resume / 下次排空 / 重启后前端轮询踢 runner 都会续跑。幂等：
+    // 补下成功后 pending 清空，重复处理只会得到「剧照完整，跳过」。
+    internal static async Task ProcessDupJobs(Db db)
+    {
+        if (Interlocked.CompareExchange(ref _dupPass, 1, 0) != 0) return;
+        var touched = false;
+        try
+        {
+            while (!JobsPaused)
+            {
+                (int job, int movie)? next = null;
+                using (var conn = db.Open())
+                using (var cmd = conn.CreateCommand())
+                {
+                    cmd.CommandText = "SELECT id, COALESCE(movie_id,-1) FROM scrape_jobs WHERE status='dup' ORDER BY id LIMIT 1";
+                    using var r = cmd.ExecuteReader();
+                    if (r.Read()) next = (r.GetInt32(0), r.GetInt32(1));
+                }
+                if (next is null) break;
+                await ProcessOneDupJobAsync(db, next.Value.job, next.Value.movie);
+                touched = true;
+            }
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _dupPass, 0);
+        }
+        if (touched) BumpMeta();
+    }
+
+    private static async Task ProcessOneDupJobAsync(Db db, int jobId, int movieId)
+    {
+        try
+        {
+            using var conn = db.Open();
+            var movie = movieId >= 0 ? GetMovie(conn, movieId) : null;
+            if (movie is null)
+            {
+                MarkDupJobDone(conn, jobId, "", 0, "影片已删除，跳过");
+                return;
+            }
+            if (ReadPendingSamples(conn, movieId).Length == 0)
+            {
+                MarkDupJobDone(conn, jobId, movie.Title, 0, "剧照完整，跳过");
+                return;
+            }
+            var added = await AddSamplesAsync(conn, movieId, [], AmaneBase(db), AmaneToken(db));
+            var remain = ReadPendingSamples(conn, movieId).Length;
+            MarkDupJobDone(conn, jobId, movie.Title, added,
+                remain > 0 ? $"已补 {added} 张剧照，仍缺 {remain}" : $"已补 {added} 张剧照");
+        }
+        catch (Exception ex)
+        {
+            // 补下异常（网络全断等）落 fail 列，用户可见可手动重试；重试再入队时番号仍在库会重新挂 dup
+            Log.Info($"挂起任务 #{jobId} 补剧照失败：" + RootMsg(ex));
+            try
+            {
+                using var conn = db.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "UPDATE scrape_jobs SET status='fail', message=$m, finished_at=datetime('now','localtime') WHERE id=$id AND status='dup'";
+                cmd.Parameters.AddWithValue("$m", "补剧照失败：" + RootMsg(ex));
+                cmd.Parameters.AddWithValue("$id", jobId);
+                cmd.ExecuteNonQuery();
+            }
+            catch { }
+        }
+    }
+
+    private static void MarkDupJobDone(SqliteConnection conn, int jobId, string title, int stills, string message)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            UPDATE scrape_jobs SET status='done', title=$t, stills=$s, message=$m, updated=0,
+                finished_at=datetime('now','localtime')
+            WHERE id=$id AND status='dup'
+            """;
+        cmd.Parameters.AddWithValue("$t", title);
+        cmd.Parameters.AddWithValue("$s", stills);
+        cmd.Parameters.AddWithValue("$m", message);
+        cmd.Parameters.AddWithValue("$id", jobId);
+        cmd.ExecuteNonQuery();
     }
 
     // 失败列「全部恢复」：与单条 retry 同一套字段重置，fail 与 cancelled 一起回队列；
@@ -597,7 +723,7 @@ public static partial class Api
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             UPDATE scrape_jobs SET status='cancelled', message='已取消', finished_at=datetime('now','localtime')
-            WHERE id=$id AND status IN('queued','hold','running')
+            WHERE id=$id AND status IN('queued','hold','running','dup')
             """;
         cmd.Parameters.AddWithValue("$id", id);
         cmd.ExecuteNonQuery();
@@ -684,7 +810,7 @@ public static partial class Api
             cmd.CommandText = """
                 SELECT id, code, status, covers, stills, title, message, updated, movie_id, created_at, finished_at, error_kind
                 FROM scrape_jobs
-                ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'hold' THEN 2 WHEN 'fail' THEN 3 WHEN 'cancelled' THEN 4 ELSE 5 END, id DESC
+                ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'hold' THEN 2 WHEN 'dup' THEN 3 WHEN 'fail' THEN 4 WHEN 'cancelled' THEN 5 ELSE 6 END, id DESC
                 LIMIT $lim
                 """;
             cmd.Parameters.AddWithValue("$lim", JobsListLimit);
@@ -709,6 +835,7 @@ public static partial class Api
         var running = counts.GetValueOrDefault("running");
         var queued = counts.GetValueOrDefault("queued");
         var hold = counts.GetValueOrDefault("hold");
+        var dup = counts.GetValueOrDefault("dup");
         var done = counts.GetValueOrDefault("done");
         // 已取消不单列计数，与失败合并成一个数字（行内仍按 status 区分展示）
         var fail = counts.GetValueOrDefault("fail") + counts.GetValueOrDefault("cancelled");
@@ -722,7 +849,7 @@ public static partial class Api
         {
             items,
             paused = JobsPaused,
-            counts = new { running, queued, hold, done, fail },
+            counts = new { running, queued, hold, dup, done, fail },
             total = counts.Values.Sum(),
             quota = HourlyQuotaOf(conn),
             windowCount
@@ -964,11 +1091,19 @@ public static partial class Api
 
     private static async Task<int> AddSamplesAsync(SqliteConnection conn, int id, string[] urls, string amaneBase, string amaneToken, CancellationToken tok = default)
     {
-        var list = urls.Where(u => !string.IsNullOrWhiteSpace(u) && u.StartsWith("http")).ToArray();
+        // 存量 pending（历次下载失败的 URL）并入本轮下载列表：重刮/补录/批量补下都能补旧缺，
+        // 即使元数据侧已不再返回这些 URL
+        var oldPending = ReadPendingSamples(conn, id);
+        var list = urls.Concat(oldPending)
+            .Where(u => !string.IsNullOrWhiteSpace(u) && u.StartsWith("http"))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
         if (list.Length == 0) return 0;
         var existing = ReadAttachments(conn, id);
         var sort = existing.Length;
-        var downloaded = new HashSet<string>(existing.Select(a => a.SourceUrl).Where(s => s.Length > 0), StringComparer.OrdinalIgnoreCase);
+        // savedUrls 只含已落库附件；downloaded 是它的可变副本，兼做本轮尝试去重（两者不能共用，否则失败 URL 会被自己挤掉）
+        var savedUrls = new HashSet<string>(existing.Select(a => a.SourceUrl).Where(s => s.Length > 0), StringComparer.OrdinalIgnoreCase);
+        var downloaded = new HashSet<string>(savedUrls, StringComparer.OrdinalIgnoreCase);
         string? code;
         using (var cq = conn.CreateCommand())
         {
@@ -1003,6 +1138,8 @@ public static partial class Api
             return s;
         }
         var added = 0;
+        var resolved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var failed = new List<string>();
         var pending = list.Where(u => downloaded.Add(u)).ToArray();
         using var sem = new SemaphoreSlim(6);
         var fetches = pending.Select(async u =>
@@ -1025,16 +1162,124 @@ public static partial class Api
         foreach (var (u, bytes) in fetched)
         {
             tok.ThrowIfCancellationRequested();
-            if (bytes is null || bytes.Length == 0) continue;
-            if (!HashesFor(bytes.Length).Add(Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(bytes)))) continue;
+            // 失败（超时/限流/非回环外链跳过）记账：未成功的 URL 进 pending 清单，等重刮或批量补下自动重试
+            if (bytes is null || bytes.Length == 0) { failed.Add(u); continue; }
+            // 同图（内容哈希重复）已存在视为已解决：再下也还是跳过，不留 pending
+            if (!HashesFor(bytes.Length).Add(Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(bytes)))) { resolved.Add(u); continue; }
             var ext = ExtFromBytes(bytes);
             var name = $"hl_{DateTimeOffset.Now.ToUnixTimeMilliseconds()}_{sort}{ext}";
             await File.WriteAllBytesAsync(Path.Combine(dir, name), bytes);
             InsertAttachmentRow(conn, new AttachmentDto(0, id, ext == ".gif" ? "gif" : "image", $"/posters/{folder}/" + name, sort, u));
             sort++;
             added++;
+            resolved.Add(u);
         }
+        // 新 pending = (旧 pending ∪ 本轮失败) − 本轮已解决 − 已落附件的 URL；全部成功写回 '[]'。
+        // 取消（tok）抛异常时不落账：旧 pending 原样保留，下次补下仍在
+        WritePendingSamples(conn, id, MergePendingSamples(oldPending, failed, resolved, savedUrls));
         return added;
+    }
+
+    // ===== 缺失剧照记账：movies.pending_samples（JSON URL 数组）=====
+    internal static string[] ParsePendingList(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return [];
+        try { return JsonSerializer.Deserialize<string[]>(json) ?? []; }
+        catch { return []; }
+    }
+
+    internal static string[] ReadPendingSamples(SqliteConnection conn, int id)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT pending_samples FROM movies WHERE id=$id";
+        cmd.Parameters.AddWithValue("$id", id);
+        return ParsePendingList(cmd.ExecuteScalar() as string ?? "");
+    }
+
+    private static void WritePendingSamples(SqliteConnection conn, int id, string[] pending)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE movies SET pending_samples=$p WHERE id=$id";
+        cmd.Parameters.AddWithValue("$p", pending.Length == 0 ? "[]" : JsonSerializer.Serialize(pending));
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.ExecuteNonQuery();
+    }
+
+    // 纯函数供单测直调：新 pending = (旧 ∪ 失败) − 已解决 − 已落库，保序去重、只留 http URL
+    internal static string[] MergePendingSamples(string[] oldPending, IEnumerable<string> failed, IEnumerable<string> resolved, IEnumerable<string> saved)
+    {
+        var drop = new HashSet<string>(resolved, StringComparer.OrdinalIgnoreCase);
+        foreach (var u in saved) if (u.Length > 0) drop.Add(u);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var result = new List<string>();
+        foreach (var u in oldPending.Concat(failed))
+            if (u.StartsWith("http") && !drop.Contains(u) && seen.Add(u)) result.Add(u);
+        return result.ToArray();
+    }
+
+    internal static List<int> PendingSampleMovieIds(SqliteConnection conn)
+    {
+        var ids = new List<int>();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT id FROM movies WHERE deleted_at IS NULL AND pending_samples NOT IN('', '[]') ORDER BY id";
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) ids.Add(r.GetInt32(0));
+        return ids;
+    }
+
+    // ===== 批量补下缺失剧照：与 StartRegenThumbs 同款后台任务壳（Interlocked 单例、自带连接、进度轮询）=====
+    // 只重新下载图片、不动元数据，不走 scrape_jobs 也不占每小时配额；影片间串行、片内沿用并发 6
+    private static int _samplesRetryRunning, _samplesRetryTotal, _samplesRetryDone, _samplesRetryAdded;
+    private static string _samplesRetryStartedAt = "", _samplesRetryFinishedAt = "";
+
+    internal static object SamplesRetryStatus => new
+    {
+        running = Volatile.Read(ref _samplesRetryRunning) == 1,
+        total = _samplesRetryTotal,
+        done = _samplesRetryDone,
+        added = _samplesRetryAdded,
+        startedAt = _samplesRetryStartedAt,
+        finishedAt = _samplesRetryFinishedAt,
+    };
+
+    internal static (bool started, int total) StartSamplesRetry(Db db)
+    {
+        List<int> ids;
+        using (var conn = db.Open()) ids = PendingSampleMovieIds(conn);
+        if (Volatile.Read(ref _samplesRetryRunning) == 1) return (false, Volatile.Read(ref _samplesRetryTotal));
+        if (ids.Count == 0) return (false, 0);
+        if (Interlocked.CompareExchange(ref _samplesRetryRunning, 1, 0) != 0) return (false, Volatile.Read(ref _samplesRetryTotal));
+        _samplesRetryTotal = ids.Count;
+        _samplesRetryDone = 0;
+        _samplesRetryAdded = 0;
+        _samplesRetryStartedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+        _samplesRetryFinishedAt = "";
+        _ = Task.Run(async () =>
+        {
+            var added = 0;
+            try
+            {
+                var amaneBase = AmaneBase(db);
+                var amaneToken = AmaneToken(db);
+                // 自带连接：请求作用域的那个在 POST 返回后就没了；逐片串行复用（顺序访问，非并发）
+                using var conn = db.Open();
+                foreach (var id in ids)
+                {
+                    try { added += await AddSamplesAsync(conn, id, [], amaneBase, amaneToken); }
+                    catch (Exception ex) { Log.Info($"补下影片 #{id} 剧照失败：" + RootMsg(ex)); }
+                    _samplesRetryAdded = added;
+                    Interlocked.Increment(ref _samplesRetryDone);
+                }
+            }
+            catch (Exception ex) { Log.Error("批量补下剧照失败", ex); }
+            finally
+            {
+                _samplesRetryFinishedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                Interlocked.Exchange(ref _samplesRetryRunning, 0);
+                Log.Info($"批量补下剧照完成：{added} 张（共 {_samplesRetryTotal} 部影片）");
+            }
+        });
+        return (true, ids.Count);
     }
 
     // 返回是否真正落盘封面：数据 URL 非法/空字节/异常时早退返回 false，调用方据此计数，避免 covers 虚增

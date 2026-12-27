@@ -63,6 +63,7 @@ window.MlSettingsMixin = {
           this.scrapeCfg.scrapeContentType = r.scrapeContentType || '';
         } catch (e) { this.scrapeCfg.msg = e.message; this.scrapeCfg.ok = false; }
         this.loadSidecar();
+        this.loadSamplesRetry();
         this.cropCfg = { rules: [], busy: false, ok: null, msg: '' };
         try {
           const c = await api('/api/cover-crop');
@@ -348,6 +349,43 @@ window.MlSettingsMixin = {
         } finally {
           this.scrapeCfg.busy = false;
         }
+      },
+      // ===== 缺失剧照补下：批量后台任务 + 单片同步补下 =====
+      async loadSamplesRetry() {
+        try {
+          const s = await api('/api/scrape/samples-retry');
+          this.samplesRetry = { running: !!s.running, total: s.total || 0, done: s.done || 0, added: s.added || 0 };
+          if (this.samplesRetry.running && !this.samplesRetryTimer)
+            this.samplesRetryTimer = setInterval(() => this.loadSamplesRetry(), 2000);
+          if (!this.samplesRetry.running && this.samplesRetryTimer) {
+            clearInterval(this.samplesRetryTimer);
+            this.samplesRetryTimer = null;
+          }
+        } catch (e) { this.pollErr('剧照补下进度轮询', e); }
+      },
+      async startSamplesRetry() {
+        try {
+          const r = await apiPost('/api/scrape/samples-retry');
+          if (!r.started && !r.total) { this.showToast('没有缺失剧照的影片'); return; }
+          await this.loadSamplesRetry();
+          if (r.started) this.showToast(`开始补下 ${r.total} 部影片的缺失剧照`);
+        } catch (e) { this.showToast(e.message); }
+      },
+      async retryMovieSamples() {
+        if (!this.detail || this.attRetryBusy) return;
+        const id = this.detail.id;
+        this.attRetryBusy = true;
+        try {
+          const r = await apiPost(`/api/movies/${id}/samples-retry`, undefined, 300000);
+          this.showToast(r.added > 0 ? `已补下 ${r.added} 张剧照` + (r.remaining ? `，仍缺失 ${r.remaining} 张` : '')
+            : (r.remaining ? `未能补下，仍缺失 ${r.remaining} 张（源站不可达或已失效）` : '没有缺失的剧照'));
+          // 抽屉与列表行可能共用同一对象，详情重新拉取后把列表行也换掉，徽章与剧照数即时更新
+          const fresh = await api('/api/movies/' + id);
+          if (this.detail && this.detail.id === id) this.detail = fresh;
+          const i = this.movies.findIndex(m => m.id === id);
+          if (i >= 0) this.movies[i] = fresh;
+        } catch (e) { this.showToast(e.message); }
+        finally { this.attRetryBusy = false; }
       },
       // sidecar 插件状态：GET 只探测不拉起，启停走 POST
       async loadSidecar() {

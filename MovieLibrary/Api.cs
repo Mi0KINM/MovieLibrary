@@ -1347,8 +1347,9 @@ public static partial class Api
             foreach (var c in codes)
             {
                 using var cmd = conn.CreateCommand();
-                cmd.CommandText = "INSERT INTO scrape_jobs(code, status) VALUES($c,'queued')";
+                cmd.CommandText = "INSERT INTO scrape_jobs(code, status, force) VALUES($c,'queued',$f)";
                 cmd.Parameters.AddWithValue("$c", c);
+                cmd.Parameters.AddWithValue("$f", input.Force ? 1 : 0);
                 cmd.ExecuteNonQuery();
             }
             KickJobsRunner(db);
@@ -1415,7 +1416,7 @@ public static partial class Api
             chk.Parameters.AddWithValue("$id", id);
             var st = chk.ExecuteScalar() as string;
             if (st is null) return Results.NotFound();
-            if ((st is "queued" or "hold" or "running") && !CancelRunningJob(id)) MarkJobCancelled(conn, id);
+            if ((st is "queued" or "hold" or "running" or "dup") && !CancelRunningJob(id)) MarkJobCancelled(conn, id);
             return Results.Ok(BuildJobsPayload(conn));
         });
 
@@ -1425,7 +1426,7 @@ public static partial class Api
             var ids = new List<int>();
             using (var cmd = conn.CreateCommand())
             {
-                cmd.CommandText = "SELECT id FROM scrape_jobs WHERE status IN('queued','hold','running')";
+                cmd.CommandText = "SELECT id FROM scrape_jobs WHERE status IN('queued','hold','running','dup')";
                 using var r = cmd.ExecuteReader();
                 while (r.Read()) ids.Add(r.GetInt32(0));
             }
@@ -1465,6 +1466,25 @@ public static partial class Api
             var added = await AddSamplesAsync(conn, id, input.Urls ?? [], AmaneBase(db), AmaneToken(db));
             return Results.Ok(new { added });
         });
+
+        // 单片补下缺失剧照：只按 pending_samples 清单补图，不碰元数据
+        app.MapPost("/api/movies/{id:int}/samples-retry", async (int id) =>
+        {
+            using var conn = db.Open();
+            if (GetMovie(conn, id) is null) return Results.NotFound();
+            if (ReadPendingSamples(conn, id).Length == 0) return Results.Ok(new { added = 0, remaining = 0 });
+            var added = await AddSamplesAsync(conn, id, [], AmaneBase(db), AmaneToken(db));
+            var remaining = ReadPendingSamples(conn, id).Length;
+            return Results.Ok(new { added, remaining });
+        });
+
+        // 批量补下缺失剧照：POST 启动后台任务（重复 POST 不叠加第二个），GET 轮询进度
+        app.MapPost("/api/scrape/samples-retry", () =>
+        {
+            var (started, total) = StartSamplesRetry(db);
+            return Results.Ok(new { started, total });
+        });
+        app.MapGet("/api/scrape/samples-retry", () => Results.Ok(SamplesRetryStatus));
 
         // 对比来源：sidecar 各站并行取原始元数据；附本条上次入库的逐字段来源作对话框基线
         app.MapGet("/api/compare", async (string? code, int? id, CancellationToken tok) =>

@@ -130,6 +130,7 @@ public sealed class Db
                 updated INTEGER NOT NULL DEFAULT 0,
                 movie_id INTEGER,
                 error_kind TEXT NOT NULL DEFAULT '',
+                force INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
                 started_at TEXT NOT NULL DEFAULT '',
                 finished_at TEXT NOT NULL DEFAULT ''
@@ -288,6 +289,13 @@ public sealed class Db
                 alter.CommandText = $"ALTER TABLE movies ADD COLUMN {name} TEXT NOT NULL DEFAULT '{{}}'";
                 alter.ExecuteNonQuery();
             }
+        // 待补剧照：刮削时下载失败的剧照 URL 清单（JSON 数组），重刮/补下时自动并入下载列表
+        if (!cols.Contains("pending_samples"))
+        {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE movies ADD COLUMN pending_samples TEXT NOT NULL DEFAULT '[]'";
+            alter.ExecuteNonQuery();
+        }
         using var jobInfo = conn.CreateCommand();
         jobInfo.CommandText = "PRAGMA table_info(scrape_jobs)";
         var jobCols = new HashSet<string>();
@@ -304,6 +312,13 @@ public sealed class Db
         {
             using var alter = conn.CreateCommand();
             alter.CommandText = "ALTER TABLE scrape_jobs ADD COLUMN started_at TEXT NOT NULL DEFAULT ''";
+            alter.ExecuteNonQuery();
+        }
+        // 强制重刮标记：详情页「重新刮削」入队的任务置 1，认领前的本地判重延后只作用于 force=0 的批量任务
+        if (!jobCols.Contains("force"))
+        {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE scrape_jobs ADD COLUMN force INTEGER NOT NULL DEFAULT 0";
             alter.ExecuteNonQuery();
         }
         using var attInfo = conn.CreateCommand();
@@ -476,7 +491,7 @@ public record MovieInput(string Title, int? Year, string? Director, string? Cast
 
 public record AttachmentDto(int Id, int MovieId, string Kind, string Path, int Sort, string SourceUrl = "");
 
-public record MovieDto(int Id, string Title, int? Year, string Director, string Cast, string Company, string Series, string Code, string ReleaseDate, int Duration, double Rating, string Review, string Poster, string Thumb, string[] Tags, string CreatedAt, AttachmentDto[] Attachments, string OriginalTitle = "", string Label = "", string Source = "", string Comment = "", double? CropX = null, double? CropW = null, int? CropRot = null, string[]? LockedFields = null);
+public record MovieDto(int Id, string Title, int? Year, string Director, string Cast, string Company, string Series, string Code, string ReleaseDate, int Duration, double Rating, string Review, string Poster, string Thumb, string[] Tags, string CreatedAt, AttachmentDto[] Attachments, string OriginalTitle = "", string Label = "", string Source = "", string Comment = "", double? CropX = null, double? CropW = null, int? CropRot = null, string[]? LockedFields = null, int SamplesPending = 0);
 
 public record MovieLocksInput(string?[]? Fields);
 

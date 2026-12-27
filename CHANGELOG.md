@@ -1,5 +1,20 @@
 # 更新日志
 
+## 2026-12-27（批量刮削：重复番号延后 + 批次结束补剧照）
+- **动机**：批量队列遇到库中已有番号原先照常走完整重刮（网络 lookup + 元数据合并 + 剧照重下），既烧每小时配额又打站点；用户要求重复番号先挂起、批次排空后只检查剧照完整性，缺则补、完整则跳过。
+- **后端**：worker 认领后、lookup 前本地判重 `TryDeferDupJob`（`FindActiveMovieByCode`+NormCode，纯查库）——已在库 → 任务挂新状态 `dup`（记 movie_id），**started_at 清空退掉配额槽位**。runner 尾部队列排空时跑 `ProcessDupJobs`（Interlocked 单例）：`pending_samples` 空 → done「剧照完整，跳过」；非空 → `AddSamplesAsync(conn,id,[])` 只补失败剧照（不占配额）→ done「已补 N 张剧照，仍缺 M」；影片已删 → done「影片已删除，跳过」；异常 → fail 可手动重试。暂停即中止、dup 行持久在库、幂等，重启后前端轮询踢 runner 续跑。**`scrape_jobs.force` 列**（建表 + 启动迁移）：详情页「重新刮削」入队带 `force:true` 不被延后（否则重刮会被库中自己永久挡掉），仍走完整元数据重刮并占配额；失败列「全部恢复」的任务若番号已在库同样转 dup。cancel/cancel-all/`MarkJobCancelled` 接受 dup 状态；`BuildJobsPayload` counts 增 `dup`、排序 dup 列 hold 之后。
+- **前端**：dup 行进「进行中」列，消息「重复番号：批次结束后检查剧照」，hold 钮禁用、cancel 可用；`jobCounts.dup` 出「待补剧照」芯片（进度行 + 列头）；已完成行的数字区带 message tooltip（跳过/已补 N 张可辨）；粘贴区提示改为「库中同番号自动挂起，批次结束后检查剧照、缺则补全」。
+- **测试**：新增 `DupDeferTests` 5 个（挂起并退配额槽、不在库/force/未认领不挂起、完整跳过、已删跳过、缺失补下仍失败保留 pending），154/154 全绿。
+- **验证**：`./build.sh --dev` sha256 `65b0710851e4` 三处一致、dev api 200；dev 实测——入队库中番号 ABP-340：任务秒挂 dup → 排空后 done「剧照完整，跳过」、windowCount 保持 0（不占配额）；注入失败 pending 后再入队：done「已补 0 张剧照，仍缺 1」、pending 保留；force:true 入队：真实重刮 done「已更新同番号条目」补 15 张剧照、windowCount=1（占配额）；暂停中 UI 实测 dup 行渲染、hold 禁用、cancel → 失败列「已取消」。测试任务/pending 已全部清理复原。
+
+## 2026-12-27（缺失剧照：失败记账 + 单片/批量补下）
+- **动机**：刮削时剧照下载失败（超时/限流/源站异常）原先静默 `continue`，失败 URL 不留任何记录，想补只能整片重刮（重拉元数据、浪费且可能碰字段）。
+- **记账**：`movies.pending_samples` 列（JSON URL 数组，建表 + 启动迁移 ALTER）。`AddSamplesAsync` 内部收口：开头并入存量 pending（三个调用点——主刮削/手动 scrape-samples/对比回填——零改动，重刮自动补旧缺）；结尾按「(旧 ∪ 本轮失败) − 已解决 − 已落附件」写回，全部成功清 `'[]'`。哈希重复（同图已存在）视为已解决不留账；取消时不落账、旧账保留。`savedUrls`/`downloaded` 拆成两个集合——downloaded 兼做尝试去重会收进失败 URL，共用会把失败账挤掉。`MovieDto.SamplesPending` 计数经三处 `SELECT m.*` 自动流入。
+- **补下**：单片 `POST /api/movies/{id}/samples-retry`（同步，`{added, remaining}`）；批量 `POST/GET /api/scrape/samples-retry`（StartRegenThumbs 同款后台壳：Interlocked 单例、自带连接、影片间串行片内并发 6、进度 2s 轮询），只拉图不动元数据、不走 scrape_jobs 不占每小时配额。
+- **前端**：抽屉剧照标题旁 `.att-pending` 徽章「缺失 N」+ 补下按钮（成功后重拉详情并同步列表行）；设置页「刮削」分页新增「缺失剧照补下」区块（按钮 + 进度行 `进度 x/y · 已补下 n 张`，进分页拉一次状态、跑起来才开 2s 轮询）。
+- **测试**：新增 `SamplesPendingTests` 5 个（ParsePendingList 合法/非法/空、Merge 并集减集保序去重、全部成功为空/非 http 过滤/已落库剔除、读回与选片含已删除影片排除、损坏 JSON 不炸），149/149 全绿。
+- **验证**：`./build.sh --dev` sha256 `fd297de41fec` 三处一致、dev api 200；dev 实测——注入两部影片 pending（333 两条不可达 URL、335 一条回环可达 URL）：单片补下 333 回 `{added:0, remaining:2}` 账保留；批量补下 `total=2 done=2 added=1`，335 pending 清 `'[]'`、附件 +1 且 source_url 带原始 URL 溯源，DTO samplesPending 333=2/335=0；内置浏览器实测抽屉徽章「缺失 2」+ 补下按钮 toast「未能补下，仍缺失 2 张（源站不可达或已失效）」、设置页批量按钮 → 「补下中…」+ 进度 0/1 → 完成 1/1、控制台零错误。测试附件/文件/pending 已全部清理复原。已知口径：pending 损坏 JSON 读回空（早退不炸）但批量扫描每轮空跑一次；非回环外链持续留 pending 直至代理可用。
+
 ## 2026-12-27（刮削每小时配额：滚动窗口平滑限速）
 - **功能**（方案 A，用户确认）：设置「每小时上限」后队列按滚动 60 分钟窗口限速消化（300 ≈ 每 12 秒放行 1 个，全天不停即 7200/天），配合每日小批扩库到 14000+ 的长期目标。0=不限（默认），上限钳 3600；番号来源不变，仍走现有批量刮削一次入队。
 - **后端**：settings `scrape_hourly_quota` 走 `/api/scrape/config` 的 `hourlyQuota` 字段；`scrape_jobs.started_at` 启动迁移补列、`ClaimJobAsync` 认领时落库（窗口计数查库，**重启不清零**）；`JobWorkerLoopAsync` 认领改走 `ClaimWithQuotaAsync` 闸门——`QuotaWaitSeconds` 满员返回等待秒数（最老一条滑出窗口的剩余时间，单轮封顶 30s 响应暂停/配额修改），配额检查与认领在同一把信号量内（多 worker 同时过闸会整体超配额）。暂停优先（闸门内 paused 即退出）、限流冷却在闸门之外、自动重试回流任务同样过闸。`BuildJobsPayload` 附带 `quota`/`windowCount`，搭现有 2s 轮询不加新轮询。

@@ -462,7 +462,8 @@ public static partial class Api
                 r.IsDBNull(r.GetOrdinal("crop_x")) ? null : r.GetDouble(r.GetOrdinal("crop_x")),
                 r.IsDBNull(r.GetOrdinal("crop_w")) ? null : r.GetDouble(r.GetOrdinal("crop_w")),
                 r.IsDBNull(r.GetOrdinal("crop_rot")) ? null : r.GetInt32(r.GetOrdinal("crop_rot")),
-                ParseLocks(r.GetString(r.GetOrdinal("locked_fields")))));
+                ParseLocks(r.GetString(r.GetOrdinal("locked_fields"))),
+                ParsePendingList(r.GetString(r.GetOrdinal("pending_samples"))).Length));
         }
         r.Close();
         if (list.Count == 0) return list;

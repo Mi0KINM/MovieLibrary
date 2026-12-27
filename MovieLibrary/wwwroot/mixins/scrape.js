@@ -17,7 +17,7 @@ window.MlScrapeMixin = {
           const prevDone = this.jobCounts.done;
           const prevActive = this.jobCounts.running + this.jobCounts.queued;
           this.scrapeJobs = data.items || [];
-          this.jobCounts = Object.assign({ running: 0, queued: 0, hold: 0, done: 0, fail: 0 }, data.counts || {});
+          this.jobCounts = Object.assign({ running: 0, queued: 0, hold: 0, dup: 0, done: 0, fail: 0 }, data.counts || {});
           this.jobTotal = data.total || 0;
           this.jobQuota = data.quota || 0;
           this.jobWindow = data.windowCount || 0;
@@ -81,7 +81,7 @@ window.MlScrapeMixin = {
         try { const d0 = await api('/api/scrape/jobs'); baseId = (d0.items || []).reduce((a, x) => Math.max(a, x.id), 0); } catch (e) { }
         this.detailScrape = { active: true, code };
         try {
-          const r = await apiPost('/api/scrape/jobs', { codes: [code] });
+          const r = await apiPost('/api/scrape/jobs', { codes: [code], force: true });
           this.showToast(r.added ? '重新刮削已排队：' + code : code + ' 已在刮削队列中');
         } catch (e) {
           this.stopDetailScrape();
@@ -247,7 +247,7 @@ window.MlScrapeMixin = {
         try { await apiPost(`/api/scrape/jobs/${j.id}/hold`); this.loadJobs(); } catch (e) { this.showToast(e.message); }
       },
       async cancelAllJobs() {
-        const n = this.jobCounts.running + this.jobCounts.queued + this.jobCounts.hold;
+        const n = this.jobCounts.running + this.jobCounts.queued + this.jobCounts.hold + this.jobCounts.dup;
         if (!n) return;
         if (!confirm(`取消全部 ${n} 个未完成任务？进行中的会直接中断。`)) return;
         try {

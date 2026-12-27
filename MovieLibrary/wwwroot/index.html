@@ -702,6 +702,13 @@
         </div>
 
         <div class="st-sec">
+          <h4>缺失剧照补下<span class="st-sub">只补图 · 不动元数据 · 不占每小时配额</span></h4>
+          <p class="imp-hint">刮削时剧照下载失败（超时/限流/源站异常）的 URL 会逐片记录进影片的待补清单，之后任何一次重刮或补录都自动并入重试；这里可以一键批量补下全部影片的缺失剧照。</p>
+          <button class="btn primary" :disabled="samplesRetry.running" @click="startSamplesRetry">{{ samplesRetry.running ? '补下中…' : '补下全部缺失剧照' }}</button>
+          <p class="imp-hint" v-if="samplesRetry.total">进度 {{ samplesRetry.done }}/{{ samplesRetry.total }} · 已补下 {{ samplesRetry.added }} 张</p>
+        </div>
+
+        <div class="st-sec">
           <h4>批量内容类型<span class="st-sub">默认自动</span></h4>
           <select class="sc-ct wide" v-model="scrapeCfg.scrapeContentType">
             <option value="">自动推断（按番号前缀逐条判定）</option>
@@ -994,7 +1001,7 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9.5 9.5l5 5M14.5 9.5l-5 5"/></svg>
         </button>
         <span class="sj-paused" v-if="jobsPaused">暂停中</span>
-        <span class="tm-stats">进度 {{ jobsFinished }} / {{ jobTotal }} · 进行中 {{ jobCounts.running }} · 排队 {{ jobCounts.queued }} · 暂缓 {{ jobCounts.hold }} · 失败 {{ jobCounts.fail }}<template v-if="jobQuota"> · 本小时 {{ jobWindow }}/{{ jobQuota }}</template></span>
+        <span class="tm-stats">进度 {{ jobsFinished }} / {{ jobTotal }} · 进行中 {{ jobCounts.running }} · 排队 {{ jobCounts.queued }} · 暂缓 {{ jobCounts.hold }}<template v-if="jobCounts.dup"> · 待补剧照 {{ jobCounts.dup }}</template> · 失败 {{ jobCounts.fail }}<template v-if="jobQuota"> · 本小时 {{ jobWindow }}/{{ jobQuota }}</template></span>
       </div>
       <div class="sj-paste">
         <textarea class="sj-ta" rows="3" v-model="jobAdd" placeholder="输入番号，每行一个或空格 / 逗号分隔，如 SSNI-111 ABP-440" @keydown.ctrl.enter="addJobInput"></textarea>
@@ -1002,14 +1009,14 @@
       </div>
         <div class="sj-grid">
           <div class="sj-col">
-            <div class="sj-head run"><span>进行中</span><i>{{ jobCounts.running + jobCounts.queued + jobCounts.hold }}</i><i class="sj-cxn" v-if="jobCounts.hold">暂缓 {{ jobCounts.hold }}</i></div>
+            <div class="sj-head run"><span>进行中</span><i>{{ jobCounts.running + jobCounts.queued + jobCounts.hold + jobCounts.dup }}</i><i class="sj-cxn" v-if="jobCounts.hold">暂缓 {{ jobCounts.hold }}</i><i class="sj-cxn" v-if="jobCounts.dup">待补剧照 {{ jobCounts.dup }}</i></div>
             <div class="sj-list">
               <div class="sj-row" v-for="j in jobsActive" :key="j.id">
                 <span class="sj-dot" :class="{wait: j.status !== 'running'}"></span>
                 <span class="sj-code">{{ j.code }}</span>
-                <span class="sj-msg">{{ j.status === 'running' ? '刮削中…' : (j.status === 'hold' ? '已暂缓，不认领' : (jobsPaused ? '排队中（全局暂停）' : '排队中…')) }}</span>
-                <button class="icon-btn" :class="{on: j.status === 'hold'}" :disabled="j.status === 'running'" @click="toggleJobHold(j)"
-                  :title="j.status === 'running' ? '进行中无法暂停，可取消' : (j.status === 'hold' ? '恢复排队，worker 会重新认领' : '单独暂停：不删记录，暂不认领')">
+                <span class="sj-msg">{{ j.status === 'running' ? '刮削中…' : (j.status === 'hold' ? '已暂缓，不认领' : (j.status === 'dup' ? '重复番号：批次结束后检查剧照' : (jobsPaused ? '排队中（全局暂停）' : '排队中…'))) }}</span>
+                <button class="icon-btn" :class="{on: j.status === 'hold'}" :disabled="j.status === 'running' || j.status === 'dup'" @click="toggleJobHold(j)"
+                  :title="j.status === 'running' ? '进行中无法暂停，可取消' : (j.status === 'dup' ? '重复番号已挂起，批次结束后自动检查剧照' : (j.status === 'hold' ? '恢复排队，worker 会重新认领' : '单独暂停：不删记录，暂不认领'))">
                   <svg v-if="j.status === 'hold'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5l11 7-11 7z"/></svg>
                   <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 5v14M15 5v14"/></svg>
                 </button>
@@ -1030,7 +1037,7 @@
               <div class="sj-row" v-for="j in jobsDone" :key="j.id">
                 <span class="sj-code">{{ j.code }}</span>
                 <span class="sj-msg" :title="j.title">{{ j.title }}<em v-if="j.updated">（更新）</em></span>
-                <span class="sj-nums"><i>封面 {{ j.covers }}</i><i>剧照 {{ j.stills }}</i></span>
+                <span class="sj-nums" :title="j.message"><i>封面 {{ j.covers }}</i><i>剧照 {{ j.stills }}</i></span>
                 <button class="icon-btn del trash" @click="delJob(j)" title="删除记录">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 7V5h4v2M6 7l1 13h10l1-13"/></svg>
                 </button>
@@ -1063,7 +1070,7 @@
             </div>
           </div>
         </div>
-      <p class="tm-hint sj-hint">粘贴区可一次输入多个番号（换行 / 空格 / 逗号分隔）；txt 每行一个番号；库中同番号自动合并更新；记录存入数据库，失败可重试，重启不丢失。</p>
+      <p class="tm-hint sj-hint">粘贴区可一次输入多个番号（换行 / 空格 / 逗号分隔）；txt 每行一个番号；库中同番号自动挂起，批次结束后检查剧照、缺则补全（完整重刮走详情页「重新刮削」）；记录存入数据库，失败可重试，重启不丢失。</p>
     </div>
   </main>
   </div>
@@ -1128,7 +1135,12 @@
         </div>
         <div class="drawer-sec drawer-highlights">
           <div class="hl-head">
-            <h4>剧照<i v-if="detail.attachments.length">{{ detail.attachments.length }}</i></h4>
+            <h4>剧照<i v-if="detail.attachments.length">{{ detail.attachments.length }}</i>
+              <span class="att-pending" v-if="detail.samplesPending" :title="'刮削时有 ' + detail.samplesPending + ' 张剧照下载失败，可重试补下'">
+                <em>缺失 {{ detail.samplesPending }}</em>
+                <button class="btn ghost small" :disabled="attRetryBusy" @click="retryMovieSamples">{{ attRetryBusy ? '补下中…' : '补下' }}</button>
+              </span>
+            </h4>
           </div>
           <div class="hl-grid" :class="{drop: dropIndex!==null}" @dragover.prevent @drop.prevent="onHighlightDrop">
             <div class="hl-cell" v-for="(a,i) in detail.attachments" :key="a.id"

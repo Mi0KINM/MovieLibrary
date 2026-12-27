@@ -60,8 +60,9 @@ const app = createApp({
       routesCfg: { loading: false, err: '', ok: '', data: null, loaded: false, type: '', draft: {}, saving: false, drag: null },
       siteCfg: { loading: false, loaded: false, err: '', ok: '', configs: {}, sites: [], site: 'javdb', cookie: '', testCode: '', saving: false, testing: false, testResult: null, updated_at: null },
       thumbVer: loadThumbVer(),
-      scrapeJobs: [], jobCounts: { running: 0, queued: 0, hold: 0, done: 0, fail: 0 }, jobTotal: 0,
+      scrapeJobs: [], jobCounts: { running: 0, queued: 0, hold: 0, dup: 0, done: 0, fail: 0 }, jobTotal: 0,
       jobQuota: 0, jobWindow: 0,
+      attRetryBusy: false, samplesRetry: { running: false, total: 0, done: 0, added: 0 }, samplesRetryTimer: null,
       jobsPaused: false, jobsBusy: false,
       jobAdd: '', jobsTimer: null, jobsIdle: 0,
       detailScrape: { active: false, code: '' }, detailWatch: null, pollErrAt: {}, jobsPrimed: false,
@@ -174,7 +175,7 @@ const app = createApp({
       (this.meta.seriesFacets || []).forEach(s => { m[s.name] = s.count; });
       return this.seriesMgr.qDelete.reduce((s, n) => s + (m[n] || 0), 0);
     },
-    jobsActive() { return this.scrapeJobs.filter(j => j.status === 'running' || j.status === 'queued' || j.status === 'hold'); },
+    jobsActive() { return this.scrapeJobs.filter(j => j.status === 'running' || j.status === 'queued' || j.status === 'hold' || j.status === 'dup'); },
     jobsDone() { return this.scrapeJobs.filter(j => j.status === 'done'); },
     jobsFail() { return this.scrapeJobs.filter(j => j.status === 'fail' || j.status === 'cancelled'); },
     cmpGroups() {

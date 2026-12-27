@@ -818,6 +818,9 @@ input, select, textarea { font-family: inherit; }
   padding: 1px 7px; border-radius: var(--r-pill); font-weight: 700;
 }
 .btn.ghost.busy { opacity: .6; pointer-events: none; }
+/* 抽屉剧照区的缺失记账徽章 + 单片补下按钮 */
+.att-pending { display: inline-flex; align-items: center; gap: 6px; margin-left: 10px; font-size: 12px; font-weight: 400; vertical-align: middle; }
+.att-pending em { font-style: normal; color: var(--amber); }
 .hl-grid {
   display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px;
 }
