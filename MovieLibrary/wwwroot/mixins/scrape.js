@@ -200,7 +200,14 @@ window.MlScrapeMixin = {
           }
           const coverRow = rowOf('cover'), stillRow = rowOf('extrafanart');
           if (coverRow || stillRow) {
-            const r = await apiPost(`/api/movies/${m.id}/merge-media`, { coverUrls: coverRow ? coverRow.urls : null, stillUrls: stillRow ? stillRow.urls : null, replaceStills: !!stillRow }, 300000);
+            // P3-1 落选封面存附件：没被选中的其他封面候选 URL 一并传给后端存成 backdrop
+            let extra = null;
+            if (coverRow) {
+              const cg = this.cmpGroups.find(x => x.key === 'cover');
+              const urls = cg.rows.filter(r => r.key !== coverRow.key).flatMap(r => r.urls || []);
+              if (urls.length) extra = [...new Set(urls)];
+            }
+            const r = await apiPost(`/api/movies/${m.id}/merge-media`, { coverUrls: coverRow ? coverRow.urls : null, stillUrls: stillRow ? stillRow.urls : null, replaceStills: !!stillRow, extraCoverUrls: extra }, 300000);
             if (!r.ok) this.showToast(r.error || '媒体合并失败');
           }
           try { this.detail = await api('/api/movies/' + m.id); } catch (e) { this.showToast('合并已写入，但详情刷新失败：' + e.message); }

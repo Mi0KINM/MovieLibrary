@@ -36,41 +36,7 @@ public static partial class Api
             Directory.CreateDirectory(sub);
             var dest = Path.Combine(sub, "movies.db");
 
-            using (var src = db.Open())
-            using (var dst = new SqliteConnection(new SqliteConnectionStringBuilder
-            { DataSource = dest, ForeignKeys = false, Pooling = false }.ToString()))
-            {
-                dst.Open();
-                src.BackupDatabase(dst); // online backup：整库原子复制，含 WAL 内容
-                // 备份产物要能当独立单文件库用：折叠 WAL 后切回 DELETE 日志模式，
-                // 这样关闭连接时 SQLite 自己清掉 -wal/-shm，不残留半成品（对齐既有备份约定）。
-                using (var cp = dst.CreateCommand())
-                {
-                    cp.CommandText = "PRAGMA wal_checkpoint(TRUNCATE)";
-                    cp.ExecuteNonQuery();
-                }
-                using (var jm = dst.CreateCommand())
-                {
-                    jm.CommandText = "PRAGMA journal_mode=DELETE";
-                    jm.ExecuteScalar();
-                }
-            }
-
-            // 完整性校验：备份文件自身 integrity_check，非 ok 则删除并回 null（避免留下坏备份）
-            using (var chk = new SqliteConnection(new SqliteConnectionStringBuilder
-            { DataSource = dest, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString()))
-            {
-                chk.Open();
-                using var c = chk.CreateCommand();
-                c.CommandText = "PRAGMA integrity_check";
-                var res = c.ExecuteScalar() as string;
-                if (!string.Equals(res, "ok", StringComparison.OrdinalIgnoreCase))
-                {
-                    Log.Warn("批前备份完整性校验未通过（" + res + "），已丢弃备份");
-                    try { File.Delete(dest); } catch { }
-                    return null;
-                }
-            }
+            if (!WriteOnlineBackup(db, dest)) return null;
 
             // 随行一份极简 manifest：备份时间、库内影片数、本批番号数，便于事后对账
             long movieCount;
@@ -86,10 +52,6 @@ public static partial class Api
                 $"movies\t{movieCount}\n" +
                 $"batch_codes\t{codeCount}\n");
 
-            // 末道清理：DELETE 模式下正常不会残留，保险起见扫掉任何 -wal/-shm/-journal，交付单文件备份
-            foreach (var suffix in new[] { "-wal", "-shm", "-journal" })
-                try { File.Delete(dest + suffix); } catch { }
-
             Log.Info($"批前备份完成：{dest}（本批 {codeCount} 个番号，库内 {movieCount} 片）");
             return dest;
         }
@@ -102,6 +64,169 @@ public static partial class Api
         {
             Interlocked.Exchange(ref _backupInFlight, 0);
         }
+    }
+
+    // 在线备份共用核心：整库复制到 dest 并交付单文件可用库（折叠 WAL、切 DELETE 模式、
+    // integrity_check 自校验、清残留边车文件）。校验不过删文件返回 false，绝不留坏备份。
+    private static bool WriteOnlineBackup(Db db, string dest)
+    {
+        using (var src = db.Open())
+        using (var dst = new SqliteConnection(new SqliteConnectionStringBuilder
+        { DataSource = dest, ForeignKeys = false, Pooling = false }.ToString()))
+        {
+            dst.Open();
+            src.BackupDatabase(dst); // online backup：整库原子复制，含 WAL 内容
+            // 备份产物要能当独立单文件库用：折叠 WAL 后切回 DELETE 日志模式，
+            // 这样关闭连接时 SQLite 自己清掉 -wal/-shm，不残留半成品（对齐既有备份约定）。
+            using (var cp = dst.CreateCommand())
+            {
+                cp.CommandText = "PRAGMA wal_checkpoint(TRUNCATE)";
+                cp.ExecuteNonQuery();
+            }
+            using (var jm = dst.CreateCommand())
+            {
+                jm.CommandText = "PRAGMA journal_mode=DELETE";
+                jm.ExecuteScalar();
+            }
+        }
+
+        using (var chk = new SqliteConnection(new SqliteConnectionStringBuilder
+        { DataSource = dest, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString()))
+        {
+            chk.Open();
+            using var c = chk.CreateCommand();
+            c.CommandText = "PRAGMA integrity_check";
+            var res = c.ExecuteScalar() as string;
+            if (!string.Equals(res, "ok", StringComparison.OrdinalIgnoreCase))
+            {
+                Log.Warn("备份完整性校验未通过（" + res + "），已丢弃备份");
+                try { File.Delete(dest); } catch { }
+                return false;
+            }
+        }
+
+        // 末道清理：DELETE 模式下正常不会残留，保险起见扫掉任何 -wal/-shm/-journal，交付单文件备份
+        foreach (var suffix in new[] { "-wal", "-shm", "-journal" })
+            try { File.Delete(dest + suffix); } catch { }
+        return true;
+    }
+
+    // ── 每日自动备份 + 异地副本 ────────────────────────────────────────────
+    private const string AutoBackupKey = "auto_backup";           // 默认开（缺省视为 "1"）
+    private const string AutoBackupKeepKey = "auto_backup_keep";  // 本地保留份数，默认 10
+    private const string AutoBackupDir2Key = "auto_backup_dir2";  // 异地副本目录（第二块盘/网络位置），可空
+    private const string AutoBackupLastKey = "auto_backup_last";  // 最近成功日期 yyyy-MM-dd，同日不重复备
+    private const int DefaultAutoBackupKeep = 10;
+
+    internal static int AutoBackupKeep(Db db) =>
+        int.TryParse(db.GetSetting(AutoBackupKeepKey, ""), out var n) ? Math.Clamp(n, 1, 90) : DefaultAutoBackupKeep;
+
+    // force=true（手动触发）无视开关与同日去重；返回备份文件路径，跳过/失败返回 null
+    internal static string? RunAutoBackup(Db db, bool force = false)
+    {
+        if (!force && db.GetSetting(AutoBackupKey, "1") == "0") return null;
+        var today = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        if (!force && db.GetSetting(AutoBackupLastKey, "") == today) return null;
+        if (Interlocked.CompareExchange(ref _backupInFlight, 1, 0) != 0) return null;
+        try
+        {
+            var dataDir = Path.GetDirectoryName(db.DbPath)!;
+            var dir = Path.Combine(dataDir, "backups");
+            Directory.CreateDirectory(dir);
+            var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+            var dest = Path.Combine(dir, $"auto-{stamp}.db");
+            if (!WriteOnlineBackup(db, dest)) return null;
+            db.SetSetting(AutoBackupLastKey, today);
+
+            // 滚动保留：文件名带时间戳，字典序即时间序，裁掉最旧的
+            foreach (var old in Directory.GetFiles(dir, "auto-*.db")
+                .OrderByDescending(f => f, StringComparer.Ordinal).Skip(AutoBackupKeep(db)))
+                try { File.Delete(old); } catch { }
+
+            var dir2 = db.GetSetting(AutoBackupDir2Key, "").Trim();
+            if (dir2.Length > 0)
+            {
+                try
+                {
+                    Directory.CreateDirectory(dir2);
+                    File.Copy(dest, Path.Combine(dir2, Path.GetFileName(dest)), overwrite: true);
+                    // 异地目录同样滚动裁剪，防止第二盘被塞满
+                    foreach (var old in Directory.GetFiles(dir2, "auto-*.db")
+                        .OrderByDescending(f => f, StringComparer.Ordinal).Skip(AutoBackupKeep(db)))
+                        try { File.Delete(old); } catch { }
+                }
+                catch (Exception ex) { Log.Warn("备份异地副本失败（本地备份已保留）：" + RootMsg(ex)); }
+            }
+
+            Log.Info($"自动备份完成：{dest}" + (dir2.Length > 0 ? $"（副本 → {dir2}）" : ""));
+            return dest;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("自动备份失败：" + RootMsg(ex));
+            return null;
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _backupInFlight, 0);
+        }
+    }
+
+    // 每 10 分钟检查一次「今天备过没有」：跨日自动触发，重启后 10 分钟内补上当天缺口。
+    // 与批前备份共用 _backupInFlight，撞车时本轮跳过（下个 10 分钟再试）。
+    internal static void StartAutoBackupLoop(Db db) => _ = Task.Run(async () =>
+    {
+        while (true)
+        {
+            try { RunAutoBackup(db); }
+            catch (Exception ex) { Log.Warn("自动备份轮询异常：" + RootMsg(ex)); }
+            try { await Task.Delay(TimeSpan.FromMinutes(10)); } catch { return; }
+        }
+    });
+
+    private record BackupConfigInput(bool? Enabled, int? Keep, string? Dir2);
+
+    internal static void MapBackupEndpoints(WebApplication app, Db db)
+    {
+        app.MapGet("/api/backup/config", () =>
+        {
+            var dataDir = Path.GetDirectoryName(db.DbPath)!;
+            var dir = Path.Combine(dataDir, "backups");
+            var files = Directory.Exists(dir)
+                ? Directory.GetFiles(dir, "auto-*.db").Concat(Directory.GetFiles(dir, "batch-*", SearchOption.AllDirectories))
+                    .Select(f => (Rel: Path.GetRelativePath(dir, f), Info: new FileInfo(f)))
+                    .OrderByDescending(x => x.Rel, StringComparer.Ordinal)
+                    .Take(20)
+                    .Select(x => new { name = x.Rel.Replace('\\', '/'), mb = Math.Round(x.Info.Length / 1048576.0, 1), time = x.Info.LastWriteTime.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) })
+                    .ToList()
+                : [];
+            return Results.Ok(new
+            {
+                enabled = db.GetSetting(AutoBackupKey, "1") != "0",
+                keep = AutoBackupKeep(db),
+                dir2 = db.GetSetting(AutoBackupDir2Key, ""),
+                last = db.GetSetting(AutoBackupLastKey, ""),
+                prebatch = PreBatchBackupEnabled(db),
+                prebatchMin = PreBatchBackupMin(db),
+                files
+            });
+        });
+
+        app.MapPut("/api/backup/config", (BackupConfigInput input) =>
+        {
+            if (input.Enabled is bool en) db.SetSetting(AutoBackupKey, en ? "1" : "0");
+            if (input.Keep is int k) db.SetSetting(AutoBackupKeepKey, Math.Clamp(k, 1, 90).ToString());
+            if (input.Dir2 is not null) db.SetSetting(AutoBackupDir2Key, input.Dir2.Trim());
+            return Results.Ok(new { ok = true });
+        });
+
+        app.MapPost("/api/backup/run", () =>
+        {
+            var path = RunAutoBackup(db, force: true);
+            return path is null
+                ? Results.Ok(new { ok = false, message = "备份失败或另一备份正在进行，稍后再试" })
+                : Results.Ok(new { ok = true, path });
+        });
     }
 
     // 批次报告：从 scrape_jobs 聚合成功率、error_kind 分布、每项耗时 P50/P95、封面/剧照计数、

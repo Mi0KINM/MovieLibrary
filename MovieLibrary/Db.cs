@@ -157,6 +157,78 @@ public sealed class Db
                 source TEXT PRIMARY KEY COLLATE NOCASE,
                 target TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS saved_views(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL COLLATE NOCASE,
+                state TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            );
+            CREATE TABLE IF NOT EXISTS code_pool(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code TEXT NOT NULL COLLATE NOCASE,
+                source TEXT NOT NULL DEFAULT 'manual',
+                status TEXT NOT NULL DEFAULT 'pending',
+                note TEXT NOT NULL DEFAULT '',
+                movie_id INTEGER,
+                job_id INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            );
+            -- 池内活跃行（待入队/已入队）按番号去重；done/dropped 不参与，允许历史上出现过
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_code_pool_active ON code_pool(code) WHERE status IN('pending','queued');
+            CREATE INDEX IF NOT EXISTS idx_code_pool_status ON code_pool(status, id);
+            CREATE TABLE IF NOT EXISTS subscriptions(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL DEFAULT 'actor',
+                name TEXT NOT NULL COLLATE NOCASE,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_scan TEXT NOT NULL DEFAULT '',
+                last_result TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            );
+            -- 同一对象只订一次；重复添加走 upsert 重新启用
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_subscriptions_kind_name ON subscriptions(kind, name);
+            -- 演员别名收敛（P2-1）：alias → canonical。写入 chokepoint ReplaceActors 查这张表归一，
+            -- 合并动作本身还负责改写存量 movie_actors/movies.cast/actor_info
+            CREATE TABLE IF NOT EXISTS actor_aliases(
+                alias TEXT PRIMARY KEY COLLATE NOCASE,
+                canonical TEXT NOT NULL COLLATE NOCASE,
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_actor_aliases_canonical ON actor_aliases(canonical);
+            -- 自动打标规则（P2-3）：条件（演员含X/厂牌是Y/制作商是Z/番号前缀P/标签含T）→ 动作（加标签/补系列）
+            CREATE TABLE IF NOT EXISTS auto_rules(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                field TEXT NOT NULL DEFAULT 'tags',
+                cond_kind TEXT NOT NULL,
+                cond_value TEXT NOT NULL COLLATE NOCASE,
+                act_value TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            );
+            -- 死号放弃账本（P2-5）：明确放弃的番号挡住雷达/订阅/池再次落池；重试即删行
+            CREATE TABLE IF NOT EXISTS dead_codes(
+                code TEXT PRIMARY KEY COLLATE NOCASE,
+                note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            );
+            -- 自定义合集（P3-3）：手动圈片成有序合集，(collection_id,movie_id) 主键天然去重
+            CREATE TABLE IF NOT EXISTS collections(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL COLLATE NOCASE,
+                note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_collections_name ON collections(name);
+            CREATE TABLE IF NOT EXISTS collection_items(
+                collection_id INTEGER NOT NULL,
+                movie_id INTEGER NOT NULL,
+                sort INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(collection_id, movie_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_collection_items_movie ON collection_items(movie_id);
+            -- 视图按名字 upsert，必须有与 ON CONFLICT(name) 匹配的唯一索引
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_saved_views_name ON saved_views(name);
             CREATE INDEX IF NOT EXISTS idx_movies_year ON movies(year);
             CREATE INDEX IF NOT EXISTS idx_movies_rating ON movies(rating);
             CREATE INDEX IF NOT EXISTS idx_movie_tags_tag ON movie_tags(tag);
@@ -294,6 +366,20 @@ public sealed class Db
         {
             using var alter = conn.CreateCommand();
             alter.CommandText = "ALTER TABLE movies ADD COLUMN pending_samples TEXT NOT NULL DEFAULT '[]'";
+            alter.ExecuteNonQuery();
+        }
+        // 封面感知哈希（P2-4）：64 位 dHash 按有符号 INTEGER 存；NULL = 未计算，体检的疑似重复封面分组用它
+        if (!cols.Contains("phash"))
+        {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE movies ADD COLUMN phash INTEGER";
+            alter.ExecuteNonQuery();
+        }
+        // 最近打开详情抽屉的时间（P3-4）：空串 = 从没看过，「最久没看」排序（sort=unseen）用它
+        if (!cols.Contains("last_viewed"))
+        {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE movies ADD COLUMN last_viewed TEXT NOT NULL DEFAULT ''";
             alter.ExecuteNonQuery();
         }
         using var jobInfo = conn.CreateCommand();

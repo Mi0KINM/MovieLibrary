@@ -26,7 +26,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "amane" / "src"))
@@ -41,6 +41,7 @@ from amane.crawlers.http import HttpClient  # noqa: E402
 from amane.crawlers.models import FetchOptions, FilmActor, MediaMetadata, SearchQuery  # noqa: E402
 from amane.net.errors import FailureReason  # noqa: E402
 from amane.net.http import RateLimiters, WebClient  # noqa: E402
+from parsel import Selector  # noqa: E402
 from amane.parsing import ContentType, infer_content_type, split_actor_aliases  # noqa: E402
 from amane.plugins.models import SourceTrait  # noqa: E402
 from curl_cffi import requests as cffi_requests  # noqa: E402
@@ -1417,5 +1418,190 @@ async def sources_health(proxy: str | None = None, refresh: bool = False,
             "checked_at": _now_iso(),
             "items": items,
         }
+    finally:
+        await web.close()
+
+
+# ---------------------------------------------------------------------------
+# 新番雷达（P1-2）：扫站点「最新列表」页收番号，主程序过滤入库/入池后按需刮削。
+# javbus 年龄门必须带 dv=1 + age=verified cookie（amane JavBusCrawler 同款），
+# 裸 curl_cffi impersonate 会被 302 到 driver-verify 挑战页（本机实测）。
+# ---------------------------------------------------------------------------
+DISCOVER_SOURCES = ("javbus",)
+_JAVBUS_COOKIES = {"age": "verified", "existmag": "all", "dv": "1"}
+_JAVBUS_HEADERS = {"Accept-Language": "zh-CN,zh;q=0.9"}
+_JAVBUS_ITEM_RE = re.compile(r'<a class="movie-box"[^>]*href="[^"]*?/([A-Za-z0-9\-]+)"')
+_JAVBUS_DATE_RE = re.compile(r"<date>([\d\-]+)</date>")
+
+
+async def discover_latest(source: str = "javbus", limit: int = 60, proxy: str | None = None) -> dict:
+    """返回 {"ok", "source", "pages", "ms", "items":[{"code","date"}]}；code 未归一，主程序过 NormCode。"""
+    src = (source or "javbus").strip().lower()
+    if src not in DISCOVER_SOURCES:
+        return {"ok": False, "error": f"unknown discover source: {src}", "source": src, "items": []}
+    t0 = time.monotonic()
+    limit = max(1, min(int(limit or 60), 300))
+    http, web = build_http(proxy)
+    try:
+        items: list[dict] = []
+        seen: set[str] = set()
+        page = 1
+        while len(items) < limit and page <= 5:
+            url = "https://www.javbus.com/" if page == 1 else f"https://www.javbus.com/page/{page}"
+            try:
+                html = await http.get_html(url, cookies=_JAVBUS_COOKIES, headers=_JAVBUS_HEADERS)
+            except Exception as exc:  # noqa: BLE001
+                if page == 1:
+                    return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                            "source": src, "items": [], "ms": round((time.monotonic() - t0) * 1000)}
+                break  # 首页已拿到数据，后续页失败按已收部分返回
+            for block in re.split(r'(?=<a class="movie-box")', html)[1:]:
+                m = _JAVBUS_ITEM_RE.match(block)
+                if not m:
+                    continue
+                code = m.group(1).strip().upper()
+                if not code or code in seen:
+                    continue
+                seen.add(code)
+                d = _JAVBUS_DATE_RE.search(block)
+                items.append({"code": code, "date": d.group(1) if d else ""})
+                if len(items) >= limit:
+                    break
+            page += 1
+        return {"ok": True, "source": src, "pages": page - 1, "items": items,
+                "ms": round((time.monotonic() - t0) * 1000)}
+    finally:
+        await web.close()
+
+
+# ---------------------------------------------------------------------------
+# 演员作品补全（P1-3）：javdb 演员页作品列表免登录可见（本机实测 40 条/页 0.6s），
+# 搜索复用 amane JavDBActorCrawler._search（精确匹配，不回退首条，避免子串误伤），
+# 翻页 ?page=N，番号从 video-title/strong 直取；归一留给主程序 NormCode。
+# ---------------------------------------------------------------------------
+async def discover_actor_works(name: str, proxy: str | None = None, site: str = "javdb",
+                               max_pages: int = 20, limit: int = 800) -> dict:
+    nm = (name or "").strip()
+    if not nm:
+        return {"ok": False, "error": "missing name", "items": []}
+    src = (site or "javdb").strip().lower()
+    if src != "javdb":
+        return {"ok": False, "error": f"unsupported actor-works source: {src}", "items": []}
+    t0 = time.monotonic()
+    http, web = build_http(proxy)
+    try:
+        factory = CrawlerFactory(http, site_configs=load_site_configs())
+        crawler = await factory.get_actor("javdb")
+        if crawler is None:
+            return {"ok": False, "error": "javdb actor crawler unavailable", "items": []}
+        try:
+            url = await crawler._search(nm)  # noqa: SLF001 —— 精确匹配逻辑在私有方法里，对上游零修改只能这样调
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"search failed: {type(exc).__name__}: {str(exc)[:160]}", "items": []}
+        if not url:
+            return {"ok": False, "error": "actor not found", "actor": nm, "items": []}
+        items: list[dict] = []
+        seen: set[str] = set()
+        page = 1
+        max_pages = max(1, min(int(max_pages or 20), 50))
+        limit = max(1, min(int(limit or 800), 3000))
+        while page <= max_pages and len(items) < limit:
+            purl = url if page == 1 else f"{url}?page={page}"
+            try:
+                text = await http.get_html(purl, cookies=crawler.cookies)
+            except Exception as exc:  # noqa: BLE001
+                if page == 1:
+                    return {"ok": False, "error": f"fetch failed: {type(exc).__name__}: {str(exc)[:160]}",
+                            "actor": nm, "items": [], "ms": round((time.monotonic() - t0) * 1000)}
+                break  # 已有部分数据，后续页失败按已收返回
+            codes = Selector(text=text).xpath('//div[contains(@class,"video-title")]/strong/text()').getall()
+            new = 0
+            for c in codes:
+                c = (c or "").strip().upper()
+                if not c or c in seen:
+                    continue
+                seen.add(c)
+                items.append({"code": c})
+                new += 1
+                if len(items) >= limit:
+                    break
+            if new == 0:
+                break  # 空页或整页全重复，翻页到头
+            page += 1
+        return {"ok": True, "site": src, "actor": nm, "actor_url": url, "pages": page - 1,
+                "items": items, "ms": round((time.monotonic() - t0) * 1000)}
+    finally:
+        await web.close()
+
+
+# ---------------------------------------------------------------------------
+# 厂牌作品扫描（P1-5 订阅追新）：javdb maker 搜索（f=maker）精确命中厂牌页，
+# 翻页从 video-title/strong 直取番号，结构与演员页完全一致（本机实测 40 条/页）。
+# 同名 maker 取「含 N 部影片」计数最大者（javdb 存在 0 部的重名壳条目）。
+# ---------------------------------------------------------------------------
+_JAVDB_MAKER_COUNT_RE = re.compile(r"含\s*(\d+)\s*部影片")
+
+
+async def discover_label_works(name: str, proxy: str | None = None,
+                               max_pages: int = 20, limit: int = 800) -> dict:
+    nm = (name or "").strip()
+    if not nm:
+        return {"ok": False, "error": "missing name", "items": []}
+    t0 = time.monotonic()
+    http, web = build_http(proxy)
+    try:
+        factory = CrawlerFactory(http, site_configs=load_site_configs())
+        crawler = await factory.get_actor("javdb")
+        if crawler is None:
+            return {"ok": False, "error": "javdb crawler unavailable", "items": []}
+        search_url = f"https://javdb.com/search?q={quote(nm)}&f=maker&locale=zh"
+        try:
+            text = await http.get_html(search_url, cookies=crawler.cookies)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"search failed: {type(exc).__name__}: {str(exc)[:160]}", "items": []}
+        sel = Selector(text=text)
+        best_url, best_count = None, -1
+        for box in sel.xpath('//div[@id="makers"]//a[contains(@class,"box")]'):
+            href = (box.xpath("./@href").get() or "").split("?")[0]
+            strong = (box.xpath("./strong/text()").get() or "").strip()
+            if not href.startswith("/makers/") or strong.casefold() != nm.casefold():
+                continue
+            title = box.xpath("./@title").get() or ""
+            m = _JAVDB_MAKER_COUNT_RE.search(title)
+            count = int(m.group(1)) if m else 0
+            if count > best_count:
+                best_url, best_count = "https://javdb.com" + href, count
+        if not best_url:
+            return {"ok": False, "error": "label not found", "label": nm, "items": []}
+        items: list[dict] = []
+        seen: set[str] = set()
+        page = 1
+        max_pages = max(1, min(int(max_pages or 20), 50))
+        limit = max(1, min(int(limit or 800), 3000))
+        while page <= max_pages and len(items) < limit:
+            purl = best_url if page == 1 else f"{best_url}?page={page}"
+            try:
+                text = await http.get_html(purl, cookies=crawler.cookies)
+            except Exception as exc:  # noqa: BLE001
+                if page == 1:
+                    return {"ok": False, "error": f"fetch failed: {type(exc).__name__}: {str(exc)[:160]}",
+                            "label": nm, "items": [], "ms": round((time.monotonic() - t0) * 1000)}
+                break  # 已有部分数据，后续页失败按已收返回
+            codes = Selector(text=text).xpath('//div[contains(@class,"video-title")]/strong/text()').getall()
+            new = 0
+            for c in codes:
+                c = (c or "").strip().upper()
+                if not c or c in seen:
+                    continue
+                seen.add(c)
+                items.append({"code": c})
+                new += 1
+                if len(items) >= limit:
+                    break
+            if new == 0:
+                break  # 空页或整页全重复，翻页到头
+            page += 1
+        return {"ok": True, "label": nm, "label_url": best_url, "work_count": best_count,
+                "pages": page - 1, "items": items, "ms": round((time.monotonic() - t0) * 1000)}
     finally:
         await web.close()

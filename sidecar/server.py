@@ -38,6 +38,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from scrape_core import (  # noqa: E402
     DEFAULT_RATE,
+    discover_actor_works,
+    discover_label_works,
+    discover_latest,
     FIELD_PREFER,
     HTTP_RETRIES,
     HTTP_TIMEOUT,
@@ -97,6 +100,12 @@ FEATURES = {
     "rate_per_host": DEFAULT_RATE,
     "http_timeout": HTTP_TIMEOUT,
     "http_retries": HTTP_RETRIES,
+    "discover": True,
+    "discover_sources": ["javbus"],
+    "actor_works": True,
+    "actor_works_sources": ["javdb"],
+    "label_works": True,
+    "label_works_sources": ["javdb"],
     "field_priority": True,
     "field_blacklist": True,
     "field_prefer_default": {k: list(v) for k, v in FIELD_PREFER.items()},
@@ -213,6 +222,48 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 self._send_json(200, asyncio.run(compare_code(code, proxy=PROXY, sites=sites,
                                                              content_type=ctype)))
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(500, {"error": f"{type(exc).__name__}: {str(exc)[:300]}"})
+            return
+        if path == "/v1/label-works":
+            try:
+                nm = (q.get("name") or [""])[0].strip()
+                if not nm:
+                    self._send_json(400, {"error": "missing name"})
+                    return
+                try:
+                    lim = int((q.get("limit") or ["800"])[0])
+                except (TypeError, ValueError):
+                    lim = 800
+                res = asyncio.run(discover_label_works(nm, proxy=PROXY, limit=lim))
+                self._send_json(200 if res.get("ok") else 502, res)
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(500, {"error": f"{type(exc).__name__}: {str(exc)[:300]}"})
+            return
+        if path == "/v1/actor-works":
+            try:
+                nm = (q.get("name") or [""])[0].strip()
+                if not nm:
+                    self._send_json(400, {"error": "missing name"})
+                    return
+                try:
+                    lim = int((q.get("limit") or ["800"])[0])
+                except (TypeError, ValueError):
+                    lim = 800
+                res = asyncio.run(discover_actor_works(nm, proxy=PROXY, limit=lim))
+                self._send_json(200 if res.get("ok") else 502, res)
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(500, {"error": f"{type(exc).__name__}: {str(exc)[:300]}"})
+            return
+        if path == "/v1/discover":
+            try:
+                src = (q.get("source") or ["javbus"])[0].strip() or "javbus"
+                try:
+                    lim = int((q.get("limit") or ["60"])[0])
+                except (TypeError, ValueError):
+                    lim = 60
+                res = asyncio.run(discover_latest(src, limit=lim, proxy=PROXY))
+                self._send_json(200 if res.get("ok") else 502, res)
             except Exception as exc:  # noqa: BLE001
                 self._send_json(500, {"error": f"{type(exc).__name__}: {str(exc)[:300]}"})
             return

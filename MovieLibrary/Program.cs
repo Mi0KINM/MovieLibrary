@@ -29,6 +29,9 @@ internal static class Program
         // 演员关联表一次性回填：检索与聚合已从 movies.cast 切到 movie_actors，
         // 存量库必须先补齐，否则演员墙与演员筛选会集体空掉。属数据迁移，保持同步。
         Api.BackfillMovieActors(db);
+        // 日中标签词典按版本播种进 tag_rules（INSERT OR IGNORE，不覆盖用户规则），
+        // 之后所有写标签路径经 NormalizeTags 自动落中文
+        Api.SeedTagDict(db);
         var migrated = Api.MigrateToMovieFolders(db, postersDir);
         migrated |= Api.MergeDuplicateMovieCodes(db, postersDir);
         // 封面目录改名放在重号合并之后：合并会消掉同番号的重复行，避免两行抢同一个番号目录
@@ -80,6 +83,10 @@ internal static class Program
         }
         if (app is null) throw new InvalidOperationException("无法绑定任何回环端口");
         var url = app.Urls.First();
+
+        // 每日自动备份轮询（10 分钟一查，跨日触发；与批前备份互斥共用 in-flight 标志）
+        Api.StartAutoBackupLoop(db);
+        Api.StartScheduleLoop(db);
 
         Application.Run(new MainForm(url, dataDir));
 

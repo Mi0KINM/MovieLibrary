@@ -549,4 +549,187 @@ public static partial class Api
         return await cmd.ExecuteScalarAsync() is not null;
     }
 
+    // ===== 演员合并与别名（P2-1）=====
+    // 合并 from → to：别名表落规则（今后 ReplaceActors 自动收敛）、存量 movie_actors/movies.cast 改写、
+    // actor_info 空缺字段互补、actor_category 迁移。头像文件不动——avatar URL 按文件路径解析，
+    // 目录名与演员名解耦（SafeActorDirName 只在下载时用），合并后 URL 仍然有效。
+    private record ActorMergeInput(string? From, string? To);
+
+    internal static (bool ok, string message, int movies) MergeActors(Db db, string from, string to)
+    {
+        from = from.Trim(); to = to.Trim();
+        if (from.Length == 0 || to.Length == 0) return (false, "演员名不能为空", 0);
+        if (string.Equals(from, to, StringComparison.OrdinalIgnoreCase)) return (false, "两个名字相同", 0);
+        using var conn = db.Open();
+        var aliases = LoadAliasMap(conn);
+        // 目标名本身是别名时先解析到规范名，避免造出链式别名
+        to = ResolveAlias(aliases, to);
+        if (string.Equals(from, to, StringComparison.OrdinalIgnoreCase)) return (false, "两个名字相同", 0);
+
+        using var tx = conn.BeginTransaction();
+        int movies;
+        try
+        {
+            // 1) 关联表：把 from 的行改成 to（撞主键的影片说明两人已同片，直接丢弃 from 行），sort 保留
+            using (var c = conn.CreateCommand())
+            {
+                c.Transaction = tx;
+                c.CommandText = "SELECT COUNT(*) FROM movie_actors WHERE name=$f";
+                c.Parameters.AddWithValue("$f", from);
+                movies = Convert.ToInt32(c.ExecuteScalar());
+            }
+            using (var c = conn.CreateCommand())
+            {
+                c.Transaction = tx;
+                c.CommandText = """
+                    INSERT OR IGNORE INTO movie_actors(movie_id, name, sort)
+                    SELECT movie_id, $t, sort FROM movie_actors WHERE name=$f;
+                    DELETE FROM movie_actors WHERE name=$f;
+                    """;
+                c.Parameters.AddWithValue("$t", to);
+                c.Parameters.AddWithValue("$f", from);
+                c.ExecuteNonQuery();
+            }
+            // 2) 显示用 cast 字符串改写（关联表才是检索口径，这里只保证抽屉/列表显示不残留旧名）
+            var casts = new List<(int id, string cast)>();
+            using (var c = conn.CreateCommand())
+            {
+                c.Transaction = tx;
+                c.CommandText = "SELECT id, \"cast\" FROM movies WHERE deleted_at IS NULL AND instr(\"cast\", $f) > 0";
+                c.Parameters.AddWithValue("$f", from);
+                using var r = c.ExecuteReader();
+                while (r.Read()) casts.Add((r.GetInt32(0), r.GetString(1)));
+            }
+            foreach (var (id, cast) in casts)
+            {
+                var names = SplitCastNames(cast)
+                    .Select(n => string.Equals(n, from, StringComparison.OrdinalIgnoreCase) ? to : n)
+                    .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                using var c = conn.CreateCommand();
+                c.Transaction = tx;
+                c.CommandText = "UPDATE movies SET \"cast\"=$c WHERE id=$id";
+                c.Parameters.AddWithValue("$c", string.Join(", ", names));
+                c.Parameters.AddWithValue("$id", id);
+                c.ExecuteNonQuery();
+            }
+            // 3) 别名规则：from→to 落表，历史上指向 from 的别名重链到 to（写入侧永远保持单层）
+            using (var c = conn.CreateCommand())
+            {
+                c.Transaction = tx;
+                c.CommandText = """
+                    UPDATE actor_aliases SET canonical=$t WHERE canonical=$f;
+                    INSERT INTO actor_aliases(alias, canonical) VALUES($f, $t)
+                    ON CONFLICT(alias) DO UPDATE SET canonical=$t;
+                    """;
+                c.Parameters.AddWithValue("$t", to);
+                c.Parameters.AddWithValue("$f", from);
+                c.ExecuteNonQuery();
+            }
+            // 4) actor_info 合并：to 缺什么用 from 补什么（手工修过的值优先保留），aliases 取并集，然后删 from 行
+            var src = ReadActorInfoRow(conn, from);
+            var dst = ReadActorInfoRow(conn, to);
+            if (src.Exists)
+            {
+                string Pick(string d, string s) => d.Length > 0 ? d : s;
+                var mergedAliases = dst.Aliases.Concat(src.Aliases)
+                    .Where(a => a.Length > 0 && !string.Equals(a, to, StringComparison.OrdinalIgnoreCase))
+                    .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                using var c = conn.CreateCommand();
+                c.Transaction = tx;
+                c.CommandText = """
+                    INSERT INTO actor_info(name,birthday,height,bust,waist,hip,cup,review,aliases,avatar,gender,birthplace,overview,provider_ids,source_urls,amane_id,locked_fields,scraped_at,fail_count)
+                    VALUES($n,$b,$h,$bu,$w,$hp,$c2,$rv,$al,$av,$g,$bp,$ov,$pv,$su,$ai,$lf,'',0)
+                    ON CONFLICT(name) DO UPDATE SET
+                        birthday=$b,height=$h,bust=$bu,waist=$w,hip=$hp,cup=$c2,review=$rv,aliases=$al,
+                        avatar=$av,gender=$g,birthplace=$bp,overview=$ov,provider_ids=$pv,source_urls=$su,amane_id=$ai
+                    """;
+                c.Parameters.AddWithValue("$n", to);
+                c.Parameters.AddWithValue("$b", Pick(dst.Birthday, src.Birthday));
+                c.Parameters.AddWithValue("$h", Pick(dst.Height, src.Height));
+                c.Parameters.AddWithValue("$bu", Pick(dst.Bust, src.Bust));
+                c.Parameters.AddWithValue("$w", Pick(dst.Waist, src.Waist));
+                c.Parameters.AddWithValue("$hp", Pick(dst.Hip, src.Hip));
+                c.Parameters.AddWithValue("$c2", Pick(dst.Cup, src.Cup));
+                c.Parameters.AddWithValue("$rv", Pick(dst.Review, src.Review));
+                c.Parameters.AddWithValue("$al", JsonSerializer.Serialize(mergedAliases));
+                c.Parameters.AddWithValue("$av", Pick(dst.Avatar, src.Avatar));
+                c.Parameters.AddWithValue("$g", Pick(dst.Gender, src.Gender));
+                c.Parameters.AddWithValue("$bp", Pick(dst.Birthplace, src.Birthplace));
+                c.Parameters.AddWithValue("$ov", Pick(dst.Overview, src.Overview));
+                c.Parameters.AddWithValue("$pv", dst.ProviderIds.Length > 2 ? dst.ProviderIds : src.ProviderIds);
+                c.Parameters.AddWithValue("$su", dst.SourceUrls.Length > 2 ? dst.SourceUrls : src.SourceUrls);
+                c.Parameters.AddWithValue("$ai", (object?)(dst.AmaneId ?? src.AmaneId) ?? DBNull.Value);
+                // to 已有行时 upsert 分支不带 locked_fields/scraped_at/fail_count，原值保留；
+                // to 无行时继承 from 的字段锁，scraped_at 置空（有 amane_id 时自动补刮仍会跳过）
+                c.Parameters.AddWithValue("$lf", dst.Exists ? "[]" : JsonSerializer.Serialize(src.LockedFields));
+                c.ExecuteNonQuery();
+                using (var d = conn.CreateCommand())
+                {
+                    d.Transaction = tx;
+                    d.CommandText = "DELETE FROM actor_info WHERE name=$f";
+                    d.Parameters.AddWithValue("$f", from);
+                    d.ExecuteNonQuery();
+                }
+            }
+            // 5) 演员分类迁移
+            using (var c = conn.CreateCommand())
+            {
+                c.Transaction = tx;
+                c.CommandText = """
+                    INSERT OR IGNORE INTO actor_category(name, cat) SELECT $t, cat FROM actor_category WHERE name=$f;
+                    DELETE FROM actor_category WHERE name=$f;
+                    """;
+                c.Parameters.AddWithValue("$t", to);
+                c.Parameters.AddWithValue("$f", from);
+                c.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+        catch (Exception ex)
+        {
+            tx.Rollback();
+            return (false, "合并失败：" + RootMsg(ex), 0);
+        }
+        BumpMeta();
+        return (true, $"已把 {from} 合并到 {to}，涉及 {movies} 部影片", movies);
+    }
+
+    internal static void MapActorAliasEndpoints(WebApplication app, Db db)
+    {
+        app.MapPost("/api/actors/merge", (ActorMergeInput input) =>
+        {
+            var (ok, message, movies) = MergeActors(db, input.From ?? "", input.To ?? "");
+            return ok ? Results.Ok(new { ok = true, message, movies })
+                      : Results.BadRequest(new { ok = false, message });
+        });
+
+        app.MapGet("/api/actor-aliases", () =>
+        {
+            var items = new List<object>();
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT a.alias, a.canonical, a.created_at,
+                       (SELECT COUNT(*) FROM movie_actors m WHERE m.name = a.canonical) AS works
+                FROM actor_aliases a ORDER BY a.created_at DESC, a.alias LIMIT 2000
+                """;
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+                items.Add(new { alias = r.GetString(0), canonical = r.GetString(1), createdAt = r.GetString(2), works = r.GetInt32(3) });
+            return Results.Ok(new { items });
+        });
+
+        // 解除别名只删规则，不回改历史数据（已合并的作品保持现状，需要时再反向合并）
+        app.MapDelete("/api/actor-aliases/{alias}", (string alias) =>
+        {
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM actor_aliases WHERE alias=$a";
+            cmd.Parameters.AddWithValue("$a", Uri.UnescapeDataString(alias));
+            cmd.ExecuteNonQuery();
+            BumpMeta();
+            return Results.Ok(new { ok = true });
+        });
+    }
+
 }

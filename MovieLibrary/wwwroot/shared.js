@@ -9,6 +9,8 @@ function saveThumbVer(v) { try { localStorage.setItem('mlThumbVer', String(v)); 
 const NET_CT = { censored: '有码', uncensored: '无码', fc2: 'FC2', chinese: '国产', amateur: '素人', western: '欧美', hentai: '动画' };
 const FIELD_CN = { title: '标题', plot: '简介', actors: '演员', directors: '导演', tags: '标签', series: '系列', release: '发行日', studio: '片商', publisher: '出版', label: '厂牌', runtime: '时长', rating: '评分', poster: '封面', thumb: '封套', trailer: '预告', extrafanart: '剧照', number: '番号', original_title: '原题' };
 const EK_CN = { not_found: '查无此号', route_disabled: '路由禁用', timeout: '超时', rate_limited: '限速', parse: '解析失败', network: '网络错误', unknown: '未知' };
+// 可配置字段级源优先级的字段集（FIELD_CN 的子集，与 sidecar MetadataField 对齐）
+const FP_FIELDS = ['title', 'actors', 'release', 'series', 'studio', 'publisher', 'tags', 'plot', 'runtime'];
 const NET_REASON = {
   cloudflare_challenge: 'Cloudflare 人机验证', cloudflare_blocked: 'Cloudflare 拦截', geo_restricted: '地域限制',
   ip_banned: 'IP 被封', age_verification: '需年龄验证', timeout: '超时', network: '网络错误', rate_limited: '限流',

@@ -26,6 +26,63 @@ window.MlSettingsMixin = {
         if (this.settingsTab === 'checkup' && !this.cu.report && !this.cu.busy && !this.cu.fixing) this.runCheckup(false);
         // 导出是后台任务：进分页拉一次状态（在跑则自动续上轮询）
         if (this.settingsTab === 'export') this.pollExport();
+        if (this.settingsTab === 'backup') this.loadBackupCfg();
+        if (this.settingsTab === 'schedule') this.loadSchedCfg();
+      },
+      // ===== 每日自动备份（P0-2）=====
+      async loadBackupCfg() {
+        try {
+          const r = await api('/api/backup/config');
+          this.backupCfg = { enabled: !!r.enabled, keep: r.keep || 10, dir2: r.dir2 || '', last: r.last || '', prebatch: !!r.prebatch, prebatchMin: r.prebatchMin || 20, files: r.files || [], busy: false, msg: '' };
+        } catch (e) { this.backupCfg.msg = e.message; }
+      },
+      async saveBackupCfg() {
+        try {
+          await apiPut('/api/backup/config', { enabled: this.backupCfg.enabled, keep: Math.min(Math.max(Number(this.backupCfg.keep) || 10, 1), 90), dir2: this.backupCfg.dir2 || '' });
+          this.backupCfg.msg = '已保存';
+        } catch (e) { this.backupCfg.msg = e.message; }
+      },
+      async runBackupNow() {
+        if (this.backupCfg.busy) return;
+        this.backupCfg.busy = true;
+        this.backupCfg.msg = '';
+        try {
+          const r = await apiPost('/api/backup/run', {});
+          this.backupCfg.msg = r.ok ? '备份完成：' + r.path : (r.message || '备份失败');
+          await this.loadBackupCfg();
+          this.backupCfg.msg = r.ok ? '备份完成' : (r.message || '备份失败');
+        } catch (e) { this.backupCfg.msg = e.message; }
+        finally { this.backupCfg.busy = false; }
+      },
+      // ===== 每日例程调度器（P1-4）=====
+      async loadSchedCfg() {
+        try {
+          const r = await api('/api/schedule/config');
+          this.schedCfg = { enabled: !!r.enabled, time: r.time || '03:00', steps: r.steps || [], radarLimit: r.radarLimit || 60, last: r.last || '', running: !!r.running, log: r.log || [], busy: false, msg: '' };
+        } catch (e) { this.schedCfg.msg = e.message; }
+      },
+      async saveSchedCfg() {
+        try {
+          await apiPut('/api/schedule/config', { enabled: this.schedCfg.enabled, time: this.schedCfg.time, steps: this.schedCfg.steps, radarLimit: Math.min(Math.max(Number(this.schedCfg.radarLimit) || 60, 1), 300) });
+          this.schedCfg.msg = '已保存';
+        } catch (e) { this.schedCfg.msg = e.message; }
+      },
+      toggleSchedStep(s) {
+        const i = this.schedCfg.steps.indexOf(s);
+        if (i >= 0) this.schedCfg.steps.splice(i, 1); else this.schedCfg.steps.push(s);
+        this.saveSchedCfg();
+      },
+      async runSchedNow() {
+        if (this.schedCfg.busy || this.schedCfg.running) return;
+        this.schedCfg.busy = true;
+        this.schedCfg.msg = '例程运行中…';
+        try {
+          await apiPost('/api/schedule/run', {}, 600000);
+          this.schedCfg.msg = '';
+          await this.loadSchedCfg();
+          this.schedCfg.msg = '例程完成';
+        } catch (e) { this.schedCfg.msg = e.message; }
+        finally { this.schedCfg.busy = false; }
       },
       async runExport(kind) {
         if (this.exp.running) return;
@@ -51,7 +108,7 @@ window.MlSettingsMixin = {
         this.scrape = { code: code || '', ct: '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [], trace: null };
       },
       async loadSettings() {
-        this.scrapeCfg = { amaneBaseUrl: AMANE_BASE, amaneToken: '', amaneExe: '', concurrency: 4, hourlyQuota: 0, backend: 'sidecar', scrapeContentType: '', busy: false, ok: null, msg: '' };
+        this.scrapeCfg = { amaneBaseUrl: AMANE_BASE, amaneToken: '', amaneExe: '', concurrency: 4, hourlyQuota: 0, backend: 'sidecar', scrapeContentType: '', fp: {}, busy: false, ok: null, msg: '' };
         try {
           const r = await api('/api/scrape/config');
           this.scrapeCfg.amaneBaseUrl = r.amaneBaseUrl || AMANE_BASE;
@@ -61,6 +118,12 @@ window.MlSettingsMixin = {
           this.scrapeCfg.hourlyQuota = r.hourlyQuota || 0;
           if (r.backend === 'amane' || r.backend === 'sidecar') this.scrapeCfg.backend = r.backend;
           this.scrapeCfg.scrapeContentType = r.scrapeContentType || '';
+          try {
+            const fp = JSON.parse(r.fieldPriority || '{}');
+            const rows = {};
+            for (const [k, v] of Object.entries(fp)) rows[k] = Array.isArray(v) ? v.join(',') : '';
+            this.scrapeCfg.fp = rows;
+          } catch (e) { this.scrapeCfg.fp = {}; }
         } catch (e) { this.scrapeCfg.msg = e.message; this.scrapeCfg.ok = false; }
         this.loadSidecar();
         this.loadSamplesRetry();
@@ -335,7 +398,12 @@ window.MlSettingsMixin = {
         this.scrapeCfg.busy = true;
         this.scrapeCfg.msg = '';
         try {
-          const r = await apiPut('/api/scrape/config', { backend: this.scrapeCfg.backend, amaneBaseUrl: this.scrapeCfg.amaneBaseUrl, amaneToken: this.scrapeCfg.amaneToken, amaneExe: this.scrapeCfg.amaneExe, concurrency: Number(this.scrapeCfg.concurrency) || 4, scrapeContentType: this.scrapeCfg.scrapeContentType || '', hourlyQuota: Math.min(Math.max(Number(this.scrapeCfg.hourlyQuota) || 0, 0), 3600) });
+          const fpObj = {};
+          for (const f of FP_FIELDS) {
+            const s = (this.scrapeCfg.fp[f] || '').trim();
+            if (s) fpObj[f] = s.split(/[,，\s]+/).map(x => x.trim().toLowerCase()).filter(Boolean);
+          }
+          const r = await apiPut('/api/scrape/config', { backend: this.scrapeCfg.backend, amaneBaseUrl: this.scrapeCfg.amaneBaseUrl, amaneToken: this.scrapeCfg.amaneToken, amaneExe: this.scrapeCfg.amaneExe, concurrency: Number(this.scrapeCfg.concurrency) || 4, scrapeContentType: this.scrapeCfg.scrapeContentType || '', hourlyQuota: Math.min(Math.max(Number(this.scrapeCfg.hourlyQuota) || 0, 0), 3600), fieldPriority: JSON.stringify(fpObj) });
           this.scrapeCfg.ok = r.ok;
           this.scrapeCfg.msg = r.message;
           if (r.amaneBaseUrl) this.scrapeCfg.amaneBaseUrl = r.amaneBaseUrl;

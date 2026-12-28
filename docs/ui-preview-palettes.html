@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>MovieLibrary 配色方案预览（4 套对比）</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family:"Segoe UI","Microsoft YaHei",sans-serif; background:#e9eaee; font-size:14px; color:#222; }
+
+.jump { position:sticky; top:0; z-index:99; display:flex; gap:10px; align-items:center; padding:10px 18px; background:#1c1e26; color:#fff; }
+.jump b { font-size:13px; opacity:.75; margin-right:6px; }
+.jump a { color:#fff; text-decoration:none; font-size:13px; padding:5px 14px; border-radius:99px; border:1px solid rgba(255,255,255,.3); }
+.jump a:hover { background:rgba(255,255,255,.15); }
+
+.scheme { padding:26px 26px 40px; }
+.scheme > h2 { font-size:18px; margin-bottom:4px; }
+.scheme > p.desc { font-size:13px; color:#555; margin-bottom:16px; }
+
+/* ── 缩微外壳 ─────────────────── */
+.frame { border-radius:14px; overflow:hidden; box-shadow:0 18px 50px rgba(0,0,0,.22); display:flex; height:660px;
+  background:var(--bg); color:var(--text); }
+
+.side { width:150px; flex-shrink:0; background:var(--panel); border-right:1px solid var(--border-soft); padding:12px 9px; display:flex; flex-direction:column; gap:3px; }
+.brandrow { display:flex; align-items:center; gap:7px; padding:4px 8px 12px; }
+.brandrow .logo { width:20px; height:20px; border-radius:6px; background:linear-gradient(135deg,var(--amber-hi),var(--accent)); }
+.brandrow span { font-weight:700; font-size:12px; letter-spacing:1px; }
+.nav { display:flex; align-items:center; gap:8px; padding:8px 11px; border-radius:8px; font-size:12.5px; color:var(--muted); cursor:default; }
+.nav .ic { width:14px; height:14px; border-radius:4px; background:var(--surface2); flex-shrink:0; }
+.nav:hover { background:var(--surface); color:var(--text); }
+.nav.on { background:linear-gradient(135deg,var(--amber-hi),var(--accent)); color:var(--accent-ink); font-weight:600; }
+.nav.on .ic { background:rgba(0,0,0,.18); }
+.side .spacer { flex:1; }
+
+.main { flex:1; min-width:0; display:flex; flex-direction:column; }
+.top { display:flex; align-items:center; gap:12px; padding:11px 18px; background:var(--topbg, var(--panel)); border-bottom:1px solid var(--border-soft); backdrop-filter:blur(8px); }
+.top .stats { font-size:11.5px; color:var(--muted); }
+.top .stats b { color:var(--accent-deep); }
+.search { margin-left:auto; position:relative; width:230px; }
+.search input { width:100%; padding:7px 12px 7px 30px; background:var(--surface); border:1px solid var(--border); border-radius:8px; color:var(--text); font-size:12.5px; outline:none; }
+.search::before { content:"⌕"; position:absolute; left:10px; top:5px; color:var(--faint); font-size:14px; }
+.btn { display:inline-flex; align-items:center; gap:5px; border:none; border-radius:8px; padding:7px 14px; font-size:12.5px; font-weight:600; cursor:default; }
+.btn.primary { background:linear-gradient(135deg,var(--amber-hi),var(--accent)); color:var(--accent-ink); box-shadow:0 3px 12px var(--accent-glow); }
+.btn.ghost { background:var(--surface); color:var(--muted); border:1px solid var(--border); font-weight:500; }
+
+.filters { display:flex; align-items:center; gap:8px; padding:9px 18px; border-bottom:1px solid var(--border-soft); background:var(--panel); flex-wrap:wrap; }
+.chip { padding:4px 12px; border-radius:99px; font-size:12px; background:var(--surface); border:1px solid var(--border); color:var(--muted); cursor:default; }
+.chip.on { background:var(--accent-soft); color:var(--accent-deep); border-color:var(--accent-line); font-weight:600; }
+.chip.active-filter { background:var(--panel); border-color:var(--accent-line); color:var(--accent-deep); }
+.chip.active-filter i { font-style:normal; opacity:.55; margin-left:5px; }
+
+.body { flex:1; display:flex; gap:14px; padding:14px 18px; overflow:hidden; }
+.grid { flex:1; display:grid; grid-template-columns:repeat(4,1fr); gap:12px; align-content:start; }
+
+.card { background:var(--panel); border:1px solid var(--border-soft); border-radius:10px; overflow:hidden; box-shadow:var(--card-shadow); }
+.cover { position:relative; aspect-ratio:1.42; }
+.cover .ph { width:100%; height:100%; }
+.badge-code { position:absolute; left:6px; bottom:6px; padding:2px 7px; border-radius:5px; font-size:10px; font-weight:700; background:var(--badge-bg); color:var(--badge-ink); backdrop-filter:blur(4px); }
+.badge-hd { position:absolute; right:6px; top:6px; padding:2px 6px; border-radius:5px; font-size:9.5px; font-weight:700; background:var(--blue); color:#fff; }
+.stars { position:absolute; right:6px; bottom:6px; font-size:10px; color:var(--star); letter-spacing:1px; text-shadow:0 1px 3px rgba(0,0,0,.5); }
+.cinfo { padding:7px 9px 9px; }
+.ctitle { font-size:12px; font-weight:600; line-height:1.35; height:2.7em; overflow:hidden; }
+.cmeta { margin-top:5px; display:flex; gap:5px; flex-wrap:wrap; }
+.mtag { font-size:10px; padding:1.5px 7px; border-radius:99px; background:var(--surface); border:1px solid var(--border-soft); color:var(--faint); }
+.mtag.actor { color:var(--accent-deep); background:var(--accent-soft); border-color:transparent; }
+
+/* 右侧抽屉样例 */
+.drawer { width:250px; flex-shrink:0; background:var(--panel); border:1px solid var(--border-soft); border-radius:12px; box-shadow:var(--shadow); display:flex; flex-direction:column; overflow:hidden; }
+.drawer .dhead { padding:11px 14px; border-bottom:1px solid var(--border-soft); font-size:13px; font-weight:700; display:flex; justify-content:space-between; align-items:center; }
+.drawer .dhead .x { color:var(--faint); font-weight:400; }
+.drawer .dbody { padding:12px 14px; overflow:auto; flex:1; }
+.field { margin-bottom:10px; }
+.field .k { font-size:10.5px; color:var(--faint); margin-bottom:3px; }
+.field .v { font-size:12.5px; }
+.field input, .field select { width:100%; padding:6px 9px; background:var(--surface); border:1px solid var(--border); border-radius:7px; color:var(--text); font-size:12px; }
+.dfoot { padding:10px 14px; border-top:1px solid var(--border-soft); display:flex; gap:8px; justify-content:flex-end; }
+.btn.danger { background:var(--danger-soft); color:var(--danger); border:1px solid var(--danger-line); }
+.toast { margin:0 14px 12px; padding:8px 12px; border-radius:9px; background:var(--toast-bg); color:var(--toast-ink); font-size:12px; box-shadow:var(--shadow); display:flex; gap:8px; align-items:center; }
+.toast .ok { color:var(--success); font-weight:700; }
+.seg { display:flex; border:1px solid var(--border); border-radius:8px; overflow:hidden; margin-bottom:10px; }
+.seg span { flex:1; text-align:center; padding:5px 0; font-size:11.5px; color:var(--muted); background:var(--surface); }
+.seg span.sel { background:var(--accent); color:var(--accent-ink); font-weight:600; }
+
+/* ── 方案一：暗夜影院 ─────────── */
+.s1 { --bg:#14161c; --panel:#1c1f27; --surface:#232733; --surface2:#2b3040; --border:#313747; --border-soft:#262b38;
+  --text:#e8eaf0; --muted:#9aa1b0; --faint:#6d7484;
+  --accent:#e0a63c; --accent-deep:#f0bc63; --accent-ink:#201605; --amber-hi:#f0bc63;
+  --accent-soft:rgba(224,166,60,.14); --accent-line:rgba(224,166,60,.4); --accent-glow:rgba(224,166,60,.25);
+  --blue:#5b84e8; --danger:#e05c5c; --danger-soft:rgba(224,92,92,.12); --danger-line:rgba(224,92,92,.4); --success:#4cc38a;
+  --star:#f0bc63; --badge-bg:rgba(10,12,18,.72); --badge-ink:#e8eaf0;
+  --card-shadow:0 4px 14px rgba(0,0,0,.4); --shadow:0 14px 36px rgba(0,0,0,.55);
+  --toast-bg:#232733; --toast-ink:#e8eaf0; --topbg:rgba(28,31,39,.85); }
+.s1 .card:hover { outline:1px solid var(--accent-line); }
+
+/* ── 方案二：静谧靛蓝 ─────────── */
+.s2 { --bg:#f3f4f9; --panel:#ffffff; --surface:#eef0f6; --surface2:#e2e5ee; --border:#d5d9e4; --border-soft:#e4e7ef;
+  --text:#22252e; --muted:#565d6e; --faint:#7a8194;
+  --accent:#4f6bed; --accent-deep:#3a53c5; --accent-ink:#ffffff; --amber-hi:#6b84f2;
+  --accent-soft:rgba(79,107,237,.1); --accent-line:rgba(79,107,237,.4); --accent-glow:rgba(79,107,237,.28);
+  --blue:#4f6bed; --danger:#d64545; --danger-soft:rgba(214,69,69,.08); --danger-line:rgba(214,69,69,.35); --success:#2e9e6b;
+  --star:#d99a2b; --badge-bg:rgba(20,24,38,.66); --badge-ink:#fff;
+  --card-shadow:0 2px 10px rgba(35,40,70,.08); --shadow:0 12px 32px rgba(35,40,70,.16);
+  --toast-bg:#22252e; --toast-ink:#fff; --topbg:rgba(255,255,255,.86); }
+
+/* ── 方案三：石墨中性 ─────────── */
+.s3 { --bg:#f5f5f4; --panel:#ffffff; --surface:#f0f0ee; --surface2:#e4e4e1; --border:#d8d8d4; --border-soft:#e8e8e5;
+  --text:#1c1917; --muted:#57534e; --faint:#8a857e;
+  --accent:#3d64dd; --accent-deep:#2c4cb0; --accent-ink:#ffffff; --amber-hi:#5a7ce6;
+  --accent-soft:rgba(61,100,221,.09); --accent-line:rgba(61,100,221,.38); --accent-glow:rgba(61,100,221,.22);
+  --blue:#3d64dd; --danger:#c74a4a; --danger-soft:rgba(199,74,74,.07); --danger-line:rgba(199,74,74,.32); --success:#3d8f68;
+  --star:#c9962e; --badge-bg:rgba(28,25,23,.62); --badge-ink:#fff;
+  --card-shadow:0 1px 6px rgba(28,25,23,.07); --shadow:0 12px 30px rgba(28,25,23,.14);
+  --toast-bg:#1c1917; --toast-ink:#fafaf9; --topbg:rgba(255,255,255,.88); }
+.s3 .nav.on { background:var(--text); color:#fff; }
+.s3 .seg span.sel { background:var(--text); color:#fff; }
+
+/* ── 方案四：深绿复古 ─────────── */
+.s4 { --bg:#f4f1e7; --panel:#fffdf6; --surface:#efeade; --surface2:#e4ddca; --border:#d9d0b8; --border-soft:#e7e0cd;
+  --text:#26302a; --muted:#5c6357; --faint:#858a78;
+  --accent:#2f6b4f; --accent-deep:#245240; --accent-ink:#f6f3e4; --amber-hi:#418a66;
+  --accent-soft:rgba(47,107,79,.1); --accent-line:rgba(47,107,79,.4); --accent-glow:rgba(47,107,79,.24);
+  --blue:#4a6fa5; --danger:#b04a3a; --danger-soft:rgba(176,74,58,.09); --danger-line:rgba(176,74,58,.35); --success:#2f6b4f;
+  --star:#b98a2a; --badge-bg:rgba(38,48,42,.68); --badge-ink:#f6f3e4;
+  --card-shadow:0 2px 8px rgba(70,60,30,.1); --shadow:0 12px 30px rgba(70,60,30,.18);
+  --toast-bg:#26302a; --toast-ink:#f6f3e4; --topbg:rgba(255,253,246,.88); }
+.s4 .brandrow span { color:var(--accent-deep); }
+
+/* ── 方案五：深绿·夜（④ 的夜间版） ── */
+.s5 { --bg:#121613; --panel:#1a1f1a; --surface:#222822; --surface2:#2b322b; --border:#343c34; --border-soft:#252c25;
+  --text:#e8ece2; --muted:#99a294; --faint:#6e776a;
+  --accent:#55a077; --accent-deep:#86c8a2; --accent-ink:#0d1710; --amber-hi:#6cb98d;
+  --accent-soft:rgba(85,160,119,.14); --accent-line:rgba(85,160,119,.4); --accent-glow:rgba(85,160,119,.25);
+  --blue:#7ba3c9; --danger:#d0695a; --danger-soft:rgba(208,105,90,.14); --danger-line:rgba(208,105,90,.4); --success:#55a077;
+  --star:#c9a24a; --badge-bg:rgba(8,12,8,.72); --badge-ink:#e8ece2;
+  --card-shadow:0 4px 14px rgba(0,0,0,.4); --shadow:0 14px 36px rgba(0,0,0,.5);
+  --toast-bg:#222822; --toast-ink:#e8ece2; --topbg:rgba(26,31,26,.85); }
+.s5 .brandrow span { color:var(--star); }
+.s5 .card:hover { outline:1px solid var(--accent-line); }
+
+/* ── 夜间候选 A：咖啡暖棕夜 ── */
+.s5a { --bg:#171310; --panel:#201a15; --surface:#2a231c; --surface2:#362d24; --border:#40352a; --border-soft:#2d261f;
+  --text:#ede6da; --muted:#a99c89; --faint:#7e7364;
+  --accent:#8fb99a; --accent-deep:#b3d4bb; --accent-ink:#15201a; --amber-hi:#a7c9b0;
+  --accent-soft:rgba(143,185,154,.13); --accent-line:rgba(143,185,154,.38); --accent-glow:rgba(143,185,154,.2);
+  --blue:#8aa9c9; --danger:#d07a63; --danger-soft:rgba(208,122,99,.14); --danger-line:rgba(208,122,99,.4); --success:#8fb99a;
+  --star:#d4a94e; --badge-bg:rgba(10,8,6,.72); --badge-ink:#ede6da;
+  --card-shadow:0 4px 14px rgba(0,0,0,.45); --shadow:0 14px 36px rgba(0,0,0,.55);
+  --toast-bg:#2a231c; --toast-ink:#ede6da; --topbg:rgba(32,26,21,.85); }
+.s5a .brandrow span { color:var(--star); }
+.s5a .card:hover { outline:1px solid var(--accent-line); }
+
+/* ── 夜间候选 B：墨黑金夜（共用墨黑底，5 种金色变体） ── */
+.s5b, .s5b2, .s5b3, .s5b4, .s5b5 {
+  --bg:#171716; --panel:#1f1f1e; --surface:#272726; --surface2:#313130; --border:#3a3a38; --border-soft:#2b2b29;
+  --text:#e9e9e5; --muted:#a0a09a; --faint:#75756f;
+  --blue:#82a4c4; --danger:#cc6b5c; --danger-soft:rgba(204,107,92,.13); --danger-line:rgba(204,107,92,.4); --success:#7fae8e;
+  --badge-bg:rgba(9,9,8,.72); --badge-ink:#e9e9e5;
+  --card-shadow:0 4px 14px rgba(0,0,0,.45); --shadow:0 14px 36px rgba(0,0,0,.55);
+  --toast-bg:#272726; --toast-ink:#e9e9e5; --topbg:rgba(31,31,30,.85);
+  --accent-soft:color-mix(in srgb, var(--accent) 12%, transparent);
+  --accent-line:color-mix(in srgb, var(--accent) 38%, transparent);
+  --accent-glow:color-mix(in srgb, var(--accent) 20%, transparent); }
+.s5b  { --accent:#c9a24a; --accent-deep:#dfc078; --accent-ink:#1d1708; --amber-hi:#dfc078; --star:#c9a24a; }
+.s5b2 { --accent:#d9c48e; --accent-deep:#e8d8ac; --accent-ink:#241d0c; --amber-hi:#e8d8ac; --star:#d9c48e; }
+.s5b3 { --accent:#e0a445; --accent-deep:#f0bd6d; --accent-ink:#241505; --amber-hi:#f0bd6d; --star:#e0a445; }
+.s5b4 { --accent:#c08552; --accent-deep:#d6a271; --accent-ink:#201207; --amber-hi:#d6a271; --star:#c9925e; }
+.s5b5 { --accent:#cf9484; --accent-deep:#e0b0a2; --accent-ink:#23100c; --amber-hi:#e0b0a2; --star:#cf9484; }
+.s5b .brandrow span, .s5b2 .brandrow span, .s5b3 .brandrow span, .s5b4 .brandrow span, .s5b5 .brandrow span { color:var(--star); }
+.s5b .card:hover, .s5b2 .card:hover, .s5b3 .card:hover, .s5b4 .card:hover, .s5b5 .card:hover { outline:1px solid var(--accent-line); }
+
+/* ── 夜间候选 C：藏青夜 ── */
+.s5c { --bg:#12161f; --panel:#191e2a; --surface:#212736; --surface2:#2a3143; --border:#333b4e; --border-soft:#252b3a;
+  --text:#e7eaf2; --muted:#9aa3b5; --faint:#6f7889;
+  --accent:#6fb08c; --accent-deep:#9ed0b4; --accent-ink:#0d1a13; --amber-hi:#8cc5a5;
+  --accent-soft:rgba(111,176,140,.13); --accent-line:rgba(111,176,140,.38); --accent-glow:rgba(111,176,140,.2);
+  --blue:#7ba3d0; --danger:#d06a6a; --danger-soft:rgba(208,106,106,.13); --danger-line:rgba(208,106,106,.4); --success:#6fb08c;
+  --star:#d4a94e; --badge-bg:rgba(7,10,16,.72); --badge-ink:#e7eaf2;
+  --card-shadow:0 4px 14px rgba(0,0,0,.45); --shadow:0 14px 36px rgba(0,0,0,.55);
+  --toast-bg:#212736; --toast-ink:#e7eaf2; --topbg:rgba(25,30,42,.85); }
+.s5c .brandrow span { color:var(--star); }
+.s5c .card:hover { outline:1px solid var(--accent-line); }
+</style>
+</head>
+<body>
+
+<div class="jump">
+  <b>墨黑金夜 · 金色变体对比：</b>
+  <a href="#s4">④ 日间（基准）</a>
+  <a href="#s5b">B1·古金</a>
+  <a href="#s5b2">B2·香槟金</a>
+  <a href="#s5b3">B3·琥珀金</a>
+  <a href="#s5b4">B4·青铜</a>
+  <a href="#s5b5">B5·玫瑰金</a>
+</div>
+
+<!-- 每套方案一份相同的缩微界面：侧边栏 / 顶栏 / 筛选胶囊 / 卡片网格 / 详情抽屉 / toast -->
+<script>
+const COVERS = [
+  ["linear-gradient(135deg,#8a5a8f,#c98a8a)","ABC-123","盛夏的果实 完整高清版","三上悠亜","★★★★☆"],
+  ["linear-gradient(135deg,#3a5a8c,#6a9ac9)","DEF-456","せフレの品格 特別編","明日花キララ","★★★★★"],
+  ["linear-gradient(135deg,#8c6a3a,#c9a86a)","GHI-789","OL 加班夜 导演剪辑","桃乃木かな","★★★☆☆"],
+  ["linear-gradient(135deg,#5a8c6a,#8cc9a0)","JKL-012","温泉旅馆 一泊二日","桥本ありな","★★★★☆"],
+  ["linear-gradient(135deg,#8c3a4a,#c96a7a)","MNO-345","女教师 放学后","波多野结衣","★★★★★"],
+  ["linear-gradient(135deg,#4a4a8c,#7a7ac9)","PQR-678","人妻交换 第三章","爱音まりあ","★★★☆☆"],
+  ["linear-gradient(135deg,#7a5a3a,#b99a6a)","STU-901","按摩棒 高级沙龙","天使もえ","★★★★☆"],
+  ["linear-gradient(135deg,#3a7a7a,#6ab9b9)","VWX-234","水着 夏日海边物语","河北彩花","★★★★★"],
+];
+function coverCard([g,code,title,actor,stars]){
+  return `<div class="card"><div class="cover"><div class="ph" style="background:${g}"></div>
+    <span class="badge-code">${code}</span><span class="badge-hd">HD</span><span class="stars">${stars}</span></div>
+    <div class="cinfo"><div class="ctitle">${title}</div>
+    <div class="cmeta"><span class="mtag actor">${actor}</span><span class="mtag">2024</span><span class="mtag">单体</span></div></div></div>`;
+}
+function frame(scheme){
+  return `<div class="frame ${scheme}">
+  <div class="side">
+    <div class="brandrow"><div class="logo"></div><span>MOVIE LIB</span></div>
+    <div class="nav on"><div class="ic"></div>片库</div>
+    <div class="nav"><div class="ic"></div>演员</div>
+    <div class="nav"><div class="ic"></div>发行商</div>
+    <div class="nav"><div class="ic"></div>分类</div>
+    <div class="spacer"></div>
+    <div class="nav"><div class="ic"></div>刮削</div>
+    <div class="nav"><div class="ic"></div>设置</div>
+  </div>
+  <div class="main">
+    <div class="top">
+      <div class="stats">共 <b>1,284</b> 部 · 演员 <b>412</b> · 标签 <b>96</b></div>
+      <div class="search"><input placeholder="搜索片名 / 导演 / 主演…"></div>
+      <button class="btn ghost">导入</button>
+      <button class="btn primary">⛅ 刮削</button>
+    </div>
+    <div class="filters">
+      <span class="chip on">全部</span><span class="chip">已想看</span><span class="chip">高分</span>
+      <span class="chip">筛选 ▾</span><span class="chip">排序 ▾</span>
+      <span class="chip active-filter">演员: 三上悠亜 <i>×</i></span>
+      <span class="chip active-filter">2022–2024 <i>×</i></span>
+    </div>
+    <div class="body">
+      <div class="grid">${COVERS.map(coverCard).join("")}</div>
+      <div class="drawer">
+        <div class="dhead">编辑影片 <span class="x">✕</span></div>
+        <div class="dbody">
+          <div class="seg"><span class="sel">信息</span><span>标签</span><span>附件</span></div>
+          <div class="field"><div class="k">番号</div><input value="ABC-123"></div>
+          <div class="field"><div class="k">标题</div><input value="盛夏的果实 完整高清版"></div>
+          <div class="field"><div class="k">评分</div><div class="v" style="color:var(--star)">★★★★☆</div></div>
+          <div class="field"><div class="k">发行日期</div><input value="2024-06-18"></div>
+        </div>
+        <div class="toast"><span class="ok">✓</span>刮削完成 · 已更新 3 个字段</div>
+        <div class="dfoot"><button class="btn danger">删除</button><button class="btn ghost">取消</button><button class="btn primary">保存</button></div>
+      </div>
+    </div>
+  </div>
+</div>`;
+}
+const schemes = [
+  ["s4","④ 深绿复古（日间·基准）","米白纸感底 + 墨绿强调 + 金色点缀。已选定的日间基调。"],
+  ["s5b","B1·古金（原版）","偏橄榄的古典金 #c9a24a，最「复古收藏馆」，与日间版的点缀金同源。"],
+  ["s5b2","B2·香槟金","提亮减饱和的淡金 #d9c48e，更轻盈优雅，大面积使用时不刺眼，夜间舒适度最好。"],
+  ["s5b3","B3·琥珀金","偏橙的暖金 #e0a445，最有「灯光感」，按钮与选中态更醒目活跃。"],
+  ["s5b4","B4·青铜","偏红的深金 #c08552，金属感更厚重，气质沉稳但强调色存在感略弱。"],
+  ["s5b5","B5·玫瑰金","偏粉的金 #cf9484，最柔和时髦，与墨黑底对比出轻奢感，但和日间绿金的血缘最淡。"],
+];
+document.body.insertAdjacentHTML("beforeend", schemes.map(([id,name,desc])=>
+  `<div class="scheme" id="${id}"><h2>${name}</h2><p class="desc">${desc}</p>${frame(id)}</div>`).join(""));
+</script>
+</body>
+</html>

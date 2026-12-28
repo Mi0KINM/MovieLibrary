@@ -597,6 +597,23 @@ public static partial class Api
         var backups = Path.Combine(Path.GetDirectoryName(db.DbPath)!, "backups");
         var trashSnapshots = Directory.Exists(backups) ? Directory.GetDirectories(backups, "delete-*").Length : 0;
 
+        // 疑似重复封面（P2-4）：phash 分桶比对，报告分组不自动修——留给人工判断换号重发
+        var phashMissing = Scalar("SELECT COUNT(*) FROM movies WHERE deleted_at IS NULL AND poster <> '' AND phash IS NULL");
+        var coverGroups = FindDuplicateCovers(LoadPhashItems(conn));
+        var dupCovers = coverGroups.Take(50).Select(g =>
+        {
+            var seen = new HashSet<int>();
+            var members = new List<object>();
+            var maxDist = 0;
+            foreach (var (a, b, d) in g)
+            {
+                if (d > maxDist) maxDist = d;
+                if (seen.Add(a.Id)) members.Add(new { id = a.Id, code = a.Code, title = a.Title, poster = a.Poster });
+                if (seen.Add(b.Id)) members.Add(new { id = b.Id, code = b.Code, title = b.Title, poster = b.Poster });
+            }
+            return new { maxDist, members };
+        }).ToList();
+
         object? fixedResult = null;
         if (fix)
         {
@@ -621,6 +638,9 @@ public static partial class Api
             missingAvatarSample = missingAvatars.Take(20).ToArray(),
             trashSnapshots,
             trashKeep = TrashKeep,
+            phashMissing,
+            dupCoverGroups = coverGroups.Count,
+            dupCovers,
             fix,
             // 不能叫 fixed：那是 C# 关键字，匿名对象成员名会直接编译不过
             applied = fixedResult

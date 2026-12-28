@@ -26,6 +26,19 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><circle cx="7" cy="7" r="1.5"/></svg>
       <span>分类</span>
     </button>
+    <button class="side-item" :class="{on: section==='pool'}" @click="setSection('pool')" title="番号池">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+      <span>番号池</span>
+      <i class="side-badge" v-if="pool.counts.pending">{{ pool.counts.pending }}</i>
+    </button>
+    <button class="side-item" :class="{on: section==='collections'}" @click="setSection('collections')" title="自定义合集">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="4" rx="1.5"/><path d="M5 8v11a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 19V8"/><path d="M10 12h4"/></svg>
+      <span>合集</span>
+    </button>
+    <button class="side-item" :class="{on: section==='stats'}" @click="setSection('stats')" title="统计仪表盘">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/></svg>
+      <span>统计</span>
+    </button>
     <div class="side-spacer"></div>
     <button class="side-item" :class="{on: section==='scrape'}" @click="setSection('scrape')" title="刮削">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.88 18.09A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.29"/><path d="M8 17l4 4 4-4M12 12v9"/></svg>
@@ -75,6 +88,8 @@
 
   <div class="filterbar" v-show="section==='library'">
     <div class="active-filters">
+      <span class="chip view" v-for="v in views" :key="'v'+v.id" @click="applyView(v)" :title="'应用视图：'+v.name">{{ v.name }}<i class="chip-x" @click.stop="deleteView(v)" title="删除视图">×</i></span>
+      <span class="chip save" @click="saveCurrentView" title="把当前筛选与排序保存为视图">＋存视图</span>
       <span class="chip on" v-if="filters.cast" @click="filters.cast='';reload()" title="点击清除演员筛选">演员：{{ filters.cast }} ×</span>
       <span class="chip on" v-if="filters.label" @click="filters.label='';reload()" title="点击清除发行商筛选">发行商：{{ filters.label }} ×</span>
       <span class="chip on" v-if="filters.company" @click="filters.company='';reload()" title="点击清除制作商筛选">制作商：{{ filters.company }} ×</span>
@@ -102,7 +117,12 @@
         <option value="duration">时长最长</option>
         <option value="code">A-Z</option>
         <option value="random">随机</option>
+        <option value="unseen">最久没看</option>
       </select>
+      <button class="btn ghost small tag-filter-btn" @click="openDiscover('random')" title="随机漫游：抽 12 部 / 最近添加 / 最久没看">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+        漫游
+      </button>
       <button class="icon-btn" :class="{on: batch.on}" @click="toggleBatch" :title="batch.on ? '退出批量选择' : '批量选择（勾选后批量删除）'">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3.5 6.5h8M3.5 12h8M3.5 17.5h5"/><rect x="14.5" y="13" width="7" height="7" rx="1.8"/><path d="M16.2 16.5l1.5 1.5 2.7-3"/></svg>
       </button>
@@ -123,6 +143,8 @@
       <span class="bb-info">已选 <b>{{ batch.sel.length }}</b> 部</span>
       <button class="btn ghost small" :disabled="batch.busy" @click="batchSelectAll">全选{{ hasFilter ? '筛选结果' : '全部' }}</button>
       <button class="btn ghost small" :disabled="!batch.sel.length" @click="batchClear">清空</button>
+      <button class="btn ghost small" :disabled="!batch.sel.length" @click="openBatchEdit" title="整批改评分 / 标签 / 系列（尊重字段锁）">批量编辑 <i v-if="batch.sel.length">{{ batch.sel.length }}</i></button>
+      <button class="btn ghost small" :disabled="!batch.sel.length" @click="batchAddToCollection" title="加入自定义合集（输入名称，不存在则新建）">加入合集</button>
       <button class="btn danger small" :disabled="!batch.sel.length || batch.busy" @click="batchDelete">删除所选 <i>{{ batch.sel.length }}</i></button>
       <button class="btn ghost small" @click="toggleBatch">退出</button>
       <span class="bb-hint">批量模式下点卡片即勾选；全选按当前筛选结果，含未翻页的部分</span>
@@ -217,7 +239,7 @@
       <span class="pager-info">共 {{ total }} 部</span>
     </div>
     </div>
-    <div v-if="section!=='library'" class="facet-view" :class="{wide: section==='actors' || section==='tags' || section==='companies'}">
+    <div v-if="section!=='library' && section!=='collections' && section!=='stats'" class="facet-view" :class="{wide: section==='actors' || section==='tags' || section==='companies'}">
       <h3 v-if="section!=='tags' && section!=='actors'" class="facet-title">{{ facetTitle }}</h3>
       <template v-if="section==='actors' && !actorDetail">
         <div class="facet-tabs">
@@ -274,7 +296,14 @@
                   <button class="icon-btn pull" :class="{busy: actorScrape.busy}" :disabled="actorScrape.busy" @click="actorScrapeRun(null)" :title="actorScrape.busy ? '刮削中…' : '刮削演员资料'">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.88 18.09A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.29"/><path d="M8 17l4 4 4-4M12 12v9"/></svg>
                   </button>
+                  <button class="icon-btn pull" :disabled="actorFill.busy" @click="actorFillWorks" :title="actorFill.busy ? '扫描站点作品列表中…' : '补全作品：扫 javdb 作品列表，库里没有的番号进番号池'">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+                  </button>
                 </span>
+              </div>
+              <div class="ad-merge-row" v-if="!actorInfoEdit">
+                <input class="tm-addinput" style="width:220px" v-model.trim="actorMerge.to" placeholder="合并到…（目标演员名）" @keyup.enter="runActorMerge">
+                <button class="btn ghost small danger" :disabled="actorMerge.busy || !actorMerge.to" @click="runActorMerge" title="把该演员的作品 / 资料 / 分类全部转移到目标名下，旧艺名今后刮削自动收敛">{{ actorMerge.busy ? '合并中…' : '合并演员' }}</button>
               </div>
               <div class="ad-scrape-msg" v-if="actorScrape.msg && !actorScrape.showCandidates">{{ actorScrape.msg }}</div>
               <div class="ad-candidates" v-if="actorScrape.showCandidates">
@@ -352,8 +381,23 @@
       <div v-if="section==='companies'" class="facet-tabs">
         <button :class="{on: companyTab==='label'}" @click="setCompanyTab('label')">发行商 {{ (meta.labelFacets || []).length }}</button>
         <button :class="{on: companyTab==='company'}" @click="setCompanyTab('company')">制作商 {{ (meta.companyFacets || []).length }}</button>
+        <button v-if="companyTab==='label'" class="lt-toggle" :class="{on: labelTree.on}" @click="toggleLabelTree" title="按制作商两级分组折叠浏览发行商">按制作商分组</button>
       </div>
-      <div v-if="section==='companies'" class="actor-grid">
+      <div v-if="section==='companies' && companyTab==='label' && labelTree.on" class="lt-tree">
+        <div class="lt-co" v-for="g in labelTree.items" :key="g.company">
+          <div class="lt-co-head" @click="ltToggle(g.company)">
+            <span class="lt-arrow" :class="{open: labelTree.open[g.company]}">▸</span>
+            <span class="lt-co-name" @click.stop="ltPickCompany(g.company)" title="点击按此制作商筛选片库">{{ g.company }}</span>
+            <i class="lt-count">{{ g.total }} 部 · {{ g.labels.length }} 个发行商</i>
+          </div>
+          <div v-if="labelTree.open[g.company]" class="lt-labels">
+            <button class="tag-chip" v-for="l in g.labels" :key="l.name" @click="ltPickLabel(l.name)" title="点击按此发行商筛选片库">{{ l.name }}<i>{{ l.count }}</i></button>
+          </div>
+        </div>
+        <p v-if="labelTree.busy" class="facet-empty">加载中…</p>
+        <p v-else-if="!labelTree.items.length" class="facet-empty">暂无数据</p>
+      </div>
+      <div v-if="section==='companies' && !(companyTab==='label' && labelTree.on)" class="actor-grid">
         <button class="actor-card" :class="{focus: facetFocus===f.name}" v-for="f in facetSlice(companyFiltered, 'company')" :key="f.name" @click="pickLabelFacet(f.name)" :title="'点击按此' + facetTitle + '筛选片库'">
           <div class="actor-cover">
             <div class="poster-ph actor-ph" :class="labelPhClass(f.name)" :style="labelPhColor(f.name)">
@@ -366,7 +410,7 @@
         </button>
         <p v-if="!companyFiltered.length" class="facet-empty">暂无数据</p>
       </div>
-      <div v-if="section==='companies' && facetHidden('company', companyFiltered)" class="facet-more">
+      <div v-if="section==='companies' && !(companyTab==='label' && labelTree.on) && facetHidden('company', companyFiltered)" class="facet-more">
         <button class="btn ghost small" @click="toggleFacet('company')">展开其余 {{ facetHidden('company', companyFiltered) }} 个发行商</button>
       </div>
       <template v-if="section==='tags'">
@@ -376,7 +420,7 @@
             <div class="cfg-backend tm-tabs">
               <button :class="{on: tagMgr.tab==='tags'}" @click="tagMgr.tab='tags'">标签</button>
               <button :class="{on: tagMgr.tab==='comps'}" @click="tagMgr.tab='comps'">复合 <i class="tm-tabn">{{ (meta.composites || []).length }}</i></button>
-              <button :class="{on: tagMgr.tab==='rules'}" @click="tagMgr.tab='rules'">规则 <i class="tm-tabn">{{ (meta.tagRules || []).length + (meta.seriesRules || []).length }}</i></button>
+              <button :class="{on: tagMgr.tab==='rules'}" @click="tagMgr.tab='rules'; loadAutoRules()">规则 <i class="tm-tabn">{{ (meta.tagRules || []).length + (meta.seriesRules || []).length }}</i></button>
               <button :class="{on: tagMgr.tab==='groups'}" @click="tagMgr.tab='groups'">分组</button>
               <button :class="{on: tagMgr.tab==='deleted'}" @click="tagMgr.tab='deleted'">已删除 <i class="tm-tabn">{{ (meta.deletedTags || []).length }}</i></button>
             </div>
@@ -436,7 +480,30 @@
                   <button class="btn ghost small danger" :disabled="tagMgr.busy" @click="delSeriesRule(r.source)" title="解除后今后导入不再自动替换此系列；已替换过的存量不受影响">解除</button>
                 </div>
                 <div v-if="!(meta.seriesRules && meta.seriesRules.length)" class="tm-empty">暂无系列规则——系列改名会自动记录到这里</div>
-                <p class="tm-rule-hint tm-note">规则对今后的导入与刮削自动生效；解除仅停止后续替换，不会还原已经改过的标签 / 系列。系列删除只清存量、不记规则。</p>
+                <p class="tm-rule-hint tm-note">规则对今后的导入与刮削自动生效；解除仅停止后续替换，不会还原已经改过的标签 / 系列。系列删除只清存量、不记规则。内置日中标签词典已按版本自动播种进上方标签规则（不覆盖自定义）。</p>
+                <div class="tm-rsec">自动打标规则 <i class="tm-tabn">{{ autoRules.list.length }}</i></div>
+                <div class="tm-row" v-for="r in autoRules.list" :key="r.id">
+                  <span class="tm-name">{{ {cast_has:'演员含', label_is:'发行商为', company_is:'制作商为', code_prefix:'番号前缀', tag_has:'已有标签'}[r.condKind] || r.condKind }}</span>
+                  <span class="tm-name">{{ r.condValue }}</span>
+                  <span class="tm-rule-arrow">→</span>
+                  <span class="tm-name">{{ r.field === 'series' ? '系列' : '标签' }} {{ r.actValue }}</span>
+                  <span class="tm-spacer"></span>
+                  <button class="btn ghost small" @click="toggleAutoRule(r)">{{ r.enabled ? '停用' : '启用' }}</button>
+                  <button class="btn ghost small danger" @click="delAutoRule(r)">删除</button>
+                </div>
+                <div v-if="!autoRules.list.length" class="tm-empty">暂无自动打标规则</div>
+                <div class="tm-ar-add">
+                  <select v-model="autoRules.condKind">
+                    <option value="cast_has">演员含</option><option value="label_is">发行商为</option><option value="company_is">制作商为</option><option value="code_prefix">番号前缀</option><option value="tag_has">已有标签</option>
+                  </select>
+                  <input class="tm-addinput" v-model.trim="autoRules.condValue" placeholder="条件值">
+                  <select v-model="autoRules.field"><option value="tags">→ 加标签</option><option value="series">→ 设系列（仅补空）</option></select>
+                  <input class="tm-addinput" v-model.trim="autoRules.actValue" placeholder="标签 / 系列名">
+                  <button class="btn primary small" :disabled="autoRules.busy" @click="addAutoRule">添加</button>
+                  <button class="btn ghost small" :disabled="autoRules.busy" @click="applyAutoRulesAll" title="对全库跑一遍所有启用规则">全库运行</button>
+                </div>
+                <p class="cfg-msg err" v-if="autoRules.msg">{{ autoRules.msg }}</p>
+                <p class="tm-rule-hint tm-note">刮削 / 编辑 / 导入写入影片时自动运行；系列只补空值，锁了 tags / series 字段的影片不动。规则动作值同样经过上方标签规则映射。</p>
               </div>
           <div v-else-if="tagMgr.tab==='groups'" class="tm-groups">
             <div class="tm-grow" v-for="(g,i) in orderedGroupNames" :key="g" draggable="true"
@@ -647,6 +714,186 @@
         </template>
       </template>
     </div>
+    <div v-show="section==='collections'" class="coll-page">
+      <template v-if="!colls.current">
+        <div class="coll-head">
+          <span class="st-title">自定义合集</span>
+          <button class="btn primary small" @click="createCollection">＋ 新建合集</button>
+        </div>
+        <div class="coll-grid" v-if="colls.list.length">
+          <div class="coll-card" v-for="c in colls.list" :key="c.id" @click="openCollection(c)">
+            <div class="coll-cover">
+              <img v-if="c.cover" :src="tsrc(c.cover)" loading="lazy">
+              <div v-else class="poster-ph" :style="{background: phColor(c)}">{{ c.name.charAt(0) }}</div>
+              <span class="coll-count">{{ c.count }} 部</span>
+            </div>
+            <div class="coll-name">{{ c.name }}</div>
+            <div class="coll-ops">
+              <button class="btn ghost small" @click.stop="renameCollection(c)">改名</button>
+              <button class="btn ghost small danger" @click.stop="deleteCollection(c)">删除</button>
+            </div>
+          </div>
+        </div>
+        <p v-else class="facet-empty">还没有合集——新建一个，然后在片库批量模式勾选影片点「加入合集」</p>
+      </template>
+      <template v-else>
+        <div class="coll-head">
+          <button class="btn ghost small" @click="closeCollection">← 返回</button>
+          <span class="st-title">{{ colls.current.name }}</span>
+          <span class="bb-info">{{ colls.items.length }} 部</span>
+        </div>
+        <div class="grid cols6" v-if="colls.items.length">
+          <article class="card" v-for="(m,i) in colls.items" :key="m.id" @click="openDetail(m)">
+            <div class="poster">
+              <img v-if="m.thumb || m.poster" :src="tsrc(m.thumb || m.poster)" loading="lazy" :alt="m.title" @load="fitPoster">
+              <div v-else class="poster-ph" :style="{background: phColor(m)}">{{ m.title.charAt(0) }}</div>
+              <div class="coll-ord">{{ i + 1 }}</div>
+              <div class="coll-item-ops">
+                <button title="上移" :disabled="i===0" @click.stop="moveCollItem(i,-1)">↑</button>
+                <button title="下移" :disabled="i===colls.items.length-1" @click.stop="moveCollItem(i,1)">↓</button>
+                <button class="danger" title="移出合集" @click.stop="removeCollItem(m)">×</button>
+              </div>
+              <div class="card-rate" v-if="m.rating>0">{{ m.rating.toFixed(1) }}</div>
+            </div>
+            <div class="card-info">
+              <div class="card-code" v-if="m.code">{{ m.code }}</div>
+              <h3 class="card-title">{{ m.title }}</h3>
+            </div>
+          </article>
+        </div>
+        <p v-else class="facet-empty">合集是空的——在片库批量模式勾选影片，点「加入合集」输入「{{ colls.current.name }}」</p>
+      </template>
+    </div>
+    <div v-show="section==='stats'" class="dash-page">
+      <div class="coll-head">
+        <span class="st-title">统计仪表盘</span>
+        <button class="btn ghost small" :disabled="dash.busy" @click="loadDashboard">{{ dash.busy ? '加载中…' : '刷新' }}</button>
+      </div>
+      <p v-if="dash.err" class="facet-empty">{{ dash.err }}</p>
+      <p v-else-if="dash.busy && !dash.data" class="facet-empty">加载中…</p>
+      <div v-else-if="dash.data" class="dash-grid">
+        <section class="dash-card">
+          <h4>制作商 Top 20</h4>
+          <div class="dash-row" v-for="x in dash.data.companies" :key="x.name" @click="ltPickCompany(x.name)" title="点击按此制作商筛选片库">
+            <span class="dash-name">{{ x.name }}</span>
+            <span class="dash-bar"><i :style="{width: barW(x.count, dashMax(dash.data.companies))}"></i></span>
+            <b>{{ x.count }}</b>
+          </div>
+          <p v-if="!dash.data.companies.length" class="facet-empty">暂无数据</p>
+        </section>
+        <section class="dash-card">
+          <h4>发行商 Top 20</h4>
+          <div class="dash-row" v-for="x in dash.data.labels" :key="x.name" @click="ltPickLabel(x.name)" title="点击按此发行商筛选片库">
+            <span class="dash-name">{{ x.name }}</span>
+            <span class="dash-bar"><i :style="{width: barW(x.count, dashMax(dash.data.labels))}"></i></span>
+            <b>{{ x.count }}</b>
+          </div>
+          <p v-if="!dash.data.labels.length" class="facet-empty">暂无数据</p>
+        </section>
+        <section class="dash-card">
+          <h4>演员 Top 20</h4>
+          <div class="dash-row" v-for="x in dash.data.actors" :key="x.name" @click="filterByActor(x.name)" title="点击查看该演员">
+            <span class="dash-name">{{ x.name }}</span>
+            <span class="dash-bar"><i :style="{width: barW(x.count, dashMax(dash.data.actors))}"></i></span>
+            <b>{{ x.count }}</b>
+          </div>
+          <p v-if="!dash.data.actors.length" class="facet-empty">暂无数据</p>
+        </section>
+        <section class="dash-card">
+          <h4>年份分布</h4>
+          <div class="dash-row" v-for="x in dash.data.years" :key="x.year">
+            <span class="dash-name">{{ x.year }}</span>
+            <span class="dash-bar"><i :style="{width: barW(x.count, dashMax(dash.data.years))}"></i></span>
+            <b>{{ x.count }}</b>
+          </div>
+          <p v-if="!dash.data.years.length" class="facet-empty">暂无数据</p>
+        </section>
+        <section class="dash-card">
+          <h4>库增长（按月累计）</h4>
+          <div class="dash-row" v-for="x in dash.data.growth" :key="x.ym">
+            <span class="dash-name">{{ x.ym }}</span>
+            <span class="dash-bar"><i :style="{width: barW(x.cum, dashMax(dash.data.growth, 'cum'))}"></i></span>
+            <b>{{ x.cum }}</b><small v-if="x.n" class="dash-delta">+{{ x.n }}</small>
+          </div>
+          <p v-if="!dash.data.growth.length" class="facet-empty">暂无数据</p>
+        </section>
+        <section class="dash-card">
+          <h4>刮削命中率（近 30 个活动日）</h4>
+          <div class="dash-row" v-for="x in dash.data.hitTrend" :key="x.d">
+            <span class="dash-name">{{ x.d }}</span>
+            <span class="dash-bar"><i class="ok" :style="{width: barW(x.rate, 100)}"></i></span>
+            <b>{{ x.rate }}%</b><small class="dash-delta">{{ x.ok }}/{{ x.ok + x.fail }}</small>
+          </div>
+          <p v-if="!dash.data.hitTrend.length" class="facet-empty">暂无已完成的刮削任务</p>
+        </section>
+      </div>
+    </div>
+    <div v-show="section==='pool'" class="pool-page">
+      <div class="pool-head">
+        <span class="st-title">番号池</span>
+        <div class="pool-tabs">
+          <button :class="{on: pool.tab==='pending'}" @click="pool.tab='pending';loadPool(true)">待入队 <i v-if="pool.counts.pending">{{ pool.counts.pending }}</i></button>
+          <button :class="{on: pool.tab==='queued'}" @click="pool.tab='queued';loadPool(true)">已入队 <i v-if="pool.counts.queued">{{ pool.counts.queued }}</i></button>
+          <button :class="{on: pool.tab==='done'}" @click="pool.tab='done';loadPool(true)">已入库 <i v-if="pool.counts.done">{{ pool.counts.done }}</i></button>
+          <button :class="{on: pool.tab==='dropped'}" @click="pool.tab='dropped';loadPool(true)">已放弃 <i v-if="pool.counts.dropped">{{ pool.counts.dropped }}</i></button>
+        </div>
+        <input class="pool-q" v-model="pool.q" @keyup.enter="loadPool(true)" placeholder="按番号过滤…">
+        <button class="btn" :disabled="pool.busy" @click="radarScan" title="扫 javbus 最新列表，新番号自动入池（来源=雷达）">扫描新番</button>
+      </div>
+      <div class="pool-add">
+        <textarea rows="3" v-model="pool.addText" placeholder="粘贴番号，每行一个或空格 / 逗号分隔。已在库的自动标「已入库」，池内重复自动跳过；番号入库前统一 NormCode 归一"></textarea>
+        <div class="pool-add-btns">
+          <select v-model="pool.addSource" class="select" title="来源标记">
+            <option value="manual">来源：手动</option>
+            <option value="radar">来源：雷达</option>
+            <option value="actor">来源：演员补全</option>
+            <option value="subscribe">来源：订阅</option>
+          </select>
+          <button class="btn primary" :disabled="pool.busy || !pool.addText.trim()" @click="poolAdd">加入池</button>
+          <button class="btn ghost" :disabled="pool.busy || !pool.counts.pending" @click="poolEnqueue()" title="全部待入队番号进刮削队列（吃每小时配额）">全部入队刮削 <i v-if="pool.counts.pending">{{ pool.counts.pending }}</i></button>
+          <button class="btn ghost" :disabled="pool.busy || (!pool.counts.done && !pool.counts.dropped)" @click="poolClear">清空终态行</button>
+        </div>
+      </div>
+      <div class="pool-subs">
+        <div class="pool-add-btns" style="margin-bottom:6px">
+          <select v-model="sub.kind" class="select" title="订阅类型">
+            <option value="actor">演员</option>
+            <option value="label">厂牌</option>
+          </select>
+          <input v-model.trim="sub.name" placeholder="订阅追新：演员名或厂牌名（javdb 精确匹配，如 三上悠亜 / FALENO）" @keyup.enter="subAdd" style="flex:1;min-width:220px">
+          <button class="btn" :disabled="sub.busy || !sub.name" @click="subAdd">添加订阅</button>
+          <button class="btn ghost" :disabled="sub.busy || !sub.items.some(s => s.enabled)" @click="subScan()" title="扫描全部启用订阅，新作番号自动入池（来源=订阅）">扫描全部订阅</button>
+        </div>
+        <div class="pool-list" v-if="sub.items.length">
+          <div class="pool-row" v-for="s in sub.items" :key="'sub' + s.id">
+            <span class="pool-code">{{ s.name }}</span>
+            <span class="pool-src">{{ s.kind === 'actor' ? '演员' : '厂牌' }}</span>
+            <span class="pool-status" :class="s.enabled ? 'pending' : 'dropped'">{{ s.enabled ? '启用' : '停用' }}</span>
+            <span class="pool-note" :title="s.lastResult">{{ s.lastScan ? s.lastScan + ' · ' + (s.lastResult || '成功') : '尚未扫描' }}</span>
+            <span class="pool-spacer"></span>
+            <button class="btn ghost small" :disabled="sub.busy" @click="subScan(s.id)">扫描</button>
+            <button class="btn ghost small" @click="subToggle(s)">{{ s.enabled ? '停用' : '启用' }}</button>
+            <button class="btn ghost small" @click="subDel(s)">删除</button>
+          </div>
+        </div>
+        <p class="imp-hint" v-else>还没有订阅。添加演员/厂牌后点「扫描」，或交给每日例程（设置 → 例程，勾选「订阅追新」步）自动追新：新作番号自动入池（来源=订阅），已在库/池的自动跳过。</p>
+      </div>
+
+      <div class="pool-list">
+        <div class="pool-row" v-for="p in pool.items" :key="p.id">
+          <span class="pool-code" :class="{link: p.status==='done' && p.movieId}" @click="p.status==='done' && p.movieId && poolGoMovie(p.movieId)">{{ p.code }}</span>
+          <span class="pool-src">{{ poolSrcCn(p.source) }}</span>
+          <span class="pool-status" :class="p.status">{{ poolStatusCn(p.status) }}</span>
+          <span class="pool-note" v-if="p.note" :title="p.note">{{ p.note }}</span>
+          <span class="pool-spacer"></span>
+          <button class="btn ghost small" v-if="p.status==='pending'" :disabled="pool.busy" @click="poolEnqueue([p.id])">入队</button>
+          <button class="btn ghost small" v-if="p.status==='pending' || p.status==='queued'" :disabled="pool.busy" @click="poolSetStatus(p.id,'dropped')">放弃</button>
+          <button class="btn ghost small" v-if="p.status==='dropped'" :disabled="pool.busy" @click="poolSetStatus(p.id,'pending')">恢复</button>
+          <button class="btn ghost small" @click="poolDelete(p.id)">删除</button>
+        </div>
+        <p class="imp-hint" v-if="!pool.items.length">这一档还没有条目。粘贴番号加入池，入队后由刮削队列按每小时配额消化；库里出现同番号即自动转「已入库」。</p>
+      </div>
+    </div>
     <div v-if="section==='settings'" class="st-page">
       <div class="st-top">
         <span class="st-title">设置</span>
@@ -657,6 +904,8 @@
           <button :class="{on: settingsTab==='routes'}" @click="setSettingsTab('routes')">源配置</button>
           <button :class="{on: settingsTab==='checkup'}" @click="setSettingsTab('checkup')">库体检</button>
           <button :class="{on: settingsTab==='export'}" @click="setSettingsTab('export')">导出</button>
+          <button :class="{on: settingsTab==='backup'}" @click="setSettingsTab('backup')">备份</button>
+          <button :class="{on: settingsTab==='schedule'}" @click="setSettingsTab('schedule')">例程</button>
         </div>
       </div>
 
@@ -715,6 +964,17 @@
             <option v-for="c in ctList" :key="c.k" :value="c.k">强制走 {{ c.v }} 路由</option>
           </select>
           <p class="imp-hint">批量刮削与单条刮削共用的类型判定链：请求显式指定 &gt; 这里的全局覆盖 &gt; amane 原生按番号推断。选“强制”后所有番号都按该内容类型的路由选源（单条弹窗里再单独选则优先生效）；某类路由被清空时，命中它的任务会以“路由禁用”失败且不被“全部恢复”重排。</p>
+        </div>
+
+        <div class="st-sec" v-if="scrapeCfg.backend==='sidecar'">
+          <h4>字段来源优先级<span class="st-sub">按字段钉死取哪个站的值 · 留空走默认路由序</span></h4>
+          <div class="fp-grid">
+            <label class="fp-row" v-for="f in fpFields" :key="f.k">
+              <span>{{ f.label }}</span>
+              <input v-model.trim="scrapeCfg.fp[f.k]" :placeholder="f.k==='release' ? '默认 dmm,official,javdb' : '站点名逗号分隔，如 javdb,dmm'" @keyup.enter="saveScrapeConfig">
+            </label>
+          </div>
+          <p class="imp-hint">多站聚合时该字段按这里的站点顺序取第一个非空值，未列出的站点自动排在链尾。常用站点：dmm、javdb、javbus、official、avsox、fc2ppvdb、airav、freejavbt。随「保存配置」落库，只影响之后的刮削（已入库字段另有字段锁保护）。</p>
         </div>
 
         <div class="st-sec" v-if="scrapeCfg.backend==='sidecar'">
@@ -901,6 +1161,8 @@
             <div class="st-net-cell mute"><b>{{ cu.report.noMeta }}</b><span>缺元数据</span></div>
             <div class="st-net-cell mute"><b>{{ cu.report.noCode }}</b><span>无番号</span></div>
             <div class="st-net-cell mute"><b>{{ cu.report.trashSnapshots }}</b><span>删除快照 / 上限 {{ cu.report.trashKeep }}</span></div>
+            <div class="st-net-cell" :class="cu.report.dupCoverGroups ? 'bad' : 'ok'"><b>{{ cu.report.dupCoverGroups || 0 }}</b><span>疑似重复封面组</span></div>
+            <div class="st-net-cell mute"><b>{{ cu.report.phashMissing || 0 }}</b><span>封面待补指纹</span></div>
           </div>
           <div class="cu-detail" v-if="cu.report">
             <p class="cfg-msg err" v-if="cu.report.orphanActorRows">演员关联表有 {{ cu.report.orphanActorRows }} 条悬挂行（指向已不存在的影片）</p>
@@ -908,14 +1170,86 @@
             <div v-if="cu.report.orphanSample.length"><b>孤儿文件样例</b><ul><li v-for="f in cu.report.orphanSample" :key="f">{{ f }}</li></ul></div>
             <div v-if="cu.report.dupCodes.length"><b>重复番号</b><ul><li v-for="d in cu.report.dupCodes" :key="d.code">{{ d.code }} × {{ d.count }}（id {{ d.ids }}）</li></ul></div>
             <div v-if="cu.report.missingAvatarSample.length"><b>坏头像样例</b><ul><li v-for="n in cu.report.missingAvatarSample" :key="n">{{ n }}</li></ul></div>
+            <div v-if="cu.report.dupCovers && cu.report.dupCovers.length"><b>疑似重复封面（感知指纹距离 ≤6，最多列 50 组）</b>
+              <ul><li v-for="(g, gi) in cu.report.dupCovers" :key="gi">
+                <span class="minitag">最大距离 {{ g.maxDist }}</span>
+                <span class="ad-sub link" v-for="m in g.members" :key="m.id" style="margin-right:8px" @click="openDetail(m)" :title="m.title">{{ m.code || ('id' + m.id) }}</span>
+              </li></ul>
+            </div>
           </div>
           <div class="st-net-bar">
             <p class="cfg-msg err" v-if="cu.err">{{ cu.err }}</p>
+            <button class="btn ghost" :disabled="phash.busy || !(cu.report && cu.report.phashMissing)" @click="runPhashBackfill" title="为所有存量封面计算感知指纹（后台任务，只算缺指纹的）">{{ phash.busy ? '补算指纹中…' : '补算封面指纹' }}</button>
+            <span class="plugin-meta" v-if="phash.msg">{{ phash.msg }}</span>
             <span class="st-spacer"></span>
             <button class="btn ghost" :disabled="cu.busy || cu.fixing" @click="runCheckup(false)">{{ cu.busy ? '扫描中…' : (cu.report ? '重新体检' : '开始体检') }}</button>
             <button class="btn primary" :disabled="!cu.report || cu.busy || cu.fixing || cuClean" @click="runCheckup(true)">{{ cu.fixing ? '修复中…' : '修复' }}</button>
           </div>
           <p class="st-empty" v-if="!cu.report && !cu.busy && !cu.err">尚未体检，点「开始体检」生成只读报告。</p>
+        </div>
+      </div>
+
+      <div class="st-body" v-show="settingsTab==='backup'">
+        <div class="st-sec">
+          <h4>每日自动备份<span class="st-sub">在线备份 · 不停服务 · 同日不重复</span></h4>
+          <label class="plugin-follow"><input type="checkbox" v-model="backupCfg.enabled" @change="saveBackupCfg"> 开启每日自动备份（后台每 10 分钟检查，跨日自动触发）</label>
+          <div class="st-fields">
+            <div class="field">
+              <label>本地保留份数（1-90）</label>
+              <input class="st-num" type="number" min="1" max="90" v-model.number="backupCfg.keep" @change="saveBackupCfg">
+            </div>
+            <div class="field">
+              <label>异地副本目录（可选）</label>
+              <input v-model.trim="backupCfg.dir2" placeholder="如 D:\Backups\MovieLibrary，留空不复制" @change="saveBackupCfg">
+            </div>
+          </div>
+          <p class="imp-hint">备份落在数据目录 backups\auto-时间戳.db，滚动保留最近 N 份，异地目录同样裁剪。最近成功：{{ backupCfg.last || '（尚无记录）' }}。批前备份（批量刮削达 {{ backupCfg.prebatchMin }} 番号自动快照）为独立机制，当前{{ backupCfg.prebatch ? '开启' : '关闭' }}。</p>
+          <button class="btn primary" :disabled="backupCfg.busy" @click="runBackupNow">{{ backupCfg.busy ? '备份中…' : '立即备份一次' }}</button>
+          <span class="plugin-meta" v-if="backupCfg.msg"> {{ backupCfg.msg }}</span>
+        </div>
+        <div class="st-sec">
+          <h4>最近备份文件</h4>
+          <div class="bk-list" v-if="backupCfg.files.length">
+            <div class="bk-row" v-for="f in backupCfg.files" :key="f.name"><span class="bk-name">{{ f.name }}</span><span class="bk-meta">{{ f.mb }} MB · {{ f.time }}</span></div>
+          </div>
+          <p class="imp-hint" v-else>还没有备份文件。</p>
+        </div>
+      </div>
+
+      <div class="st-body" v-show="settingsTab==='schedule'">
+        <div class="st-sec">
+          <h4>每日例程<span class="st-sub">定点串跑既有后台能力 · 默认关闭</span></h4>
+          <label class="plugin-follow"><input type="checkbox" v-model="schedCfg.enabled" @change="saveSchedCfg"> 开启每日例程（后台每分钟检查，到点自动跑一遍勾选的步骤）</label>
+          <div class="st-fields">
+            <div class="field">
+              <label>每天触发时间</label>
+              <input class="st-num" type="time" v-model="schedCfg.time" @change="saveSchedCfg">
+            </div>
+            <div class="field">
+              <label>雷达扫描条数（1-300）</label>
+              <input class="st-num" type="number" min="1" max="300" v-model.number="schedCfg.radarLimit" @change="saveSchedCfg">
+            </div>
+          </div>
+          <div>
+            <label v-for="(cn, s) in schedStepCn" :key="s" class="plugin-follow" style="margin-right:14px">
+              <input type="checkbox" :checked="schedCfg.steps.includes(s)" @change="toggleSchedStep(s)"> {{ cn }}
+            </label>
+          </div>
+          <p class="imp-hint">到点后按勾选顺序执行：新番雷达落池 → 池内 pending 全部入队（正常吃每小时配额）→ 批量补缺失剧照 → 在线备份一次 → 只读库体检。应用没开着就不跑；错过触发时刻 2 小时以上当天不补跑。上次运行日期：{{ schedCfg.last || '（尚无记录）' }}。</p>
+          <button class="btn primary" :disabled="schedCfg.busy || schedCfg.running" @click="runSchedNow">{{ schedCfg.busy || schedCfg.running ? '例程运行中…' : '立即运行一遍' }}</button>
+          <span class="plugin-meta" v-if="schedCfg.msg"> {{ schedCfg.msg }}</span>
+        </div>
+        <div class="st-sec">
+          <h4>运行记录<span class="st-sub">最近 {{ schedCfg.log.length }} 次</span></h4>
+          <div class="bk-list" v-if="schedCfg.log.length">
+            <div class="bk-row" v-for="(e, i) in schedCfg.log" :key="i" style="align-items:flex-start">
+              <span class="bk-name">{{ e.at }}<br>{{ e.trigger === 'manual' ? '手动' : '定时' }}</span>
+              <span class="bk-meta">
+                <span v-for="(st, j) in e.steps" :key="j" :style="{ color: st.ok ? '' : '#e5484d' }">{{ schedStepCn[st.step] || st.step }}：{{ st.ok ? st.detail : '失败 · ' + st.detail }}<br v-if="j < e.steps.length - 1"></span>
+              </span>
+            </div>
+          </div>
+          <p class="imp-hint" v-else>还没有运行记录。</p>
         </div>
       </div>
 
@@ -987,8 +1321,33 @@
           </table>
         </template>
       </div>
+      <div class="sj-dead" v-if="dead.show">
+        <div class="sj-dead-bar">
+          <b>死号管理</b>
+          <span class="tm-stats" v-if="dead.counts">共 {{ dead.counts.total }} · 已放弃 {{ dead.counts.abandoned }} · 已在库 {{ dead.counts.inLib }} · 可重试 {{ dead.counts.pending }}</span>
+          <span class="tm-spacer"></span>
+          <button class="btn ghost small" :disabled="dead.busy" @click="loadDead">{{ dead.busy ? '加载中…' : '刷新' }}</button>
+          <button class="btn ghost small" @click="deadExport" title="导出 CSV（Excel 直开）">导出 CSV</button>
+          <button class="btn ghost small" :disabled="dead.busy || !dead.counts || !dead.counts.pending" @click="deadRetry(dead.list.filter(x => !x.inLib && !x.active && !x.abandoned).map(x => x.code))" title="把所有未放弃、不在库的死号重新入队">全部重试</button>
+        </div>
+        <p class="cfg-msg err" v-if="dead.err">{{ dead.err }}</p>
+        <div class="sj-dead-list">
+          <div class="sj-row" v-for="d in dead.list" :key="d.code">
+            <span class="sj-code">{{ d.code }}</span>
+            <span class="sj-msg">失败 {{ d.attempts }} 次 · {{ d.lastAt }} · {{ d.message }}</span>
+            <span class="minitag" v-if="d.inLib">已在库</span>
+            <span class="minitag" v-if="d.abandoned">已放弃</span>
+            <span class="tm-spacer"></span>
+            <button class="btn ghost small" v-if="!d.abandoned && !d.inLib && !d.active" :disabled="dead.busy" @click="deadRetry([d.code])">重试</button>
+            <button class="btn ghost small danger" v-if="!d.abandoned" :disabled="dead.busy" @click="deadAbandon([d.code])">放弃</button>
+            <button class="btn ghost small" v-if="d.abandoned" @click="deadRestore(d.code)">恢复</button>
+          </div>
+          <p class="tm-empty" v-if="!dead.list.length && !dead.busy">暂无死号（not_found 失败的番号会出现在这里）</p>
+        </div>
+      </div>
       <div class="sj-top">
         <span class="sj-title">批量刮削</span>
+        <button class="btn ghost small" :class="{on: dead.show}" @click="toggleDeadPanel" title="管理 not_found 失败的番号：重试 / 放弃 / 导出">死号管理</button>
         <button class="btn ghost small" @click="$refs.txtFile.click()" title="每行一个番号，也可空格 / 逗号分隔">导入 txt 名单</button>
         <input type="file" ref="txtFile" accept=".txt,text/plain" style="display:none" @change="importTxt">
         <button class="icon-btn" :class="{on: jobsPaused}" :disabled="jobsBusy" @click="toggleJobsPause"
@@ -1231,6 +1590,81 @@
           <div class="cmp-btns">
             <button class="btn ghost" @click="cmp.open=false">取消</button>
             <button class="btn primary" :disabled="!cmpChanged.length || cmp.busy" @click="cmpApply">应用合并</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </transition>
+
+  <transition name="fade">
+    <div v-if="discover.open" class="overlay" @click.self="discover.open=false">
+      <div class="disc-dialog">
+        <div class="cmp-head">
+          <h3>漫游</h3>
+          <div class="facet-tabs disc-tabs">
+            <button :class="{on: discover.tab==='random'}" @click="discover.tab='random'; loadDiscover()">随机 12</button>
+            <button :class="{on: discover.tab==='added'}" @click="discover.tab='added'; loadDiscover()">最近添加</button>
+            <button :class="{on: discover.tab==='unseen'}" @click="discover.tab='unseen'; loadDiscover()">最久没看</button>
+          </div>
+          <button class="btn ghost small" v-if="discover.tab==='random'" :disabled="discover.busy" @click="loadDiscover">换一批</button>
+          <button class="drawer-close" @click="discover.open=false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="M6 6l12 12"/></svg></button>
+        </div>
+        <div class="disc-grid" v-if="discover.items.length">
+          <div class="disc-card" v-for="m in discover.items" :key="m.id" @click="discoverGo(m)">
+            <img v-if="m.thumb || m.poster" :src="tsrc(m.thumb || m.poster)" loading="lazy" :alt="m.title">
+            <div v-else class="poster-ph" :style="{background: phColor(m)}">{{ m.title.charAt(0) }}</div>
+            <div class="disc-cap"><b v-if="m.code">{{ m.code }}</b> {{ m.title }}</div>
+          </div>
+        </div>
+        <p v-else class="cmp-empty">{{ discover.busy ? '加载中…' : '片库是空的' }}</p>
+      </div>
+    </div>
+  </transition>
+
+  <transition name="fade">
+    <div v-if="bedit.open" class="overlay" @click.self="bedit.open=false">
+      <div class="bedit-dialog">
+        <div class="cmp-head">
+          <h3>批量编辑 — 已选 {{ batch.sel.length }} 部</h3>
+          <button class="drawer-close" @click="bedit.open=false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="M6 6l12 12"/></svg></button>
+        </div>
+        <div class="bedit-body">
+          <div class="bedit-row">
+            <span class="cbx" :class="{on: bedit.useRating}" @click="bedit.useRating=!bedit.useRating"></span>
+            <span>评分设为</span>
+            <select v-model="bedit.rating" :disabled="!bedit.useRating">
+              <option v-for="v in [0.5,1,1.5,2,2.5,3,3.5,4,4.5,5]" :key="v" :value="v">{{ v }}</option>
+            </select>
+          </div>
+          <div class="bedit-row">
+            <span class="cbx" :class="{on: bedit.clearRating}" @click="bedit.clearRating=!bedit.clearRating"></span>
+            <span>清除评分</span>
+          </div>
+          <div class="bedit-row">
+            <span class="bedit-label">添加标签</span>
+            <input v-model.trim="bedit.addTags" placeholder="逗号 / 顿号分隔，会过标签规则映射">
+          </div>
+          <div class="bedit-row">
+            <span class="bedit-label">移除标签</span>
+            <input v-model.trim="bedit.removeTags" placeholder="逗号 / 顿号分隔，大小写不敏感">
+          </div>
+          <div class="bedit-row">
+            <span class="cbx" :class="{on: bedit.useSeries}" @click="bedit.useSeries=!bedit.useSeries"></span>
+            <span>系列设为</span>
+            <input v-model.trim="bedit.series" :disabled="!bedit.useSeries" list="bedit-series-list" placeholder="系列名">
+          </div>
+          <datalist id="bedit-series-list"><option v-for="s in meta.seriesFacets" :key="s.name" :value="s.name"></option></datalist>
+          <div class="bedit-row">
+            <span class="cbx" :class="{on: bedit.clearSeries}" @click="bedit.clearSeries=!bedit.clearSeries"></span>
+            <span>清除系列</span>
+          </div>
+          <p class="tm-note">锁了 tags / series 字段的影片会跳过对应修改；评分不受字段锁限制。</p>
+        </div>
+        <div class="cmp-foot">
+          <span></span>
+          <div class="cmp-btns">
+            <button class="btn ghost" @click="bedit.open=false">取消</button>
+            <button class="btn primary" :disabled="bedit.busy" @click="submitBatchEdit">{{ bedit.busy ? '应用中…' : '应用到 ' + batch.sel.length + ' 部' }}</button>
           </div>
         </div>
       </div>
@@ -1556,6 +1990,32 @@
     </div>
   </transition>
 
+  <transition name="fade">
+    <div v-if="palette.open" class="overlay palette-overlay" @click.self="closePalette">
+      <div class="palette">
+        <input class="palette-input" ref="paletteInput" v-model="palette.q" placeholder="搜番号 / 片名 / 演员 / 标签…（Esc 关闭）" @input="paletteSearch">
+        <div class="palette-results">
+          <template v-if="palette.movies.length">
+            <div class="pal-group">影片</div>
+            <div class="pal-item" v-for="m in palette.movies" :key="'m'+m.id" @click="paletteGoMovie(m.id)">
+              <img v-if="m.thumb || m.poster" :src="tsrc(m.thumb || m.poster)" loading="lazy">
+              <b>{{ m.code }}</b><span class="pal-title">{{ m.title }}</span><i v-if="m.year">{{ m.year }}</i>
+            </div>
+          </template>
+          <template v-if="palette.actors.length">
+            <div class="pal-group">演员</div>
+            <div class="pal-item" v-for="a in palette.actors" :key="'a'+a.name" @click="paletteGoActor(a.name)"><b>{{ a.name }}</b><i>{{ a.count }} 部</i></div>
+          </template>
+          <template v-if="palette.tags.length">
+            <div class="pal-group">标签</div>
+            <div class="pal-item" v-for="t in palette.tags" :key="'t'+t.name" @click="paletteGoTag(t.name)"><b>{{ t.name }}</b><i>{{ t.count }} 部</i></div>
+          </template>
+          <p class="imp-hint pal-empty" v-if="palette.q.trim() && !palette.movies.length && !palette.actors.length && !palette.tags.length">没有匹配结果</p>
+        </div>
+      </div>
+    </div>
+  </transition>
+
   <transition name="toast">
     <div v-if="toast" class="toast" :class="toast.kind">
       <i v-if="toast.kind" class="toast-dot"></i>
@@ -1572,6 +2032,8 @@
 <script src="mixins/import.js"></script>
 <script src="mixins/settings.js"></script>
 <script src="mixins/scrape.js"></script>
+<script src="mixins/pool.js"></script>
+<script src="mixins/p3.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

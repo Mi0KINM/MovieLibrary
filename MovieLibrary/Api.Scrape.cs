@@ -33,9 +33,9 @@ public static partial class Api
     private const string CoverCropKey = "cover_crop";
     private const string ScrapeContentTypeKey = "scrape_content_type";
     private const string AmaneDefaultBase = "http://127.0.0.1:18000";
-    private record ScrapeConfigInput(string? AmaneBaseUrl, string? AmaneToken, string? AmaneExe, int? Concurrency, string? Backend, string? SidecarBaseUrl, string? ScrapeContentType, int? HourlyQuota);
+    private record ScrapeConfigInput(string? AmaneBaseUrl, string? AmaneToken, string? AmaneExe, int? Concurrency, string? Backend, string? SidecarBaseUrl, string? ScrapeContentType, int? HourlyQuota, string? FieldPriority);
     private record ScrapeSamplesInput(string[]? Urls);
-    private record MergeMediaInput(string[]? CoverUrls, string[]? StillUrls, bool ReplaceStills);
+    private record MergeMediaInput(string[]? CoverUrls, string[]? StillUrls, bool ReplaceStills, string[]? ExtraCoverUrls = null);
 
     private static readonly HttpClient Http = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = true })
     {
@@ -173,6 +173,8 @@ public static partial class Api
                 updated = true;
             }
             if (id < 0) return new ScrapeAutoResult(false, q, lk.Title, "入库失败", 0, 0, false, -1);
+            // 自动打标规则（P2-3）：入库/更新后按条件引擎补标签/系列，尊重字段锁，失败不阻塞刮削
+            try { ApplyAutoRules(conn, id); } catch (Exception ex) { Log.Info("自动打标失败：" + RootMsg(ex)); }
             // 刮削溯源：把字段来源映射与各站抓取报告落到 movies 行（列不进列表 DTO，避免 14000 级别下列表膨胀）
             if (lk.FieldSources.Length > 2 || lk.ScrapeReport.Length > 2)
             {
@@ -1026,22 +1028,25 @@ public static partial class Api
             var coverName = $"poster_{ts}{coverExt}";
             File.Copy(cover, Path.Combine(movieDir, coverName), true);
             string thumbUrl;
+            ulong? phash = null;
             try
             {
                 var thumbName = ThumbNameFor(coverName);
                 var pc = PrefixCropFor(db, input2.Code);
-                MakeThumbnail(Path.Combine(movieDir, coverName), Path.Combine(movieDir, thumbName), pc?.X, pc?.W, pc?.Rot ?? 0);
+                phash = MakeThumbnail(Path.Combine(movieDir, coverName), Path.Combine(movieDir, thumbName), pc?.X, pc?.W, pc?.Rot ?? 0);
                 thumbUrl = $"/posters/{movieFolder}/" + thumbName;
             }
             catch
             {
                 thumbUrl = $"/posters/{movieFolder}/" + coverName;
+                phash = ComputePhashFile(Path.Combine(movieDir, coverName));
             }
             using (var cmd = conn.CreateCommand())
             {
-                cmd.CommandText = "UPDATE movies SET poster=$poster, thumb=$thumb WHERE id=$id";
+                cmd.CommandText = "UPDATE movies SET poster=$poster, thumb=$thumb, phash=$ph WHERE id=$id";
                 cmd.Parameters.AddWithValue("$poster", $"/posters/{movieFolder}/" + coverName);
                 cmd.Parameters.AddWithValue("$thumb", thumbUrl);
+                cmd.Parameters.AddWithValue("$ph", phash is { } pv ? (object)unchecked((long)pv) : DBNull.Value);
                 cmd.Parameters.AddWithValue("$id", id);
                 cmd.ExecuteNonQuery();
             }
@@ -1054,6 +1059,7 @@ public static partial class Api
                 InsertAttachmentRow(conn, new AttachmentDto(0, id, ext == ".gif" ? "gif" : "image", $"/posters/{movieFolder}/" + name, sort));
                 sort++;
             }
+            try { ApplyAutoRules(conn, id); } catch { }
             tx.Commit();
             return null;
         }
@@ -1317,22 +1323,25 @@ public static partial class Api
             var name = $"poster_{DateTimeOffset.Now.ToUnixTimeMilliseconds()}{ext}";
             await File.WriteAllBytesAsync(Path.Combine(dir, name), bytes);
             string thumbUrl;
+            ulong? phash = null;
             try
             {
                 var ec = EffectiveCrop(mx, mw, mr, db, code);
                 var thumbName = ThumbNameFor(name);
-                MakeThumbnail(Path.Combine(dir, name), Path.Combine(dir, thumbName), ec.X, ec.W, ec.Rot);
+                phash = MakeThumbnail(Path.Combine(dir, name), Path.Combine(dir, thumbName), ec.X, ec.W, ec.Rot);
                 thumbUrl = $"/posters/{folder}/" + thumbName;
             }
             catch
             {
                 thumbUrl = $"/posters/{folder}/" + name;
+                phash = ComputePhashFile(Path.Combine(dir, name));
             }
             using var conn = db.Open();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "UPDATE movies SET poster=$p, thumb=$t WHERE id=$id";
+            cmd.CommandText = "UPDATE movies SET poster=$p, thumb=$t, phash=$ph WHERE id=$id";
             cmd.Parameters.AddWithValue("$p", $"/posters/{folder}/" + name);
             cmd.Parameters.AddWithValue("$t", thumbUrl);
+            cmd.Parameters.AddWithValue("$ph", phash is { } pv ? (object)unchecked((long)pv) : DBNull.Value);
             cmd.Parameters.AddWithValue("$id", id);
             cmd.ExecuteNonQuery();
             return true;

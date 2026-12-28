@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>批量删除栏位置优化 — 现状 vs 修复后</title>
+<style>
+:root {
+  --bg:#f4f1e7; --panel:#fffdf6; --surface:#efeade; --surface2:#e4ddca;
+  --border:#d9d0b8; --border-soft:#e7e0cd; --text:#26302a; --muted:#5c6357; --faint:#858a78;
+  --accent:#2f6b4f; --accent-deep:#245240; --accent-ink:#f6f3e4; --amber-hi:#418a66;
+  --star:#b98a2a; --danger:#b04a3a;
+  --r-sm:6px; --r-md:8px; --r-lg:10px; --r-xl:12px; --r-pill:999px;
+  --fs-tiny:11.5px; --fs-small:12.5px; --fs-body:13px;
+}
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif; background:#e9eaee; color:#222; font-size:14px; padding-bottom:60px; }
+.sec { margin:26px; background:var(--bg); border-radius:14px; box-shadow:0 10px 30px rgba(0,0,0,.12); overflow:hidden; }
+.sec > h2 { padding:16px 22px 4px; font-size:17px; color:var(--accent-deep); }
+.sec > p.desc { padding:4px 22px 14px; font-size:13px; color:#555; line-height:1.7; }
+.sec > p.desc b { color:var(--danger); }
+.duo { display:flex; gap:0; border-top:1px solid var(--border-soft); }
+.pane { flex:1; min-width:0; padding:16px; }
+.pane + .pane { border-left:1px solid var(--border-soft); }
+.pane h3 { font-size:13px; margin-bottom:10px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.pane h3 .tag { font-size:11px; padding:2px 9px; border-radius:99px; font-weight:700; }
+.tag.bad { background:rgba(176,74,58,.12); color:var(--danger); }
+.tag.good { background:rgba(47,107,79,.12); color:var(--accent); }
+.note { margin-top:10px; font-size:12px; color:#666; line-height:1.7; }
+.note code { background:var(--surface2); padding:1px 6px; border-radius:5px; font-size:11.5px; }
+
+/* ── 迷你应用框 ─────────────── */
+.frame { position:relative; height:340px; overflow-y:auto; border:1px solid var(--border); border-radius:10px; background:var(--bg); }
+.frame::-webkit-scrollbar { width:8px; }
+.frame::-webkit-scrollbar-thumb { background:color-mix(in srgb, var(--faint) 45%, transparent); border-radius:99px; border:2px solid transparent; background-clip:padding-box; }
+.f-side { position:sticky; top:0; left:0; float:left; width:56px; height:340px; background:var(--panel); border-right:1px solid var(--border-soft); z-index:5; }
+.f-side i { display:block; width:36px; height:22px; margin:8px 10px; border-radius:7px; background:var(--surface); }
+.f-side i.on { background:linear-gradient(135deg,var(--amber-hi),var(--accent)); }
+.f-main { margin-left:56px; position:relative; }
+.f-top { position:sticky; top:0; z-index:4; height:40px; display:flex; align-items:center; gap:8px; padding:0 12px; background:color-mix(in srgb, var(--panel) 88%, transparent); backdrop-filter:blur(6px); border-bottom:1px solid var(--border-soft); }
+.f-top .srch { flex:1; height:24px; border-radius:7px; background:var(--surface); border:1px solid var(--border); }
+.f-body { padding:14px; }
+
+/* 空状态 */
+.f-empty { padding:44px 0 30px; text-align:center; color:var(--faint); }
+.f-empty .ic { width:52px; height:52px; margin:0 auto 12px; border:2px solid var(--border); border-radius:50%; position:relative; }
+.f-empty .ic::after { content:""; position:absolute; inset:14px; border:2px solid var(--border); border-radius:50%; }
+.f-empty .t { font-size:14px; font-weight:700; color:var(--text); margin-bottom:6px; }
+.f-empty .s { font-size:11.5px; margin-bottom:12px; }
+.f-empty .btn { display:inline-block; padding:6px 16px; border-radius:8px; background:var(--accent); color:var(--accent-ink); font-size:12px; font-weight:600; }
+
+/* 批量栏 */
+.bb { display:flex; align-items:center; gap:7px; padding:8px 12px; background:var(--panel); border:1px solid var(--border); border-radius:var(--r-lg); font-size:11.5px; color:var(--muted); }
+.bb .b { padding:4px 10px; border-radius:6px; background:var(--surface); border:1px solid var(--border); color:var(--muted); font-size:11px; }
+.bb .b.danger { color:var(--danger); border-color:color-mix(in srgb, var(--danger) 35%, var(--border)); background:color-mix(in srgb, var(--danger) 6%, var(--panel)); }
+.bb .hint { margin-left:auto; font-size:10.5px; color:var(--faint); }
+/* 现状：随内容流 */
+.bb.flow { margin:0 0 14px; }
+/* 修复后：悬浮底栏（框内用 absolute 模拟 fixed） */
+.bb.float {
+  position:absolute; left:12px; right:12px; bottom:12px; z-index:6;
+  background:color-mix(in srgb, var(--panel) 92%, transparent); backdrop-filter:blur(8px);
+  border-radius:var(--r-xl); box-shadow:0 10px 30px rgba(36,50,40,.18), 0 2px 8px rgba(36,50,40,.1);
+  animation:bb-in .25s cubic-bezier(.2,.9,.3,1.05);
+}
+@keyframes bb-in { from { opacity:0; transform:translateY(12px); } to { opacity:1; transform:none; } }
+
+/* 卡片网格 */
+.f-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; }
+.f-card { border-radius:8px; overflow:hidden; background:var(--panel); border:1px solid var(--border-soft); }
+.f-card .p { aspect-ratio:368/500; background:linear-gradient(150deg,hsl(140,30%,34%),hsl(180,35%,22%)); }
+.f-card:nth-child(2n) .p { background:linear-gradient(150deg,hsl(20,35%,36%),hsl(50,40%,24%)); }
+.f-card:nth-child(3n) .p { background:linear-gradient(150deg,hsl(220,32%,36%),hsl(260,35%,24%)); }
+.f-card .i { padding:6px 7px; font-size:10px; color:var(--muted); }
+.f-pager { padding:16px 0 8px; text-align:center; font-size:11px; color:var(--faint); }
+.frame.has-float .f-pager { padding-bottom:64px; }
+
+/* 现状问题标注 */
+.callout { position:absolute; border:2px solid var(--danger); border-radius:6px; pointer-events:none; }
+.callout span { position:absolute; right:6px; top:-20px; font-size:10.5px; font-weight:700; color:var(--danger); white-space:nowrap; }
+.scrolhint { margin-top:8px; font-size:11.5px; color:var(--muted); }
+</style>
+</head>
+<body>
+
+<div class="sec">
+  <h2>场景 1｜空库 / 筛选无结果：批量栏悬在页面正中间</h2>
+  <p class="desc">批量栏在 DOM 里排在空状态块<b>之后</b>、网格之前，随内容流排版。库为空时空状态块撑出约 300px 高，批量栏就被顶到页面正中，上下都是大片空白——像一块掉在地板上的工具条（即截图红框位置）。</p>
+  <div class="duo">
+    <div class="pane">
+      <h3><span class="tag bad">现状</span> 随内容流，悬在中部</h3>
+      <div class="frame">
+        <div class="f-side"><i class="on"></i><i></i><i></i><i></i></div>
+        <div class="f-main">
+          <div class="f-top"><div class="srch"></div></div>
+          <div class="f-body">
+            <div class="f-empty"><div class="ic"></div><div class="t">收藏库还是空的</div><div class="s">导入或添加你的第一部作品，开始建立私人收藏</div><span class="btn">添加第一部作品</span></div>
+            <div class="bb flow"><span>已选 <b>0</b> 部</span><span class="b">全选全部</span><span class="b">清空</span><span class="b danger">删除所选 0</span><span class="b">退出</span><span class="hint">批量模式下点卡片即勾选</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="note">空状态与批量栏之间、批量栏与页面底边之间各留一大段空白，视觉重心完全散掉。</div>
+    </div>
+    <div class="pane">
+      <h3><span class="tag good">修复后</span> 悬浮底栏，贴内容区底部</h3>
+      <div class="frame has-float">
+        <div class="f-side"><i class="on"></i><i></i><i></i><i></i></div>
+        <div class="f-main">
+          <div class="f-top"><div class="srch"></div></div>
+          <div class="f-body">
+            <div class="f-empty"><div class="ic"></div><div class="t">收藏库还是空的</div><div class="s">导入或添加你的第一部作品，开始建立私人收藏</div><span class="btn">添加第一部作品</span></div>
+          </div>
+          <div class="bb float"><span>已选 <b>0</b> 部</span><span class="b">全选全部</span><span class="b">清空</span><span class="b danger">删除所选 0</span><span class="b">退出</span><span class="hint">批量模式下点卡片即勾选</span></div>
+        </div>
+      </div>
+      <div class="note">批量栏改为 <code>position: fixed; bottom: 16px</code> 悬浮工具条：毛玻璃底 + 投影 + 入场从下方滑入 12px。空库时它稳稳坐在窗口底部，不再悬空；有内容时滚动全程可见（场景 2）。</div>
+    </div>
+  </div>
+</div>
+
+<div class="sec">
+  <h2>场景 2｜满库滚动：现状下批量栏滚出视野，勾选时够不着</h2>
+  <p class="desc">批量栏在网格<b>上方</b>，往下翻两页后它就滚出屏幕——想点「删除所选 / 退出」必须滚回顶部。<b>在两个框里往下滚动对比</b>：</p>
+  <div class="duo">
+    <div class="pane">
+      <h3><span class="tag bad">现状</span> 滚动后消失</h3>
+      <div class="frame">
+        <div class="f-side"><i class="on"></i><i></i><i></i><i></i></div>
+        <div class="f-main">
+          <div class="f-top"><div class="srch"></div></div>
+          <div class="f-body">
+            <div class="bb flow"><span>已选 <b>3</b> 部</span><span class="b">全选筛选结果</span><span class="b">清空</span><span class="b danger">删除所选 3</span><span class="b">退出</span><span class="hint">批量模式下点卡片即勾选</span></div>
+            <div class="f-grid">
+              <div class="f-card"><div class="p"></div><div class="i">ABC-123</div></div><div class="f-card"><div class="p"></div><div class="i">DEF-456</div></div><div class="f-card"><div class="p"></div><div class="i">GHI-789</div></div><div class="f-card"><div class="p"></div><div class="i">JKL-012</div></div>
+              <div class="f-card"><div class="p"></div><div class="i">MNO-345</div></div><div class="f-card"><div class="p"></div><div class="i">PQR-678</div></div><div class="f-card"><div class="p"></div><div class="i">STU-901</div></div><div class="f-card"><div class="p"></div><div class="i">VWX-234</div></div>
+              <div class="f-card"><div class="p"></div><div class="i">YZA-567</div></div><div class="f-card"><div class="p"></div><div class="i">BCD-890</div></div><div class="f-card"><div class="p"></div><div class="i">EFG-123</div></div><div class="f-card"><div class="p"></div><div class="i">HIJ-456</div></div>
+            </div>
+            <div class="f-pager">1 / 58 页 · 共 1740 部</div>
+          </div>
+        </div>
+      </div>
+      <div class="scrolhint">滚到底部：批量栏早已不在视野内</div>
+    </div>
+    <div class="pane">
+      <h3><span class="tag good">修复后</span> 常驻底部，随时可操作</h3>
+      <div class="frame has-float">
+        <div class="f-side"><i class="on"></i><i></i><i></i><i></i></div>
+        <div class="f-main">
+          <div class="f-top"><div class="srch"></div></div>
+          <div class="f-body">
+            <div class="f-grid">
+              <div class="f-card"><div class="p"></div><div class="i">ABC-123</div></div><div class="f-card"><div class="p"></div><div class="i">DEF-456</div></div><div class="f-card"><div class="p"></div><div class="i">GHI-789</div></div><div class="f-card"><div class="p"></div><div class="i">JKL-012</div></div>
+              <div class="f-card"><div class="p"></div><div class="i">MNO-345</div></div><div class="f-card"><div class="p"></div><div class="i">PQR-678</div></div><div class="f-card"><div class="p"></div><div class="i">STU-901</div></div><div class="f-card"><div class="p"></div><div class="i">VWX-234</div></div>
+              <div class="f-card"><div class="p"></div><div class="i">YZA-567</div></div><div class="f-card"><div class="p"></div><div class="i">BCD-890</div></div><div class="f-card"><div class="p"></div><div class="i">EFG-123</div></div><div class="f-card"><div class="p"></div><div class="i">HIJ-456</div></div>
+            </div>
+            <div class="f-pager">1 / 58 页 · 共 1740 部</div>
+          </div>
+          <div class="bb float"><span>已选 <b>3</b> 部</span><span class="b">全选筛选结果</span><span class="b">清空</span><span class="b danger">删除所选 3</span><span class="b">退出</span><span class="hint">批量模式下点卡片即勾选</span></div>
+        </div>
+      </div>
+      <div class="scrolhint">滚到任意位置：删除/退出始终在手边；翻页器加了底部留白不会被压住</div>
+      <div class="note">实现规格：<code>.batchbar { position: fixed; bottom: 16px; left: 190px; right: 22px; max-width: 1500px; margin-inline: auto; z-index: 46 }</code>（left = 侧栏 168 + 内容 padding 22，max-width 与 .body 同宽对齐；窄窗媒体查询改 <code>left: 68px; right: 14px</code> 跟随 54px 侧栏）；底 <code>color-mix(panel 92%) + blur(8px)</code> 毛玻璃、双层投影、<code>bb-in</code> 入场动画（translateY 12px→0，弹性曲线，且被 prefers-reduced-motion 全局降级覆盖）；<code>.batchbar ~ .pager { padding-bottom: 76px }</code> 防翻页器被压。DOM 位置与 v-if 条件零改动，纯 CSS。</div>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>

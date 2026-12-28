@@ -1,0 +1,8 @@
+{
+  "version": "0.33.3",
+  "source": "https://github.com/sqzw-x/amane/archive/refs/tags/v0.33.3.tar.gz",
+  "sha256": "b18cf66d4dc8d58a2cdc1a98711adc2487118c7057e408d07b7a2415ce4602ef",
+  "layout": "amane/src/amane + amane/pyproject.toml (精简树, 不含 tests/web/docs)",
+  "updated_at": "2026-12-27T23:49:06+08:00",
+  "note": "由 update-amane.sh 写入; sidecar 对上游零修改, 升级只换整目录"
+}

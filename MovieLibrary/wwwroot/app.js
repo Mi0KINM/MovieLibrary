@@ -3,7 +3,7 @@ const { createApp, nextTick } = Vue;
 const app = createApp({
   // 方法按功能域拆进 wwwroot/mixins/*.js（index.html 在 app.js 之前加载）；
   // data/computed/watch 仍留在本文件，所以这里只多一行 mixins
-  mixins: [MlActorsMixin, MlTagsMixin, MlImportMixin, MlSettingsMixin, MlScrapeMixin],
+  mixins: [MlActorsMixin, MlTagsMixin, MlImportMixin, MlSettingsMixin, MlScrapeMixin, MlPoolMixin, MlP2Mixin, MlP3Mixin],
   components: { StarDisplay, StarInput },
   data() {
     return {
@@ -50,8 +50,26 @@ const app = createApp({
       scrape: { code: '', ct: '', busy: false, done: false, found: false, message: '', title: '', sourceUrl: '', sampleCount: 0, wantSamples: true, sampleUrls: [], trace: null },
       settingsTab: 'scrape',
       cu: { busy: false, fixing: false, report: null, err: '', fixedMsg: '' },
+      actorMerge: { to: '', busy: false },
+      autoRules: { list: [], field: 'tags', condKind: 'cast_has', condValue: '', actValue: '', busy: false, msg: '' },
+      dead: { show: false, list: [], counts: null, busy: false, err: '' },
+      phash: { busy: false, msg: '', status: null },
+      // P3：合集 / 漫游 / 批量编辑 / 仪表盘 / 厂牌树
+      colls: { list: [], current: null, items: [], busy: false },
+      discover: { open: false, tab: 'random', items: [], busy: false },
+      bedit: { open: false, useRating: false, rating: 4, clearRating: false, addTags: '', removeTags: '', useSeries: false, series: '', clearSeries: false, busy: false },
+      dash: { data: null, busy: false, err: '' },
+      labelTree: { on: false, items: [], open: {}, busy: false },
       exp: { dir: '', running: false, err: '', status: null, timer: null },
-      scrapeCfg: { amaneBaseUrl: AMANE_BASE, amaneToken: '', amaneExe: '', concurrency: 4, hourlyQuota: 0, backend: 'sidecar', scrapeContentType: '', busy: false, ok: null, msg: '' },
+      scrapeCfg: { amaneBaseUrl: AMANE_BASE, amaneToken: '', amaneExe: '', concurrency: 4, hourlyQuota: 0, backend: 'sidecar', scrapeContentType: '', fp: {}, busy: false, ok: null, msg: '' },
+      backupCfg: { enabled: true, keep: 10, dir2: '', last: '', prebatch: true, prebatchMin: 20, files: [], busy: false, msg: '' },
+      schedCfg: { enabled: false, time: '03:00', steps: ['enqueue', 'samples', 'backup'], radarLimit: 60, last: '', running: false, log: [], busy: false, msg: '' },
+      schedStepCn: { radar: '新番雷达', subscribe: '订阅追新', enqueue: '池入队', samples: '补剧照', backup: '在线备份', checkup: '库体检' },
+      sub: { items: [], kind: 'actor', name: '', busy: false, msg: '' },
+      pool: { items: [], counts: { pending: 0, queued: 0, done: 0, dropped: 0 }, tab: 'pending', q: '', addText: '', addSource: 'manual', busy: false },
+      views: [],
+      palette: { open: false, q: '', movies: [], actors: [], tags: [], timer: null },
+      actorFill: { busy: false },
       ctList: Object.entries(NET_CT).map(([k, v]) => ({ k, v })),
       sidecar: { installed: false, venvReady: false, running: false, ownedByApp: false, pid: null, version: '', amane: '', runningVersion: '', runningAmane: '', drift: false, port: 0, baseUrl: '', dir: '', logTail: '', autoStart: true, busy: false },
       cropCfg: { rules: [], busy: false, ok: null, msg: '' },
@@ -77,6 +95,7 @@ const app = createApp({
     };
   },
   computed: {
+    fpFields() { return FP_FIELDS.map(k => ({ k, label: FIELD_CN[k] || k })); },
     cropWinStyle() { const ed = this.cropEd; return { left: (ed.x0 * 100) + '%', width: ((ed.x1 - ed.x0) * 100) + '%' }; },
     cropMaskLStyle() { return { left: '0', width: (this.cropEd.x0 * 100) + '%' }; },
     cropMaskRStyle() { return { left: (this.cropEd.x1 * 100) + '%', right: '0' }; },
@@ -392,6 +411,7 @@ const app = createApp({
       this.loadJobs();
     }, 2000);
     this.resumeImportJob();
+    this.loadViews();
     window.addEventListener('keydown', this.onKey);
   },
   beforeUnmount() {
@@ -404,6 +424,11 @@ const app = createApp({
   },
   methods: {
     onKey(e) {
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) { e.preventDefault(); this.togglePalette(); return; }
+      if (this.palette.open) {
+        if (e.key === 'Escape') this.closePalette();
+        return;
+      }
       if (this.lightbox.open) {
         if (e.key === 'Escape') this.lightbox.open = false;
         else if (e.key === 'ArrowLeft') this.lbStep(-1);
@@ -467,7 +492,7 @@ const app = createApp({
     metaParts(s) {
       if (s === 'actors') return ['actors'];
       if (s === 'companies') return ['facets'];
-      if (s === 'scrape' || s === 'settings') return [];
+      if (s === 'scrape' || s === 'settings' || s === 'pool' || s === 'collections' || s === 'stats') return [];
       return ['tags', 'facets'];
     },
     clearAdv(k) {
@@ -540,8 +565,66 @@ const app = createApp({
       this.actorPage = 1;
       if (this.section === 'library') this.reload();
     },
-    setSection(s) { this.flushMeta(false); this.section = s; this.actorReturn = null; const miss = this.metaParts(s).filter(k => !this.metaLoaded[k]); if (miss.length) this.loadMeta(miss); if (s === 'tags') this.facetTab = 'tags'; if (s === 'actors') { this.actorPage = 1; this.actorDetail = null; this.actorInfoEdit = null; } if (s === 'library') this.reload(); if (s === 'settings') this.loadSettings(); },
+    setSection(s) { this.flushMeta(false); this.section = s; this.actorReturn = null; const miss = this.metaParts(s).filter(k => !this.metaLoaded[k]); if (miss.length) this.loadMeta(miss); if (s === 'tags') this.facetTab = 'tags'; if (s === 'actors') { this.actorPage = 1; this.actorDetail = null; this.actorInfoEdit = null; } if (s === 'library') this.reload(); if (s === 'settings') this.loadSettings(); if (s === 'pool') { this.loadPool(true); this.loadSubs(); } if (s === 'collections') { this.closeCollection(); this.loadCollections(); } if (s === 'stats') this.loadDashboard(); },
     gotoSettings(tab) { this.settingsTab = tab || 'scrape'; this.closeModal(); this.setSection('settings'); this.enterSettingsTab(); },
+    // ===== 保存视图（P0-3）=====
+    async loadViews() {
+      try { this.views = await api('/api/views'); } catch (e) { /* 静默：视图是增强件，拉不到不阻塞主界面 */ }
+    },
+    async saveCurrentView() {
+      const name = (window.prompt('视图名称（同名覆盖）：') || '').trim();
+      if (!name) return;
+      try {
+        await apiPost('/api/views', { name, state: JSON.stringify({ filters: this.filters }) });
+        await this.loadViews();
+        this.showToast('视图已保存：' + name);
+      } catch (e) { this.showToast(e.message); }
+    },
+    applyView(v) {
+      try {
+        const st = JSON.parse(v.state);
+        if (st && st.filters) this.filters = Object.assign({}, this.filters, st.filters);
+        if (this.section !== 'library') this.setSection('library');
+        else this.reload();
+      } catch (e) { this.showToast('视图数据损坏：' + v.name); }
+    },
+    async deleteView(v) {
+      try { await apiDel('/api/views/' + v.id); await this.loadViews(); } catch (e) { this.showToast(e.message); }
+    },
+    // ===== Ctrl+K 命令面板（P0-4）=====
+    togglePalette() { this.palette.open ? this.closePalette() : this.openPalette(); },
+    openPalette() {
+      this.palette.open = true; this.palette.q = '';
+      this.palette.movies = []; this.palette.actors = []; this.palette.tags = [];
+      this.$nextTick(() => { const el = this.$refs.paletteInput; if (el) el.focus(); });
+    },
+    closePalette() { this.palette.open = false; clearTimeout(this.palette.timer); },
+    paletteSearch() {
+      clearTimeout(this.palette.timer);
+      this.palette.timer = setTimeout(async () => {
+        const q = this.palette.q.trim();
+        if (!q) { this.palette.movies = []; this.palette.actors = []; this.palette.tags = []; return; }
+        try {
+          const r = await api('/api/quicksearch?q=' + encodeURIComponent(q));
+          this.palette.movies = r.movies || []; this.palette.actors = r.actors || []; this.palette.tags = r.tags || [];
+        } catch (e) { /* 输入中瞬时失败不打扰 */ }
+      }, 250);
+    },
+    async paletteGoMovie(id) {
+      this.closePalette();
+      try {
+        const m = await api('/api/movies/' + id);
+        if (this.section !== 'library') this.section = 'library';
+        this.openDetail(m);
+      } catch (e) { this.showToast(e.message); }
+    },
+    paletteGoActor(name) { this.closePalette(); this.filterByActor(name); },
+    paletteGoTag(name) {
+      this.closePalette();
+      this.filters.tags = [name];
+      if (this.section !== 'library') this.setSection('library');
+      else this.reload();
+    },
     setSettingsTab(tab) { this.settingsTab = tab; this.scrapeCfg.msg = ''; this.cropCfg.msg = ''; this.net.err = ''; this.routesCfg.err = ''; this.routesCfg.ok = ''; this.siteCfg.err = ''; this.siteCfg.ok = ''; this.enterSettingsTab(); },
     filterByActor(name) {
       this.actorDetail = null; this.actorInfoEdit = null; this.actorReturn = null;
@@ -628,7 +711,11 @@ const app = createApp({
       this.filters = { q: '', tags: [], series: '', cast: '', label: '', company: '', minRate: 0, maxRate: 0, yearFrom: '', yearTo: '', minDur: '', maxDur: '', noPoster: false, noMeta: false, sort: this.filters.sort };
       this.reload();
     },
-    openDetail(m) { this.detail = m; },
+    openDetail(m) {
+      this.detail = m;
+      // P3-4 观看打点：详情抽屉打开即算「看过」，最久没看排序的数据源；失败不打扰
+      if (m && m.id) apiPost(`/api/movies/${m.id}/viewed`).catch(() => {});
+    },
     blankForm() {
       return { title: '', year: '', director: '', cast: '', company: '', series: '', originalTitle: '', label: '', source: '', code: '', releaseDate: '', duration: '', rating: 0, tags: [], review: '', comment: '', posterLink: '' };
     },

@@ -116,6 +116,8 @@ public static partial class Api
                 "release" => "m.release_date DESC, m.id DESC",
                 "duration" => "m.duration DESC, m.id DESC",
                 "random" => "RANDOM()",
+                // 最久没看：从没打开过的（空串）排最前，其余按最近打开时间升序
+                "unseen" => "m.last_viewed ASC, m.id DESC",
                 // created_at 而非 id：InsertMovie 支持显式 id（导入/合并/误删恢复），id 顺序不等于添加顺序
                 _ => "m.created_at DESC, m.id DESC"
             };
@@ -220,6 +222,7 @@ public static partial class Api
                 cmd.ExecuteNonQuery();
                 ReplaceTags(conn, id, input.Tags);
                 ReplaceActors(conn, id, input.Cast);
+                ApplyAutoRules(conn, id);
                 tx.Commit();
                 if (newPoster != old.Poster) DeletePosterFiles(old, postersDir);
                 // 番号变更（含后补/清空）→ 封面目录跟随改名并重写 URL；失败不阻塞编辑（见 TryRenamePosterFolder）
@@ -917,22 +920,25 @@ public static partial class Api
             await using (var fs = File.Create(fullPath))
                 await file.CopyToAsync(fs);
             string thumbUrl;
+            ulong? phash = null;
             try
             {
                 var thumbName = ThumbNameFor(name);
                 var ec = EffectiveCrop(movie.CropX, movie.CropW, movie.CropRot, db, movie.Code);
-                MakeThumbnail(fullPath, Path.Combine(dir, thumbName), ec.X, ec.W, ec.Rot);
+                phash = MakeThumbnail(fullPath, Path.Combine(dir, thumbName), ec.X, ec.W, ec.Rot);
                 thumbUrl = $"/posters/{folder}/" + thumbName;
             }
             catch
             {
                 thumbUrl = $"/posters/{folder}/" + name;
+                phash = ComputePhashFile(fullPath);
             }
             DeletePosterFiles(movie, postersDir);
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "UPDATE movies SET poster=$poster, thumb=$thumb WHERE id=$id";
+            cmd.CommandText = "UPDATE movies SET poster=$poster, thumb=$thumb, phash=$ph WHERE id=$id";
             cmd.Parameters.AddWithValue("$poster", "/posters/" + folder + "/" + name);
             cmd.Parameters.AddWithValue("$thumb", thumbUrl);
+            cmd.Parameters.AddWithValue("$ph", phash is { } pv ? (object)unchecked((long)pv) : DBNull.Value);
             cmd.Parameters.AddWithValue("$id", id);
             cmd.ExecuteNonQuery();
             return Results.Ok(new { poster = "/posters/" + folder + "/" + name, thumb = thumbUrl });
@@ -1135,7 +1141,8 @@ public static partial class Api
                 paused = JobsPaused,
                 backend = BackendOf(db),
                 sidecarBaseUrl = SidecarBase(db),
-                scrapeContentType = NormalizeContentType(db.GetSetting(ScrapeContentTypeKey, ""))
+                scrapeContentType = NormalizeContentType(db.GetSetting(ScrapeContentTypeKey, "")),
+                fieldPriority = db.GetSetting(FieldPriorityKey, "")
             }));
 
         app.MapPut("/api/scrape/config", async (ScrapeConfigInput input) =>
@@ -1150,6 +1157,12 @@ public static partial class Api
             if (input.Concurrency is int cq) db.SetSetting(JobsConcurrencyKey, Math.Clamp(cq, 1, MaxJobsConcurrency).ToString());
             if (input.HourlyQuota is int hq) db.SetSetting(HourlyQuotaKey, Math.Clamp(hq, 0, MaxHourlyQuota).ToString());
             if (input.ScrapeContentType is not null) db.SetSetting(ScrapeContentTypeKey, NormalizeContentType(input.ScrapeContentType));
+            if (input.FieldPriority is not null)
+            {
+                var fp = NormFieldPriorityJson(input.FieldPriority);
+                if (fp is null) return Results.BadRequest(new { ok = false, message = "字段优先级格式不合法（需为 字段→站点数组 的 JSON 对象）" });
+                db.SetSetting(FieldPriorityKey, fp);
+            }
             var concurrency = JobsConcurrency(db);
             _amaneHealthyAt = DateTime.MinValue;
             _sidecarCheckedAt = DateTime.MinValue;
@@ -1216,6 +1229,16 @@ public static partial class Api
 
         MapSidecarPlugin(app, db);
         MapBatchEndpoints(app, db);
+        MapBackupEndpoints(app, db);
+        MapViewEndpoints(app, db);
+        MapPoolEndpoints(app, db);
+        MapScheduleEndpoints(app, db);
+        MapSubscribeEndpoints(app, db);
+        MapActorAliasEndpoints(app, db);
+        MapAutoRuleEndpoints(app, db);
+        MapDeadEndpoints(app, db);
+        MapPhashEndpoints(app, db, postersDir);
+        MapP3Endpoints(app, db);
 
         app.MapGet("/api/cover-crop", () =>
         {
@@ -1590,7 +1613,36 @@ public static partial class Api
                 }
                 stillAdded = await AddSamplesAsync(conn, id, [.. input.StillUrls.Select(ToProxy)], AmaneBase(db), AmaneToken(db), tok);
             }
-            return Results.Ok(new { ok = true, coverChanged, stillAdded });
+            // P3-1 落选封面存附件：对比里没被选中的其他封面候选存成 kind='backdrop' 附件，source_url 去重
+            var extraAdded = 0;
+            if (input.ExtraCoverUrls is { Length: > 0 })
+            {
+                if (await EnsureSidecarRunningAsync(db) is { } err) return Results.Ok(new { ok = false, error = err });
+                var exFolder = PosterFolderOf(old.Code, id);
+                var exDir = Path.Combine(postersDir, exFolder);
+                Directory.CreateDirectory(exDir);
+                var atts = ReadAttachments(conn, id);
+                var existing = new HashSet<string>(atts.Select(a => a.SourceUrl), StringComparer.Ordinal);
+                var maxSort = atts.Select(a => a.Sort).DefaultIfEmpty(0).Max();
+                foreach (var u in input.ExtraCoverUrls.Where(u => !string.IsNullOrWhiteSpace(u)).Distinct().Take(20))
+                {
+                    if (existing.Contains(u)) continue;
+                    var bytes = await SidecarGetBytesAsync(ToProxy(u), tok);
+                    if (bytes.Length == 0) continue;
+                    var exName = $"backdrop_{DateTimeOffset.Now.ToUnixTimeMilliseconds()}{ExtForBytes(bytes)}";
+                    await File.WriteAllBytesAsync(Path.Combine(exDir, exName), bytes, tok);
+                    using var ins = conn.CreateCommand();
+                    ins.CommandText = "INSERT INTO attachments(movie_id,kind,path,note,source_url,sort) VALUES($id,'backdrop',$p,'',$s,$o)";
+                    ins.Parameters.AddWithValue("$id", id);
+                    ins.Parameters.AddWithValue("$p", $"/posters/{exFolder}/{exName}");
+                    ins.Parameters.AddWithValue("$s", u);
+                    ins.Parameters.AddWithValue("$o", ++maxSort);
+                    ins.ExecuteNonQuery();
+                    existing.Add(u);
+                    extraAdded++;
+                }
+            }
+            return Results.Ok(new { ok = true, coverChanged, stillAdded, extraAdded });
         });
 
         // 图片代理：对比对话框预览走 sidecar /v1/image 回环代理，规避外链防盗链

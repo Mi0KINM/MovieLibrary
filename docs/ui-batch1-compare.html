@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>批次1 缺陷修复对比 — 现状 vs 修复后</title>
+<style>
+:root {
+  --bg:#f4f1e7; --panel:#fffdf6; --surface:#efeade; --surface2:#e4ddca;
+  --border:#d9d0b8; --border-soft:#e7e0cd; --text:#26302a; --muted:#5c6357; --faint:#858a78;
+  --accent:#2f6b4f; --accent-deep:#245240; --accent-ink:#f6f3e4; --amber-hi:#418a66;
+  --star:#b98a2a; --danger:#b04a3a;
+}
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family:"Segoe UI","Microsoft YaHei",sans-serif; background:#e9eaee; color:#222; font-size:14px; padding-bottom:60px; }
+.sec { margin:26px; background:var(--bg); border-radius:14px; box-shadow:0 10px 30px rgba(0,0,0,.12); overflow:hidden; }
+.sec > h2 { padding:16px 22px 4px; font-size:17px; color:var(--accent-deep); }
+.sec > p.desc { padding:4px 22px 14px; font-size:13px; color:#555; line-height:1.7; }
+.sec > p.desc b { color:var(--danger); }
+.duo { display:flex; gap:0; border-top:1px solid var(--border-soft); }
+.pane { flex:1; min-width:0; padding:16px; }
+.pane + .pane { border-left:1px solid var(--border-soft); }
+.pane h3 { font-size:13px; margin-bottom:10px; display:flex; align-items:center; gap:8px; }
+.pane h3 .tag { font-size:11px; padding:2px 9px; border-radius:99px; font-weight:700; }
+.tag.bad { background:rgba(176,74,58,.12); color:var(--danger); }
+.tag.good { background:rgba(47,107,79,.12); color:var(--accent); }
+.note { margin-top:10px; font-size:12px; color:#666; line-height:1.7; }
+.note code { background:var(--surface2); padding:1px 6px; border-radius:5px; font-size:11.5px; }
+
+/* ── 问题1：sticky 演示 ─────────────── */
+.demo-scroll { height:290px; overflow-y:auto; border:1px solid var(--border); border-radius:10px; background:var(--bg); position:relative; }
+.demo-scroll::-webkit-scrollbar { width:8px; }
+.demo-scroll::-webkit-scrollbar-thumb { background:var(--surface2); border-radius:4px; }
+.mk-topbar { position:sticky; top:0; z-index:40; height:63px; display:flex; align-items:center; gap:10px; padding:13px 16px;
+  background:color-mix(in srgb, var(--panel) 88%, transparent); backdrop-filter:blur(8px); border-bottom:1px solid var(--border-soft); }
+.mk-topbar .b { width:36px; height:36px; border-radius:9px; background:var(--surface); border:1px solid var(--border); flex-shrink:0; }
+.mk-topbar .b.pri { background:linear-gradient(135deg,var(--amber-hi),var(--accent)); border:none; }
+.mk-topbar .srch { flex:1; height:34px; border-radius:9px; background:var(--surface); border:1px solid var(--border); }
+.mk-filter { position:sticky; z-index:39; display:flex; align-items:center; gap:8px; padding:9px 16px;
+  background:var(--panel); border-bottom:1px solid var(--border-soft); }
+.mk-filter.bad { top:55px; }
+.mk-filter.good { top:63px; }
+.mk-chip { padding:4px 12px; border-radius:99px; font-size:12px; background:var(--surface); border:1px solid var(--border); color:var(--muted); }
+.mk-chip.on { background:rgba(47,107,79,.1); color:var(--accent-deep); border-color:rgba(47,107,79,.4); font-weight:600; }
+.mk-body { padding:14px 16px; display:grid; grid-template-columns:repeat(3,1fr); gap:10px; }
+.mk-card { height:130px; border-radius:9px; background:linear-gradient(150deg,hsl(140,30%,34%),hsl(180,35%,22%)); }
+.mk-card:nth-child(2n) { background:linear-gradient(150deg,hsl(20,35%,36%),hsl(50,40%,24%)); }
+.mk-card:nth-child(3n) { background:linear-gradient(150deg,hsl(220,32%,36%),hsl(260,35%,24%)); }
+.ruler { position:relative; margin-top:8px; height:26px; }
+.ruler .bar { position:absolute; left:0; top:8px; height:10px; background:rgba(176,74,58,.25); border-radius:3px; }
+.ruler .lbl { position:absolute; top:0; font-size:11px; color:var(--danger); font-weight:700; }
+
+/* ── 问题2：卡片死白 ─────────────── */
+.grid2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+.cardx { background:var(--panel); border:1px solid var(--border-soft); border-radius:10px; overflow:hidden; display:flex; flex-direction:column; }
+.cardx .cov { aspect-ratio:368/240; background:linear-gradient(150deg,hsl(140,30%,34%),hsl(180,35%,22%)); position:relative; }
+.cardx .cov .code { position:absolute; left:6px; bottom:6px; background:rgba(10,12,18,.72); color:#e8eaf0; font-size:10px; font-weight:700; padding:2px 6px; border-radius:5px; }
+.cardx .info { padding:10px 12px 12px; display:flex; flex-direction:column; flex:1; }
+.cardx .t { font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--text); }
+.cardx .m { font-size:11px; color:var(--muted); margin:4px 0 6px; }
+.cardx .tags { display:flex; gap:4px; flex-wrap:wrap; }
+.cardx .mt { font-size:10px; background:var(--surface2); color:var(--muted); border-radius:5px; padding:2px 7px; }
+.cardx .deadzone { flex:1; position:relative; }
+.cardx .deadzone::after { content:"死白 " attr(data-h); position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
+  font-size:10.5px; color:var(--danger); background:repeating-linear-gradient(45deg, rgba(176,74,58,.07) 0 6px, transparent 6px 12px); }
+.fixed .tags { min-height:44px; align-content:flex-start; }
+
+/* ── 问题3：日文字体 ─────────────── */
+.jp-demo { background:var(--panel); border:1px solid var(--border-soft); border-radius:10px; padding:16px 18px; }
+.jp-row { padding:10px 0; border-bottom:1px dashed var(--border-soft); }
+.jp-row:last-child { border-bottom:none; }
+.jp-row .k { font-size:11.5px; color:var(--faint); margin-bottom:5px; display:flex; gap:10px; align-items:center; }
+.jp-row .k b { color:var(--text); font-size:12.5px; }
+.jp-row .k .w { font-size:11px; padding:1px 8px; border-radius:99px; background:var(--surface2); color:var(--muted); }
+.jp-cur { font-family:"Segoe UI","Microsoft YaHei",sans-serif; font-size:19px; font-weight:600; color:var(--text); }
+.jp-fix { font-family:"Segoe UI","Yu Gothic UI","Microsoft YaHei",sans-serif; font-size:19px; font-weight:600; color:var(--text); }
+.measure { display:inline-block; border-bottom:2px solid var(--danger); }
+.measure.g { border-color:var(--accent); }
+</style>
+</head>
+<body>
+
+<div class="sec">
+  <h2>问题 1｜筛选栏 sticky 错位 8px（滚动后胶囊顶部被顶栏吃掉）</h2>
+  <p class="desc">顶栏实际高度 <b>63px</b>（上下 padding 13×2 + 内容 36px + 边框 1px），但 <code style="background:#e4ddca;padding:1px 6px;border-radius:5px">.filterbar</code> 写死 <b>top:55px</b>——页面滚动后筛选栏吸在 55px 处，顶部 8px 被 z-index 更高的顶栏毛玻璃盖住。<b>在下方两个演示框里滚动试试</b>：</p>
+  <div class="duo">
+    <div class="pane">
+      <h3><span class="tag bad">现状</span> top: 55px — 注意胶囊上缘被裁</h3>
+      <div class="demo-scroll">
+        <div class="mk-topbar"><div class="b"></div><div class="srch"></div><div class="b"></div><div class="b pri"></div></div>
+        <div class="mk-filter bad"><span class="mk-chip on">全部</span><span class="mk-chip">已想看</span><span class="mk-chip">高分</span><span class="mk-chip">筛选 ▾</span></div>
+        <div class="mk-body"><div class="mk-card"></div><div class="mk-card"></div><div class="mk-card"></div><div class="mk-card"></div><div class="mk-card"></div><div class="mk-card"></div><div class="mk-card"></div><div class="mk-card"></div><div class="mk-card"></div></div>
+      </div>
+      <div class="ruler"><div class="bar" style="width:120px"></div><div class="lbl" style="left:130px">← 8px 被顶栏覆盖</div></div>
+    </div>
+    <div class="pane">
+      <h3><span class="tag good">修复后</span> top: var(--topbar-h)（63px）</h3>
+      <div class="demo-scroll">
+        <div class="mk-topbar"><div class="b"></div><div class="srch"></div><div class="b"></div><div class="b pri"></div></div>
+        <div class="mk-filter good"><span class="mk-chip on">全部</span><span class="mk-chip">已想看</span><span class="mk-chip">高分</span><span class="mk-chip">筛选 ▾</span></div>
+        <div class="mk-body"><div class="mk-card"></div><div class="mk-card"></div><div class="mk-card"></div><div class="mk-card"></div><div class="mk-card"></div><div class="mk-card"></div><div class="mk-card"></div><div class="mk-card"></div><div class="mk-card"></div></div>
+      </div>
+      <div class="note">修复方式：新增 <code>--topbar-h: 63px</code> token，顶栏与筛选栏共用同一来源，窄窗媒体查询里同步调整——不再有两个各写各的魔法数。</div>
+    </div>
+  </div>
+</div>
+
+<div class="sec">
+  <h2>问题 2｜卡片底部死白（同行卡片内容高度不一，被 grid 拉伸后底部留白随机）</h2>
+  <p class="desc">封面区是固定比例，但信息区高度随<b>标签行数</b>变化（0～2 行）；grid 默认把同行卡片拉到等高，内容少的卡片底部就多出一块死白——上次审计实测同行最大相差 <b>44px</b>（正好 2 行标签的高度）。斜纹区域就是死白：</p>
+  <div class="duo">
+    <div class="pane">
+      <h3><span class="tag bad">现状</span> 无标签卡底部死白 44px</h3>
+      <div class="grid2">
+        <div class="cardx" style="height:250px"><div class="cov"><span class="code">ABC-123</span></div><div class="info"><div class="t">盛夏的果实 完整高清版</div><div class="m">2024 · 三上悠亜</div><div class="tags"></div><div class="deadzone" data-h="44px"></div></div></div>
+        <div class="cardx" style="height:250px"><div class="cov"><span class="code">DEF-456</span></div><div class="info"><div class="t">せフレの品格 特別編</div><div class="m">2023 · 明日花キララ</div><div class="tags"><span class="mt">单体</span><span class="mt">高清</span><span class="mt">剧情</span><span class="mt">OL</span><span class="mt">上司</span><span class="mt">出轨</span><span class="mt">独占</span></div><div class="deadzone" data-h="0px"></div></div></div>
+      </div>
+    </div>
+    <div class="pane">
+      <h3><span class="tag good">修复后</span> 标签区固定预留两行，底部对齐</h3>
+      <div class="grid2 fixed">
+        <div class="cardx" style="height:250px"><div class="cov"><span class="code">ABC-123</span></div><div class="info"><div class="t">盛夏的果实 完整高清版</div><div class="m">2024 · 三上悠亜</div><div class="tags"></div><div class="deadzone" data-h="44px" style="display:none"></div></div></div>
+        <div class="cardx" style="height:250px"><div class="cov"><span class="code">DEF-456</span></div><div class="info"><div class="t">せフレの品格 特別編</div><div class="m">2023 · 明日花キララ</div><div class="tags"><span class="mt">单体</span><span class="mt">高清</span><span class="mt">剧情</span><span class="mt">OL</span><span class="mt">上司</span><span class="mt">出轨</span><span class="mt">独占</span></div><div class="deadzone" data-h="0px" style="display:none"></div></div></div>
+      </div>
+      <div class="note">修复方式：<code>.card-tags { min-height: 2 行 }</code>——所有卡片信息区等高，死白消失且不影响任何逻辑；标签多于两行的仍正常换行撑开（grid 同行一起变高，依旧对齐）。</div>
+    </div>
+  </div>
+</div>
+
+<div class="sec">
+  <h2>问题 3｜日文字体 fallback（日文标题用中文字体渲染，字形与字距不对）</h2>
+  <p class="desc">canvas 实测同一段日文「らんたい品格」：<b>当前字体栈 96px</b>，而 Segoe UI / Microsoft YaHei / Meiryo 全部返回 96px——说明日文根本没落到这些字体上，而是掉进了同一个兜底字体；<b>Yu Gothic UI 返回 82px</b>，是唯一按日文排版比例正确渲染的。下面两行是同一段文字的直接对比（注意假名的字形与疏密）：</p>
+  <div class="duo">
+    <div class="pane">
+      <h3><span class="tag bad">现状</span> "Segoe UI","Microsoft YaHei" → 兜底字体</h3>
+      <div class="jp-demo">
+        <div class="jp-row"><div class="k"><b>当前字体栈</b><span class="w">实测宽 96px / 16px 字号</span></div><span class="jp-cur measure">せフレの品格 らんたい 独占配信</span></div>
+        <div class="jp-row"><div class="k">中文对照（雅黑正常）</div><span class="jp-cur">盛夏的果实 完整高清版</span></div>
+      </div>
+    </div>
+    <div class="pane">
+      <h3><span class="tag good">修复后</span> 字体栈插入 "Yu Gothic UI"</h3>
+      <div class="jp-demo">
+        <div class="jp-row"><div class="k"><b>新字体栈</b><span class="w">实测宽 82px / 16px 字号 ✓</span></div><span class="jp-fix measure g">せフレの品格 らんたい 独占配信</span></div>
+        <div class="jp-row"><div class="k">中文对照（仍走雅黑，不受影响）</div><span class="jp-fix">盛夏的果实 完整高清版</span></div>
+      </div>
+      <div class="note">修复方式：<code>font-family: "Segoe UI","Yu Gothic UI","Microsoft YaHei",sans-serif</code>——西文仍走 Segoe UI，假名/日文汉字走 Yu Gothic UI（Windows 自带），中文专用字照旧回退雅黑，三者互不干扰。</div>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>

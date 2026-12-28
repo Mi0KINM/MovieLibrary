@@ -1,6 +1,119 @@
 // 演员墙与演员详情：分类/分页/别名折叠/资料编辑与字段锁/单演员刮削/头像上传
 // 从 app.js 根组件 methods 抽出的 Vue mixin：方法合并进同一个实例，this 与调用方语义完全不变。
 // 只搬方法——data/computed/watch 仍留在 app.js，不把响应式状态也打散。
+// P2 大库整理五件套：演员合并（P2-1）/ 自动打标规则（P2-3）/ 死号管理（P2-5）/ phash 封面查重（P2-4）
+window.MlP2Mixin = {
+  methods: {
+    async runActorMerge() {
+      const am = this.actorMerge;
+      if (!this.actorDetail || am.busy) return;
+      const to = am.to.trim();
+      if (!to) { this.showToast('请输入要合并到的目标演员名'); return; }
+      if (!confirm(`把「${this.actorDetail.name}」合并到「${to}」？作品、资料、分类全部转移，今后刮削到旧艺名会自动收敛为目标名。`)) return;
+      am.busy = true;
+      try {
+        const r = await apiPost('/api/actors/merge', { from: this.actorDetail.name, to });
+        this.showToast(r.message || '合并完成');
+        this.actorMerge = { to: '', busy: false };
+        this.closeActorDetail();
+        await this.loadMeta();
+      } catch (e) { this.showToast(e.message); }
+      finally { am.busy = false; }
+    },
+    async loadAutoRules() {
+      try { const r = await api('/api/auto-rules'); this.autoRules.list = (r && r.items) || []; } catch (e) { this.autoRules.msg = e.message; }
+    },
+    async addAutoRule() {
+      const ar = this.autoRules;
+      if (ar.busy) return;
+      if (!ar.condValue.trim() || !ar.actValue.trim()) { ar.msg = '条件值与动作值都不能为空'; return; }
+      ar.busy = true; ar.msg = '';
+      try {
+        await apiPost('/api/auto-rules', { field: ar.field, condKind: ar.condKind, condValue: ar.condValue.trim(), actValue: ar.actValue.trim() });
+        ar.condValue = ''; ar.actValue = '';
+        await this.loadAutoRules();
+      } catch (e) { ar.msg = e.message; }
+      finally { ar.busy = false; }
+    },
+    async toggleAutoRule(r) {
+      try { await apiPost(`/api/auto-rules/${r.id}/toggle`); await this.loadAutoRules(); } catch (e) { this.showToast(e.message); }
+    },
+    async delAutoRule(r) {
+      try { await apiDel('/api/auto-rules/' + r.id); await this.loadAutoRules(); } catch (e) { this.showToast(e.message); }
+    },
+    async applyAutoRulesAll() {
+      const ar = this.autoRules;
+      if (ar.busy) return;
+      if (!confirm('对全库运行一遍所有启用的自动打标规则？锁定的字段不会被动。')) return;
+      ar.busy = true; ar.msg = '';
+      try {
+        const r = await apiPost('/api/auto-rules/apply-all', undefined, 600000);
+        ar.msg = `全库运行完成：改动 ${r.movies} 部影片、共 ${r.changed} 处`;
+        await this.loadMeta();
+      } catch (e) { ar.msg = e.message; }
+      finally { ar.busy = false; }
+    },
+    async toggleDeadPanel() {
+      this.dead.show = !this.dead.show;
+      if (this.dead.show && !this.dead.list.length) await this.loadDead();
+    },
+    async loadDead() {
+      const d = this.dead;
+      d.busy = true; d.err = '';
+      try {
+        const r = await api('/api/deadcodes');
+        d.list = r.items || []; d.counts = r.counts || null;
+      } catch (e) { d.err = e.message; }
+      finally { d.busy = false; }
+    },
+    async deadRetry(codes) {
+      const d = this.dead;
+      if (d.busy || !codes.length) return;
+      d.busy = true;
+      try {
+        const r = await apiPost('/api/deadcodes/retry', { codes });
+        this.showToast(`已重新入队 ${r.enqueued} 个` + (r.skipped ? `，跳过 ${r.skipped} 个（已在库或有在途任务）` : ''));
+        await this.loadDead();
+      } catch (e) { this.showToast(e.message); }
+      finally { d.busy = false; }
+    },
+    async deadAbandon(codes) {
+      const d = this.dead;
+      if (d.busy) return;
+      if (!confirm(`把 ${codes.length} 个番号标记为放弃？雷达 / 追新 / 手动落池将不再收录它们。`)) return;
+      d.busy = true;
+      try { await apiPost('/api/deadcodes/abandon', { codes }); await this.loadDead(); } catch (e) { this.showToast(e.message); }
+      finally { d.busy = false; }
+    },
+    async deadRestore(code) {
+      try { await apiPost('/api/deadcodes/restore', { codes: [code] }); await this.loadDead(); } catch (e) { this.showToast(e.message); }
+    },
+    deadExport() { window.location = '/api/deadcodes/export'; },
+    async runPhashBackfill() {
+      const p = this.phash;
+      if (p.busy) return;
+      p.busy = true; p.msg = '';
+      try {
+        const r = await apiPost('/api/phash/backfill');
+        if (!r.started) { p.msg = r.message || '任务已在运行或无需补算'; p.busy = false; return; }
+        p.msg = `开始补算 ${r.total} 张封面指纹…`;
+        this.pollPhash();
+      } catch (e) { p.msg = e.message; p.busy = false; }
+    },
+    async pollPhash() {
+      const p = this.phash;
+      try {
+        const s = await api('/api/phash/status');
+        p.status = s;
+        if (s.running) { p.msg = `指纹补算中 ${s.done}/${s.total}`; setTimeout(() => this.pollPhash(), 2000); return; }
+        p.msg = `指纹补算完成，剩余未算 ${s.missing} 张`;
+        p.busy = false;
+        if (this.cu.report) await this.runCheckup(false);
+      } catch (e) { p.msg = e.message; p.busy = false; }
+    },
+  }
+};
+
 window.MlActorsMixin = {
   methods: {
       setActorTab(t) {
@@ -67,6 +180,17 @@ window.MlActorsMixin = {
         this.section = 'library';
         const m = this.movies.find(x => x.id === back);
         if (m) this.detail = m;
+      },
+      async actorFillWorks() {
+        if (!this.actorDetail || this.actorFill.busy) return;
+        this.actorFill.busy = true;
+        try {
+          const r = await apiPost('/api/actor-works/scan', { name: this.actorDetail.name }, 200000);
+          this.showToast(r.found
+            ? `${this.actorDetail.name}：扫到 ${r.found} 部 · 新入池 ${r.added} · 已在库 ${r.inLib} · 池内重复 ${r.dupPool}`
+            : (r.message || '没有扫到作品'));
+        } catch (e) { this.showToast(e.message); }
+        finally { this.actorFill.busy = false; }
       },
       isLocked(field) { return (this.actorDetail && this.actorDetail.lockedFields || []).includes(field); },
       fmtHeight(s) {

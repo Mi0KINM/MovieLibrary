@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>批次3-7 预览对比 — 现状 vs 修复后</title>
+<style>
+:root {
+  --bg:#f4f1e7; --panel:#fffdf6; --surface:#efeade; --surface2:#e4ddca;
+  --border:#d9d0b8; --border-soft:#e7e0cd; --text:#26302a; --muted:#5c6357; --faint:#858a78;
+  --accent:#2f6b4f; --accent-deep:#245240; --accent-ink:#f6f3e4; --amber-hi:#418a66;
+  --star:#b98a2a; --danger:#b04a3a;
+  --r-sm:6px; --r-md:8px; --r-lg:10px; --r-xl:12px; --r-pill:999px;
+  --fs-micro:10.5px; --fs-tiny:11.5px; --fs-small:12.5px; --fs-body:13px; --fs-md:14.5px; --fs-lg:16px; --fs-xl:18px; --fs-display:24px;
+}
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif; background:#e9eaee; color:#222; font-size:14px; padding-bottom:60px; }
+.batch { margin:30px 26px 8px; padding:14px 22px; background:linear-gradient(135deg,var(--accent-deep),var(--accent)); border-radius:14px; color:#f2efe2; }
+.batch h1 { font-size:19px; }
+.batch p { font-size:12.5px; opacity:.85; margin-top:4px; line-height:1.6; }
+.sec { margin:14px 26px 26px; background:var(--bg); border-radius:14px; box-shadow:0 8px 24px rgba(0,0,0,.10); overflow:hidden; }
+.sec > h2 { padding:14px 22px 4px; font-size:15.5px; color:var(--accent-deep); }
+.sec > p.desc { padding:4px 22px 12px; font-size:12.5px; color:#555; line-height:1.7; }
+.sec > p.desc b { color:var(--danger); }
+.duo { display:flex; gap:0; border-top:1px solid var(--border-soft); }
+.pane { flex:1; min-width:0; padding:14px 16px; }
+.pane + .pane { border-left:1px solid var(--border-soft); }
+.pane h3 { font-size:12.5px; margin-bottom:10px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.pane h3 .tag { font-size:11px; padding:2px 9px; border-radius:99px; font-weight:700; }
+.tag.bad { background:rgba(176,74,58,.12); color:var(--danger); }
+.tag.good { background:rgba(47,107,79,.12); color:var(--accent); }
+.note { margin-top:10px; font-size:12px; color:#666; line-height:1.7; }
+.note code, .sec p.desc code { background:var(--surface2); padding:1px 6px; border-radius:5px; font-size:11.5px; }
+.rbtn { margin-left:auto; font-size:11.5px; padding:4px 12px; border-radius:99px; border:1px solid var(--border); background:var(--panel); color:var(--accent-deep); cursor:pointer; font-weight:600; }
+.rbtn:hover { border-color:var(--accent); }
+.darkstage { background:rgba(12,13,18,.92); border-radius:var(--r-lg); padding:20px; display:flex; align-items:center; justify-content:center; gap:18px; min-height:120px; }
+
+/* ── 批次3：关闭按钮三种规格 ── */
+.xbtn { display:flex; align-items:center; justify-content:center; cursor:pointer; transition:all .15s; font-weight:400; }
+.x-a { width:32px; height:32px; border-radius:var(--r-md); background:var(--surface); border:1px solid var(--border); color:var(--muted); font-size:18px; }
+.x-b { width:34px; height:34px; border-radius:var(--r-md); background:rgba(255,255,255,.08); border:1px solid rgba(255,255,255,.18); color:#d8dbe4; font-size:18px; }
+.x-c { width:30px; height:30px; border-radius:var(--r-md); background:rgba(10,12,18,.72); border:1px solid rgba(255,255,255,.14); color:#d8dbe4; font-size:14px; }
+.xbtn:hover { color:#ff8080; border-color:#ff8080; }
+.x-unified { width:32px; height:32px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:16px; cursor:pointer; transition:all .15s; }
+.x-unified.light { background:var(--surface); border:1px solid var(--border); color:var(--muted); }
+.x-unified.dark { background:rgba(255,255,255,.08); border:1px solid rgba(255,255,255,.18); color:#d8dbe4; backdrop-filter:blur(4px); }
+.x-unified:hover { color:#ff8080; border-color:#ff8080; transform:rotate(90deg); }
+.speclbl { font-size:10.5px; color:var(--faint); text-align:center; margin-top:6px; }
+.darkstage .speclbl { color:rgba(255,255,255,.4); }
+
+/* ── 批次3：灯箱计数 ── */
+.lbcount { display:inline-flex; align-items:center; gap:8px; white-space:nowrap; border-radius:var(--r-pill); padding:6px 18px; font-size:var(--fs-body); font-weight:700; font-variant-numeric:tabular-nums; letter-spacing:.5px; backdrop-filter:blur(4px); }
+.lb-old { background:rgba(22,24,32,.88); border:1px solid rgba(255,255,255,.12); color:var(--amber-hi); box-shadow:0 6px 22px rgba(0,0,0,.35); }
+.lb-old em { font-style:normal; color:rgba(255,255,255,.28); }
+.lb-new { background:rgba(22,24,32,.78); border:1px solid rgba(217,196,138,.35); color:#e3c878; box-shadow:0 6px 22px rgba(0,0,0,.35); }
+.lb-new em { font-style:normal; color:rgba(255,255,255,.32); }
+.lb-new b { color:#f0dca0; }
+
+/* ── 批次3：标题规格 ── */
+.tt { background:var(--panel); border:1px solid var(--border-soft); border-radius:var(--r-xl); padding:16px 20px 20px; }
+.tt h3 { font-size:var(--fs-xl); margin-bottom:14px; }
+.tt h4.lg { font-size:var(--fs-lg); margin-bottom:14px; font-weight:700; }
+.tt .fld { height:30px; background:var(--surface); border:1px solid var(--border); border-radius:var(--r-md); margin-bottom:10px; }
+
+/* ── 批次4：focus ring ── */
+.fdemo { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+.fbtn { padding:8px 16px; border-radius:var(--r-md); border:1px solid var(--border); background:var(--surface); color:var(--muted); font-size:var(--fs-body); font-weight:600; cursor:pointer; }
+.fbtn.pri { background:linear-gradient(135deg,var(--amber-hi),var(--accent)); color:var(--accent-ink); border:none; }
+.newfocus .fbtn:focus-visible, .newfocus .fchip:focus-visible { outline:none; box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 40%, transparent); }
+.newfocus .fbtn:focus-visible { border-color:var(--accent); }
+.fchip { padding:4px 12px; border-radius:99px; font-size:12px; background:var(--surface); border:1px solid var(--border); color:var(--muted); cursor:pointer; }
+.oldfocus .fbtn:focus, .oldfocus .fchip:focus { outline:none; }
+.hintline { font-size:11.5px; color:var(--muted); margin-top:8px; }
+
+/* ── 批次4：滚动条 ── */
+.scrdemo { height:90px; overflow-y:auto; border:1px solid var(--border); border-radius:var(--r-lg); background:var(--panel); padding:10px 14px; }
+.scrdemo p { font-size:12px; color:var(--muted); line-height:2.2; }
+.scr-old::-webkit-scrollbar { width:10px; }
+.scr-old::-webkit-scrollbar-thumb { background:var(--surface2); border-radius:6px; border:2px solid var(--bg); }
+.scr-new::-webkit-scrollbar { width:8px; }
+.scr-new::-webkit-scrollbar-thumb { background:color-mix(in srgb, var(--faint) 45%, transparent); border-radius:99px; border:2px solid transparent; background-clip:padding-box; }
+.scr-new::-webkit-scrollbar-thumb:hover { background:color-mix(in srgb, var(--faint) 75%, transparent); background-clip:padding-box; }
+.scr-new::-webkit-scrollbar-track { background:transparent; }
+
+/* ── 批次5：演员卡 ── */
+.agrid { display:grid; grid-template-columns:repeat(2,1fr); gap:12px; max-width:340px; }
+.acard { background:var(--panel); border:1px solid var(--border-soft); border-radius:var(--r-xl); overflow:hidden; cursor:pointer; }
+.acov { position:relative; aspect-ratio:3/4; overflow:hidden; background:linear-gradient(135deg,#c3aed6,#b490c4); display:flex; align-items:center; justify-content:center; }
+.acov span { writing-mode:vertical-rl; text-orientation:upright; color:#fff; font-weight:600; letter-spacing:4px; font-size:14px; }
+.acov img { width:100%; height:100%; object-fit:cover; display:block; transition:transform .3s ease; }
+.aname { padding:8px 11px; font-size:var(--fs-body); font-weight:600; color:var(--text); }
+.acount { position:absolute; right:6px; top:6px; background:rgba(10,12,18,.72); color:#e8eaf0; font-size:10.5px; font-weight:700; padding:1px 7px; border-radius:99px; backdrop-filter:blur(4px); }
+.a-old { transition:transform .16s ease, box-shadow .16s ease, border-color .16s; }
+.a-old:hover { transform:translateY(-4px); box-shadow:0 12px 32px rgba(60,50,25,.16); border-color:rgba(47,107,79,.35); }
+.a-new { transition:transform .22s cubic-bezier(.2,.9,.3,1.05), box-shadow .22s ease, border-color .22s; }
+.a-new:hover { transform:translateY(-5px); box-shadow:0 16px 34px rgba(36,50,40,.22), 0 2px 8px rgba(36,50,40,.1); border-color:rgba(47,107,79,.35); }
+.a-new:active { transform:translateY(-1px) scale(.985); transition-duration:.08s; }
+.a-new:hover .acov span, .a-new:hover .acov img { transform:scale(1.04); }
+.a-new .acov span { transition:transform .3s ease; }
+
+/* ── 批次5：分区小节标题 ── */
+.sechead { font-weight:600; color:var(--accent-deep); display:flex; align-items:center; gap:7px; }
+.sh-a { font-size:var(--fs-small); letter-spacing:1px; }
+.sh-b { font-size:var(--fs-lg); font-weight:700; letter-spacing:0; }
+.sh-c { font-size:var(--fs-lg); font-weight:700; }
+.sh-unified { font-size:var(--fs-md); font-weight:700; letter-spacing:.5px; color:var(--accent-deep); display:flex; align-items:center; gap:8px; }
+.sh-unified::before { content:""; width:3px; height:14px; border-radius:2px; background:linear-gradient(180deg,var(--amber-hi),var(--accent)); }
+.sh-row { padding:9px 0; border-bottom:1px dashed var(--border-soft); }
+.sh-row:last-child { border-bottom:none; }
+.sh-src { font-size:10.5px; color:var(--faint); margin-left:8px; font-weight:400; }
+
+/* ── 批次6：分段控件两种体系 ── */
+.seg-old { display:inline-flex; border:1px solid var(--border); border-radius:var(--r-md); overflow:hidden; }
+.seg-old button { padding:6px 14px; font-size:var(--fs-small); background:var(--panel); color:var(--muted); border:0; cursor:pointer; font-weight:500; }
+.seg-old button + button { border-left:1px solid var(--border-soft); }
+.seg-old button.sel { background:var(--accent); color:var(--accent-ink); font-weight:600; }
+.seg-new { display:inline-flex; gap:4px; background:var(--surface); border-radius:var(--r-pill); padding:3px; }
+.seg-new button { padding:5px 16px; font-size:var(--fs-small); background:transparent; color:var(--muted); border:0; border-radius:var(--r-pill); cursor:pointer; font-weight:500; transition:all .15s; }
+.seg-new button.sel { background:linear-gradient(135deg,var(--amber-hi),var(--accent)); color:var(--accent-ink); font-weight:600; box-shadow:0 2px 8px rgba(47,107,79,.3); }
+
+/* ── 批次6：表单控件 ── */
+.fin { width:100%; background:var(--surface); border:1px solid var(--border); border-radius:var(--r-md); color:var(--text); padding:9px 12px; font-size:var(--fs-body); outline:none; transition:border-color .15s, box-shadow .15s, background .15s; }
+.fin:focus { border-color:var(--accent); box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent); }
+.fin.hoverable:hover:not(:focus) { border-color:var(--faint); background:color-mix(in srgb, var(--surface) 70%, var(--panel)); }
+.flabel { display:block; font-size:var(--fs-small); color:var(--muted); margin-bottom:6px; }
+.fld2 { margin-bottom:12px; }
+
+/* ── 批次7：toast ── */
+.tstage { position:relative; min-height:130px; background:var(--surface); border-radius:var(--r-lg); overflow:hidden; }
+.tst { position:absolute; bottom:14px; left:50%; transform:translateX(-50%); display:flex; align-items:center; gap:12px; background:var(--panel); border:1px solid var(--border); border-radius:var(--r-lg); padding:10px 18px; font-size:var(--fs-body); box-shadow:0 12px 32px rgba(60,50,25,.16); white-space:nowrap; transition:all .25s cubic-bezier(.2,.8,.3,1); }
+.tst.hide { opacity:0; transform:translateX(-50%) translateY(16px); }
+.tst button { background:none; border:none; color:var(--accent-deep); font-size:var(--fs-body); font-weight:700; cursor:pointer; }
+.t-err { border-left:3px solid var(--danger); }
+.t-ok { border-left:3px solid #3a8f60; }
+.t-warn { border-left:3px solid var(--star); }
+.tdot { width:8px; height:8px; border-radius:50%; flex-shrink:0; }
+.t-err .tdot { background:var(--danger); }
+.t-ok .tdot { background:#3a8f60; }
+.t-warn .tdot { background:var(--star); }
+
+/* ── 批次7：pager ── */
+.pgr { display:flex; gap:8px; align-items:center; }
+.pgr .gb { padding:6px 12px; font-size:12px; background:var(--surface); color:var(--muted); border:1px solid var(--border); border-radius:var(--r-md); cursor:pointer; }
+.pgr-new { display:inline-flex; gap:2px; background:var(--surface); border-radius:var(--r-pill); padding:3px; }
+.pgr-new .gb { padding:5px 14px; font-size:12px; background:transparent; color:var(--muted); border:0; border-radius:var(--r-pill); cursor:pointer; }
+.pgr-new .gb.cur { background:var(--panel); color:var(--accent-deep); font-weight:700; box-shadow:0 1px 4px rgba(0,0,0,.1); }
+.pinfo { font-size:12px; color:var(--faint); margin-left:6px; }
+</style>
+</head>
+<body>
+
+<!-- ═══════════ 批次 3 ═══════════ -->
+<div class="batch"><h1>批次 3｜弹窗 · 抽屉 · 灯箱</h1><p>三种浮层的关闭按钮各有一套规格、灯箱计数胶囊配色与徽章体系脱节、弹窗类标题字号三种规格。统一规格 + 配色向批次 1/2 已建立的体系看齐。</p></div>
+
+<div class="sec">
+  <h2>3-1｜关闭按钮三种规格并存（32px 方角浅底 / 34px 方角深底 / 30px 封面上的删除钮）</h2>
+  <p class="desc">抽屉 <code>.drawer-close</code> 32px 方形 surface 底、灯箱 <code>.lb-close</code> 34px 方形半透明白底、封面 <code>.card-del</code> 30px——三种"×"尺寸、圆角、底色全不同，hover 都变 <b>#ff8080</b> 但形状规格没有继承关系。</p>
+  <div class="duo">
+    <div class="pane">
+      <h3><span class="tag bad">现状</span> 三套规格</h3>
+      <div style="display:flex;gap:14px;align-items:flex-start">
+        <div><div class="xbtn x-a">×</div><div class="speclbl">抽屉 32px 方角<br>surface 底</div></div>
+        <div class="darkstage" style="min-height:auto;padding:12px"><div><div class="xbtn x-b">×</div><div class="speclbl">灯箱 34px 方角<br>白 8% 底</div></div></div>
+        <div><div class="xbtn x-c">×</div><div class="speclbl">封面 30px 方角<br>黑 72% 底</div></div>
+      </div>
+    </div>
+    <div class="pane">
+      <h3><span class="tag good">修复后</span> 统一 32px 圆形，浅/深两个变体，hover 旋转 90°</h3>
+      <div style="display:flex;gap:14px;align-items:flex-start">
+        <div><div class="x-unified light">×</div><div class="speclbl">抽屉/弹窗<br>.xbtn-light</div></div>
+        <div class="darkstage" style="min-height:auto;padding:12px"><div><div class="x-unified dark">×</div><div class="speclbl">灯箱/封面<br>.xbtn-dark</div></div></div>
+      </div>
+      <div class="note">悬停试试：× 旋转 90° + 危险红。尺寸统一 32px 圆形，底色按浅/深场景各一个变体类，删除/关闭语义共用。</div>
+    </div>
+  </div>
+</div>
+
+<div class="sec">
+  <h2>3-2｜灯箱计数胶囊用绿金色，与徽章体系（香槟金）脱节</h2>
+  <p class="desc"><code>.lb-count</code> 文字色是 <b>--amber-hi #418a66（绿金）</b>，压在深色胶囊上发绿发闷；批次 2 已把封面评分徽章定为香槟金 <b>#e3c878</b>，同一套「深色底上的金色数字」两种色相。</p>
+  <div class="duo">
+    <div class="pane">
+      <h3><span class="tag bad">现状</span> 绿金 #418a66</h3>
+      <div class="darkstage"><span class="lbcount lb-old">3 <em>/</em> 12</span></div>
+    </div>
+    <div class="pane">
+      <h3><span class="tag good">修复后</span> 香槟金 #e3c878 + 金边</h3>
+      <div class="darkstage"><span class="lbcount lb-new"><b>3</b> <em>/</em> 12</span></div>
+      <div class="note">当前序号加亮一档（#f0dca0），边框换 rgba(217,196,138,.35)，与评分徽章同一色族；GIF 角标保留绿金渐变（品牌主色场景，不动）。</div>
+    </div>
+  </div>
+</div>
+
+<div class="sec">
+  <h2>3-3｜弹窗类标题字号三种规格（modal 18px / 对比弹窗 16px / 手动输入 18px 但边距不同）</h2>
+  <p class="desc"><code>.modal h3</code> 是 <b>fs-xl 18px</b> 下边距 18px，<code>.cmp-head h3</code> 却是 <b>fs-lg 16px</b>，抽屉小节标题又是 fs-small 宽字距——同为"浮层里的标题"没有统一规格。</p>
+  <div class="duo">
+    <div class="pane">
+      <h3><span class="tag bad">现状</span> 对比弹窗标题 16px</h3>
+      <div class="tt"><h4 class="lg">来源对比 — ABC-123</h4><div class="fld"></div><div class="fld" style="width:70%"></div></div>
+    </div>
+    <div class="pane">
+      <h3><span class="tag good">修复后</span> 统一 fs-xl 18px / 下边距 18px</h3>
+      <div class="tt"><h3>来源对比 — ABC-123</h3><div class="fld"></div><div class="fld" style="width:70%"></div></div>
+      <div class="note">所有 modal 类浮层标题收敛为一条 <code>.modal h3, .cmp-head h3 { font-size: var(--fs-xl); margin-bottom: 18px }</code>；抽屉 h2 保留 fs-display 24px（它是页面级大标题，不是弹窗标题）。</div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════ 批次 4 ═══════════ -->
+<div class="batch"><h1>批次 4｜全局框架（侧栏 · 焦点 · 滚动条）</h1><p>键盘导航没有任何可见焦点环（只有输入框有）、滚动条 10px 偏宽且滑块实底、侧栏徽章与全局徽章规格不一。</p></div>
+
+<div class="sec">
+  <h2>4-1｜按钮/胶囊无 :focus-visible 焦点环（键盘 Tab 导航时"看不见焦点在哪"）</h2>
+  <p class="desc">全局只有 <code>.field input:focus</code> 有焦点样式；侧栏项、按钮、chips、卡片全都 <b>outline:none 或不设</b>——Tab 键导航时焦点完全不可见，无障碍与键盘操作都受影响。</p>
+  <div class="duo">
+    <div class="pane">
+      <h3><span class="tag bad">现状</span> Tab 过去毫无反应</h3>
+      <div class="fdemo oldfocus">
+        <button class="fbtn pri">主要按钮</button><button class="fbtn">次要按钮</button><span class="fchip" tabindex="0">筛选胶囊</span>
+      </div>
+      <div class="hintline">按 Tab 键：焦点移动但无任何视觉反馈</div>
+    </div>
+    <div class="pane">
+      <h3><span class="tag good">修复后</span> 3px accent 焦点环（只在键盘导航时出现）</h3>
+      <div class="fdemo newfocus">
+        <button class="fbtn pri">主要按钮</button><button class="fbtn">次要按钮</button><span class="fchip" tabindex="0">筛选胶囊</span>
+      </div>
+      <div class="hintline">按 Tab 键：每个可聚焦元素出现绿色焦点环；鼠标点击不出现（:focus-visible 语义）</div>
+      <div class="note">一条全局规则 <code>:focus-visible { box-shadow: 0 0 0 3px color-mix(accent 40%) }</code>，输入框沿用现有 16% 环不叠加。</div>
+    </div>
+  </div>
+</div>
+
+<div class="sec">
+  <h2>4-2｜滚动条 10px 实底滑块，视觉偏重</h2>
+  <p class="desc">全局滚动条 <b>10px 宽、滑块 surface2 实底 + 2px 背景色边框</b>，在米白底上是一条明显的"灰轨"；内容区滚动时抢视觉。</p>
+  <div class="duo">
+    <div class="pane">
+      <h3><span class="tag bad">现状</span> 10px 实底</h3>
+      <div class="scrdemo scr-old"><p>片库内容行 1<br>片库内容行 2<br>片库内容行 3<br>片库内容行 4<br>片库内容行 5<br>片库内容行 6</p></div>
+    </div>
+    <div class="pane">
+      <h3><span class="tag good">修复后</span> 8px 半透明圆头，hover 加深</h3>
+      <div class="scrdemo scr-new"><p>片库内容行 1<br>片库内容行 2<br>片库内容行 3<br>片库内容行 4<br>片库内容行 5<br>片库内容行 6</p></div>
+      <div class="note">滑块改 <code>color-mix(faint 45%)</code> 半透明 + 胶囊圆头 + background-clip:padding-box 悬浮感，轨道全透明；hover 时加深到 75%。两个演示框都能滚。</div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════ 批次 5 ═══════════ -->
+<div class="batch"><h1>批次 5｜聚合页（演员墙 · 演员详情 · 分区标题）</h1><p>演员卡没跟上批次 2 的卡片交互升级（旧曲线、无按压、封面无缩放）、各分区小节标题四种规格并存。</p></div>
+
+<div class="sec">
+  <h2>5-1｜演员卡交互与影片卡不同步（旧 0.16s 直线、无按压、封面不动）</h2>
+  <p class="desc">批次 2 已把 <code>.card</code> 升级为弹性曲线 + :active 按压 + 封面缩放，但 <code>.actor-card</code> 还是<b>旧 .16s ease、单层阴影、无按压反馈</b>，封面 hover 不缩放——两个网格页手感不一致。</p>
+  <div class="duo">
+    <div class="pane">
+      <h3><span class="tag bad">现状</span> 悬停/按住感受下</h3>
+      <div class="agrid">
+        <div class="acard a-old"><div class="acov"><span>三上悠亜</span><i class="acount">42 部</i></div><div class="aname">三上悠亜</div></div>
+        <div class="acard a-old"><div class="acov" style="background:linear-gradient(135deg,#4a3a60,#3a2c4c)"><span>明日花キララ</span><i class="acount">28 部</i></div><div class="aname">明日花キララ</div></div>
+      </div>
+    </div>
+    <div class="pane">
+      <h3><span class="tag good">修复后</span> 与影片卡同规格</h3>
+      <div class="agrid">
+        <div class="acard a-new"><div class="acov"><span>三上悠亜</span><i class="acount">42 部</i></div><div class="aname">三上悠亜</div></div>
+        <div class="acard a-new"><div class="acov" style="background:linear-gradient(135deg,#4a3a60,#3a2c4c)"><span>明日花キララ</span><i class="acount">28 部</i></div><div class="aname">明日花キララ</div></div>
+      </div>
+      <div class="note">同款弹性曲线 + 双层阴影 + :active 按压 + 封面内容 scale(1.04)；作品数角标收敛为深底胶囊（与封面徽章同规格）。</div>
+    </div>
+  </div>
+</div>
+
+<div class="sec">
+  <h2>5-2｜分区小节标题四种规格并存</h2>
+  <p class="desc">抽屉小节 <code>.drawer-review h4</code> 是 12.5px 宽字距、演员页作品数标题 16px 粗体、设置页 <code>.st-sec h4</code> 14.5px 粗体、刮削页 <code>.sj-head</code> 13px——同为"面板内小节标题"四种字号字距。</p>
+  <div class="duo">
+    <div class="pane">
+      <h3><span class="tag bad">现状</span> 四种规格</h3>
+      <div class="tt">
+        <div class="sh-row"><span class="sechead sh-a">剧情简介<span class="sh-src">抽屉 12.5px 字距1px</span></span></div>
+        <div class="sh-row"><span class="sechead sh-b">作品 (42)<span class="sh-src">演员页 16px</span></span></div>
+        <div class="sh-row"><span class="sechead sh-c">刮削后端<span class="sh-src">设置页 14.5px</span></span></div>
+      </div>
+    </div>
+    <div class="pane">
+      <h3><span class="tag good">修复后</span> 统一 14.5px + 渐变竖条标识</h3>
+      <div class="tt">
+        <div class="sh-row"><span class="sh-unified">剧情简介</span></div>
+        <div class="sh-row"><span class="sh-unified">作品 (42)</span></div>
+        <div class="sh-row"><span class="sh-unified">刮削后端</span></div>
+      </div>
+      <div class="note">统一为 <code>--fs-md 700 + 3px 渐变竖条</code>（绿→金，与主题同源）；页面级大标题（抽屉 h2、演员名）不受影响。</div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════ 批次 6 ═══════════ -->
+<div class="batch"><h1>批次 6｜刮削页 + 设置页表单</h1><p>分段控件两种体系并存（直角 seg-btn vs 胶囊 st-tabs）、输入框无 hover 反馈、控件高度三种 padding。</p></div>
+
+<div class="sec">
+  <h2>6-1｜分段控件两种体系并存</h2>
+  <p class="desc">刮削后端切换用 <code>.seg-btn</code>（直角拼接、选中实底绿）、设置页分页用 <code>.st-tabs</code>（胶囊、选中无底色）——同一个应用里"从几个选项里选一个"长两种样子。</p>
+  <div class="duo">
+    <div class="pane">
+      <h3><span class="tag bad">现状</span> seg-btn 直角拼接</h3>
+      <div class="seg-old"><button class="sel">sidecar</button><button>Amane</button></div>
+      <div style="height:10px"></div>
+      <div class="seg-old"><button>封面</button><button class="sel">刮削</button><button>网络</button></div>
+      <div class="hintline">设置页 st-tabs 又是另一种（胶囊无底色选中）</div>
+    </div>
+    <div class="pane">
+      <h3><span class="tag good">修复后</span> 全站统一胶囊分段</h3>
+      <div class="seg-new"><button class="sel">sidecar</button><button>Amane</button></div>
+      <div style="height:10px"></div>
+      <div class="seg-new"><button>封面</button><button class="sel">刮削</button><button>网络</button></div>
+      <div class="note">surface 底槽 + 3px 内衬 + 选中项渐变胶囊（与侧栏 on 态、chips on 态同一渐变语言）；seg-btn 与 st-tabs 收敛为同一组件类。</div>
+    </div>
+  </div>
+</div>
+
+<div class="sec">
+  <h2>6-2｜输入框只有 focus 反馈，无 hover；控件高度三种规格</h2>
+  <p class="desc">输入框静置和悬停长得一模一样（无 hover 边框反馈）；<code>.field input</code> padding 9px、<code>.st-num</code> 8px、搜索框 8px——三种控件高度差 2px，表单排在一起参差。</p>
+  <div class="duo">
+    <div class="pane">
+      <h3><span class="tag bad">现状</span> 悬停无反应</h3>
+      <div class="fld2"><label class="flabel">标题</label><input class="fin" value="盛夏的果实"></div>
+      <div class="fld2"><label class="flabel">番号</label><input class="fin" style="padding:8px 11px" value="ABC-123"></div>
+    </div>
+    <div class="pane">
+      <h3><span class="tag good">修复后</span> hover 边框加深 + 统一 36px 高</h3>
+      <div class="fld2"><label class="flabel">标题</label><input class="fin hoverable" value="盛夏的果实"></div>
+      <div class="fld2"><label class="flabel">番号</label><input class="fin hoverable" value="ABC-123"></div>
+      <div class="note">新增 <code>--input-h: 36px</code> token，全站文本控件统一高度；hover 时边框加深至 faint + 底色微调，focus 环不变。把鼠标悬到输入框上对比。</div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════ 批次 7 ═══════════ -->
+<div class="batch"><h1>批次 7｜微交互与细节（toast · 翻页器 · 动效偏好）</h1><p>toast 无语义色（成功/报错长得一样）、翻页器四个散按钮、动画无 prefers-reduced-motion 降级。</p></div>
+
+<div class="sec">
+  <h2>7-1｜toast 无语义区分（报错和成功长得一模一样）</h2>
+  <p class="desc">现在所有 toast 都是白底 + 灰边，<b>「删除成功」和「刮削失败」视觉上无差别</b>，只能靠读文字判断严重程度；带「恢复」按钮的删除 toast 也不够醒目。</p>
+  <div class="duo">
+    <div class="pane">
+      <h3><span class="tag bad">现状</span> 单一样式 <button class="rbtn" onclick="replayT(this,'old')">▶ 重放</button></h3>
+      <div class="tstage">
+        <div class="tst" id="t-old"><span>刮削失败：ABC-123 未找到</span><button>恢复</button></div>
+      </div>
+    </div>
+    <div class="pane">
+      <h3><span class="tag good">修复后</span> 语义色左条 + 状态点 <button class="rbtn" onclick="replayT(this,'new')">▶ 重放三连</button></h3>
+      <div class="tstage">
+        <div class="tst t-ok hide" id="t-new1"><i class="tdot"></i><span>已保存 3 处修改</span></div>
+        <div class="tst t-warn hide" id="t-new2"><i class="tdot"></i><span>javdb 触发限流，冷却 10 分钟</span></div>
+        <div class="tst t-err hide" id="t-new3"><i class="tdot"></i><span>已删除 2 部</span><button>恢复</button></div>
+      </div>
+      <div class="note">成功绿 / 警告金 / 错误红 / 可恢复错误红 + 「恢复」按钮，3px 语义左条 + 8px 状态点；进出场动画沿用现有 slide-up。</div>
+    </div>
+  </div>
+</div>
+
+<div class="sec">
+  <h2>7-2｜翻页器四个散按钮 + 动画无降级开关</h2>
+  <p class="desc">首页/上一页/下一页/末页是四个独立 ghost 按钮平铺；另外全部动画（card-in stagger、shimmer、抽屉/弹窗入场）<b>没有 prefers-reduced-motion 降级</b>——系统开了"减少动态效果"也照跑。</p>
+  <div class="duo">
+    <div class="pane">
+      <h3><span class="tag bad">现状</span> 四个散按钮</h3>
+      <div class="pgr"><button class="gb">首页</button><button class="gb">上一页</button><button class="gb">下一页</button><button class="gb">末页</button><span class="pinfo">2 / 58 页</span></div>
+    </div>
+    <div class="pane">
+      <h3><span class="tag good">修复后</span> 一体化胶囊组 + 页码态</h3>
+      <div class="pgr"><div class="pgr-new"><button class="gb">首页</button><button class="gb">上一页</button><button class="gb cur">2 / 58</button><button class="gb">下一页</button><button class="gb">末页</button></div></div>
+      <div class="note">页码信息收进按钮组中央（panel 底凸起态），与 6-1 的分段胶囊同一语言；另加全局 <code>@media (prefers-reduced-motion: reduce)</code>：关闭 card-in stagger、shimmer、入场缩放，仅保留透明度过渡——低配机器与晕动症用户受益，对万级片库翻页流畅度也有正贡献。</div>
+    </div>
+  </div>
+</div>
+
+<script>
+function replayT(btn, kind) {
+  if (kind === 'old') {
+    var t = document.getElementById('t-old');
+    t.classList.add('hide');
+    setTimeout(function(){ t.classList.remove('hide'); }, 260);
+    return;
+  }
+  var ids = ['t-new1','t-new2','t-new3'];
+  ids.forEach(function(id){ document.getElementById(id).classList.add('hide'); });
+  ids.forEach(function(id, i){
+    setTimeout(function(){
+      var el = document.getElementById(id);
+      el.classList.remove('hide');
+      setTimeout(function(){ el.classList.add('hide'); }, 1500);
+    }, i * 700);
+  });
+}
+</script>
+</body>
+</html>

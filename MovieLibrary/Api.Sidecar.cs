@@ -47,9 +47,47 @@ public static partial class Api
         NormalizeContentType(contentType) is { Length: > 0 } c ? c : NormalizeContentType(db.GetSetting("scrape_content_type", ""));
 
     // /v1/metadata 请求 URL：类型只在合法时拼入，避免 sidecar 吃非法值记 warning
-    internal static string BuildMetadataUrl(string sidecarBase, string code, string? contentType) =>
+    internal static string BuildMetadataUrl(string sidecarBase, string code, string? contentType, string? fieldPriority = null) =>
         $"{sidecarBase}/v1/metadata?code={Uri.EscapeDataString(code)}" +
-        (NormalizeContentType(contentType) is { Length: > 0 } ct ? "&content_type=" + ct : "");
+        (NormalizeContentType(contentType) is { Length: > 0 } ct ? "&content_type=" + ct : "") +
+        (NormFieldPriorityJson(fieldPriority) is { Length: > 0 } fp ? "&field_priority=" + Uri.EscapeDataString(fp) : "");
+
+    internal const string FieldPriorityKey = "field_priority";
+
+    // 字段级源优先级 JSON 规范化：{"release":["dmm","official"],...} → 紧凑 JSON。
+    // 空/{} → ""（不拼参数，走 sidecar 默认 FIELD_PREFER）；非法 → null（调用方拒绝保存）。
+    // 站点/字段名只做形状与小写收敛，不校验是否存在——sidecar 对未知名自行忽略，路由变更不用跟着改白名单。
+    internal static string? NormFieldPriorityJson(string? raw)
+    {
+        var s = (raw ?? "").Trim();
+        if (s.Length == 0) return "";
+        if (s.Length > 4096) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(s);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
+            var outObj = new Dictionary<string, string[]>();
+            foreach (var p in doc.RootElement.EnumerateObject())
+            {
+                var field = p.Name.Trim().ToLowerInvariant();
+                if (field.Length is 0 or > 32 || p.Value.ValueKind != JsonValueKind.Array) return null;
+                var sites = new List<string>();
+                foreach (var e in p.Value.EnumerateArray())
+                {
+                    if (e.ValueKind != JsonValueKind.String) return null;
+                    var site = (e.GetString() ?? "").Trim().ToLowerInvariant();
+                    if (site.Length is 0 or > 32) return null;
+                    if (!sites.Contains(site)) sites.Add(site);
+                }
+                if (sites.Count is 0 or > 12) return null;
+                outObj[field] = [.. sites];
+            }
+            if (outObj.Count == 0) return "";
+            if (outObj.Count > 20) return null;
+            return JsonSerializer.Serialize(outObj);
+        }
+        catch { return null; }
+    }
 
     // 健康结果缓存 10s，避免队列 worker 每单都探测
     private static DateTime _sidecarCheckedAt = DateTime.MinValue;
@@ -172,7 +210,7 @@ public static partial class Api
         cts.CancelAfter(TimeSpan.FromSeconds(ScrapeRequestTimeoutSec));
         try
         {
-            using var resp = await SidecarHttp.GetAsync(BuildMetadataUrl(baseU, q, contentType), cts.Token);
+            using var resp = await SidecarHttp.GetAsync(BuildMetadataUrl(baseU, q, contentType, db.GetSetting(FieldPriorityKey, "")), cts.Token);
             if (!resp.IsSuccessStatusCode) return new ScrapeLookupResult(false, $"sidecar 返回 {(int)resp.StatusCode}") { ErrorKind = "network" };
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(cts.Token));
             root = doc.RootElement.Clone();

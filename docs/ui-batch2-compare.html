@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>批次2 卡片与列表精修 — 现状 vs 修复后</title>
+<style>
+:root {
+  --bg:#f4f1e7; --panel:#fffdf6; --surface:#efeade; --surface2:#e4ddca;
+  --border:#d9d0b8; --border-soft:#e7e0cd; --text:#26302a; --muted:#5c6357; --faint:#858a78;
+  --accent:#2f6b4f; --accent-deep:#245240; --accent-ink:#f6f3e4; --amber-hi:#418a66;
+  --star:#b98a2a; --danger:#b04a3a;
+  --r-sm:6px; --r-md:8px; --r-lg:10px; --r-xl:12px; --r-pill:999px;
+}
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif; background:#e9eaee; color:#222; font-size:14px; padding-bottom:60px; }
+.sec { margin:26px; background:var(--bg); border-radius:14px; box-shadow:0 10px 30px rgba(0,0,0,.12); overflow:hidden; }
+.sec > h2 { padding:16px 22px 4px; font-size:17px; color:var(--accent-deep); }
+.sec > p.desc { padding:4px 22px 14px; font-size:13px; color:#555; line-height:1.7; }
+.sec > p.desc b { color:var(--danger); }
+.duo { display:flex; gap:0; border-top:1px solid var(--border-soft); }
+.pane { flex:1; min-width:0; padding:16px; }
+.pane + .pane { border-left:1px solid var(--border-soft); }
+.pane h3 { font-size:13px; margin-bottom:10px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.pane h3 .tag { font-size:11px; padding:2px 9px; border-radius:99px; font-weight:700; }
+.tag.bad { background:rgba(176,74,58,.12); color:var(--danger); }
+.tag.good { background:rgba(47,107,79,.12); color:var(--accent); }
+.note { margin-top:10px; font-size:12px; color:#666; line-height:1.7; }
+.note code { background:var(--surface2); padding:1px 6px; border-radius:5px; font-size:11.5px; }
+.rbtn { margin-left:auto; font-size:11.5px; padding:4px 12px; border-radius:99px; border:1px solid var(--border); background:var(--panel); color:var(--accent-deep); cursor:pointer; font-weight:600; }
+.rbtn:hover { border-color:var(--accent); }
+
+/* ── 通用迷你卡片 ─────────────── */
+.mgrid { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; min-height:300px; align-content:start; }
+.mcard { background:var(--panel); border:1px solid var(--border-soft); border-radius:var(--r-xl); overflow:hidden; display:flex; flex-direction:column; }
+.mpost { position:relative; aspect-ratio:368/536; background:linear-gradient(150deg,hsl(140,30%,34%),hsl(180,35%,22%)); overflow:hidden; }
+.mcard:nth-child(2) .mpost { background:linear-gradient(150deg,hsl(20,35%,36%),hsl(50,40%,24%)); }
+.mcard:nth-child(3) .mpost { background:linear-gradient(150deg,hsl(220,32%,36%),hsl(260,35%,24%)); }
+.mpost img { width:100%; height:100%; object-fit:cover; display:block; }
+.minfo { padding:9px 11px 11px; flex:1; display:flex; flex-direction:column; }
+.mcode { display:inline-block; margin-bottom:4px; padding:1px 6px; border-radius:var(--r-sm); background:#f3e7c9; color:#8a6d1f; font-size:11px; font-weight:700; width:fit-content; }
+.mtitle { font-size:12.5px; font-weight:600; color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.mmeta { font-size:10.5px; color:var(--muted); margin:3px 0; white-space:nowrap; overflow:hidden; }
+.mtags { margin-top:auto; padding-top:6px; display:flex; gap:4px; flex-wrap:wrap; min-height:36px; align-content:flex-start; }
+.mt { font-size:9.5px; background:var(--surface2); color:var(--muted); border-radius:var(--r-sm); padding:1px 6px; }
+
+/* ── 问题1：骨架屏 ─────────────── */
+.blank { display:flex; align-items:center; justify-content:center; min-height:300px; color:var(--faint); font-size:12px; border:1px dashed var(--border); border-radius:var(--r-lg); background:rgba(255,253,246,.5); }
+.sk .mpost { background:var(--surface); }
+.skbar { background:var(--surface2); border-radius:var(--r-sm); position:relative; overflow:hidden; }
+.skbar::after { content:""; position:absolute; inset:0; transform:translateX(-100%);
+  background:linear-gradient(90deg, transparent, rgba(255,253,246,.75), transparent); animation:shimmer 1.3s infinite; }
+@keyframes shimmer { 100% { transform:translateX(100%); } }
+.sk .mpost::after { content:""; position:absolute; inset:0; transform:translateX(-100%);
+  background:linear-gradient(90deg, transparent, rgba(255,253,246,.5), transparent); animation:shimmer 1.3s infinite; }
+.skcode { width:56px; height:14px; margin-bottom:5px; }
+.sktitle { width:88%; height:12px; margin-bottom:5px; }
+.skmeta { width:52%; height:10px; }
+.sktag { width:34px; height:12px; }
+.stage { position:relative; }
+.stage .loaded { animation:fadein .35s ease; }
+@keyframes fadein { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:none; } }
+.stage.busy .loaded { display:none; }
+.stage:not(.busy) .loading { display:none; }
+
+/* ── 问题2：hover / 按压 ─────────────── */
+.hcard { transition:transform .16s ease, box-shadow .16s ease, border-color .16s; cursor:pointer; }
+.hcard:hover { transform:translateY(-4px); box-shadow:0 12px 32px rgba(60,50,25,.16); border-color:rgba(47,107,79,.35); }
+.hcard .mpost img, .hcard .mpost .ph { transition:transform .3s ease; }
+.hcard:hover .mpost img, .hcard:hover .mpost .ph { transform:scale(1.04); }
+.hcard.new { transition:transform .22s cubic-bezier(.2,.9,.3,1.05), box-shadow .22s ease, border-color .22s; }
+.hcard.new:hover { transform:translateY(-5px); box-shadow:0 16px 34px rgba(36,50,40,.22), 0 2px 8px rgba(36,50,40,.1); }
+.hcard.new:active { transform:translateY(-1px) scale(.985); transition-duration:.08s; }
+.hcard .mpost::after { content:""; position:absolute; inset:0; opacity:0; transition:opacity .25s; }
+.hcard.new .mpost::after { opacity:1; background:linear-gradient(to top, rgba(10,12,18,.30) 0%, rgba(10,12,18,.10) 22%, transparent 46%); }
+.hintline { font-size:11.5px; color:var(--muted); margin-top:8px; }
+
+/* ── 问题3：封面徽章 ─────────────── */
+.bpost { position:relative; aspect-ratio:368/300; border-radius:var(--r-lg); overflow:hidden;
+  background:linear-gradient(160deg,#e8d9a8,#c9d4b0 45%,#a8c0b8); }
+.bpost.sun { background:radial-gradient(120px 90px at 70% 20%, #f6ecc8, transparent 70%), linear-gradient(160deg,#e8d9a8,#c9d4b0 45%,#a8c0b8); }
+.b-rate { position:absolute; left:8px; bottom:8px; backdrop-filter:blur(4px); font-weight:700; }
+.b-date { position:absolute; right:8px; bottom:8px; backdrop-filter:blur(4px); font-weight:700; color:#e8eaf0; }
+.old .b-rate { background:rgba(10,12,18,.78); border:1px solid rgba(65,138,102,.55); color:var(--amber-hi); font-size:12.5px; padding:2px 8px; border-radius:7px; }
+.old .b-date { background:rgba(10,12,18,.78); border:1px solid rgba(255,255,255,.16); font-size:11.5px; padding:2px 8px; border-radius:7px; }
+.new .bpost::after { content:""; position:absolute; inset:0; background:linear-gradient(to top, rgba(10,12,18,.32) 0%, rgba(10,12,18,.10) 26%, transparent 52%); }
+.new .b-rate, .new .b-date { font-size:11.5px; padding:2px 9px; border-radius:var(--r-sm); height:21px; display:flex; align-items:center; font-variant-numeric:tabular-nums; }
+.new .b-rate { background:rgba(10,12,18,.58); border:1px solid rgba(217,196,138,.5); color:#e3c878; }
+.new .b-date { background:rgba(10,12,18,.52); border:1px solid rgba(255,255,255,.14); }
+.ruler2 { display:flex; gap:14px; margin-top:8px; font-size:11px; color:var(--danger); font-weight:600; }
+.ruler2.g { color:var(--accent); }
+</style>
+</head>
+<body>
+
+<div class="sec">
+  <h2>问题 1｜首屏加载完全空白（无骨架屏，数据到达后内容突跳）</h2>
+  <p class="desc">网格是 <code style="background:#e4ddca;padding:1px 6px;border-radius:5px">v-if="movies.length"</code>——loading 期间 movies 为空时整块区域<b>什么都不渲染</b>，只剩顶栏和筛选栏；首启、切 section、清空筛选重拉时都会白一下再突跳出一整页卡片。<b>点右侧按钮重放加载过程</b>：</p>
+  <div class="duo">
+    <div class="pane">
+      <h3><span class="tag bad">现状</span> loading = 空白 <button class="rbtn" onclick="replay('stageA')">▶ 重放加载</button></h3>
+      <div class="stage busy" id="stageA">
+        <div class="loading"><div class="blank">（loading 中：什么都没有）</div></div>
+        <div class="loaded mgrid">
+          <div class="mcard"><div class="mpost"></div><div class="minfo"><span class="mcode">ABC-123</span><div class="mtitle">盛夏的果实 完整高清版</div><div class="mmeta">2024 · 三上悠亜</div><div class="mtags"><span class="mt">单体</span><span class="mt">高清</span></div></div></div>
+          <div class="mcard"><div class="mpost"></div><div class="minfo"><span class="mcode">DEF-456</span><div class="mtitle">せフレの品格 特別編</div><div class="mmeta">2023 · 明日花キララ</div><div class="mtags"><span class="mt">剧情</span><span class="mt">OL</span><span class="mt">独占</span></div></div></div>
+          <div class="mcard"><div class="mpost"></div><div class="minfo"><span class="mcode">GHI-789</span><div class="mtitle">人妻の秘密</div><div class="mmeta">2022 · 桃乃木かな</div><div class="mtags"><span class="mt">人妻</span></div></div></div>
+        </div>
+      </div>
+    </div>
+    <div class="pane">
+      <h3><span class="tag good">修复后</span> loading = 骨架卡占位 <button class="rbtn" onclick="replay('stageB')">▶ 重放加载</button></h3>
+      <div class="stage busy" id="stageB">
+        <div class="loading mgrid sk">
+          <div class="mcard"><div class="mpost"></div><div class="minfo"><div class="skbar skcode"></div><div class="skbar sktitle"></div><div class="skbar skmeta"></div><div class="mtags"><div class="skbar sktag"></div><div class="skbar sktag"></div></div></div></div>
+          <div class="mcard"><div class="mpost"></div><div class="minfo"><div class="skbar skcode"></div><div class="skbar sktitle" style="width:70%"></div><div class="skbar skmeta" style="width:44%"></div><div class="mtags"><div class="skbar sktag"></div></div></div></div>
+          <div class="mcard"><div class="mpost"></div><div class="minfo"><div class="skbar skcode"></div><div class="skbar sktitle" style="width:80%"></div><div class="skbar skmeta"></div><div class="mtags"><div class="skbar sktag"></div><div class="skbar sktag"></div><div class="skbar sktag"></div></div></div></div>
+          <div class="mcard"><div class="mpost"></div><div class="minfo"><div class="skbar skcode"></div><div class="skbar sktitle"></div><div class="skbar skmeta" style="width:50%"></div><div class="mtags"><div class="skbar sktag"></div></div></div></div>
+          <div class="mcard"><div class="mpost"></div><div class="minfo"><div class="skbar skcode"></div><div class="skbar sktitle" style="width:64%"></div><div class="skbar skmeta"></div><div class="mtags"><div class="skbar sktag"></div><div class="skbar sktag"></div></div></div></div>
+          <div class="mcard"><div class="mpost"></div><div class="minfo"><div class="skbar skcode"></div><div class="skbar sktitle" style="width:76%"></div><div class="skbar skmeta" style="width:40%"></div><div class="mtags"><div class="skbar sktag"></div></div></div></div>
+        </div>
+        <div class="loaded mgrid">
+          <div class="mcard"><div class="mpost"></div><div class="minfo"><span class="mcode">ABC-123</span><div class="mtitle">盛夏的果实 完整高清版</div><div class="mmeta">2024 · 三上悠亜</div><div class="mtags"><span class="mt">单体</span><span class="mt">高清</span></div></div></div>
+          <div class="mcard"><div class="mpost"></div><div class="minfo"><span class="mcode">DEF-456</span><div class="mtitle">せフレの品格 特別編</div><div class="mmeta">2023 · 明日花キララ</div><div class="mtags"><span class="mt">剧情</span><span class="mt">OL</span><span class="mt">独占</span></div></div></div>
+          <div class="mcard"><div class="mpost"></div><div class="minfo"><span class="mcode">GHI-789</span><div class="mtitle">人妻の秘密</div><div class="mmeta">2022 · 桃乃木かな</div><div class="mtags"><span class="mt">人妻</span></div></div></div>
+        </div>
+      </div>
+      <div class="note">修复方式：<code>.grid</code> 加 <code>v-else-if="loading"</code> 骨架分支，渲染 pageSize 个 <code>.sk-card</code>（封面比例同为 368/536 + 番号/标题/演员/标签条），shimmer 扫光 1.3s 循环；数据到达直接替换，无布局跳动。翻页时旧列表保留不闪骨架（只有 movies 为空的 loading 才出）。</div>
+    </div>
+  </div>
+</div>
+
+<div class="sec">
+  <h2>问题 2｜卡片微交互：曲线生硬、无按压反馈、徽章悬在图上很「飘」</h2>
+  <p class="desc">现在 hover 是 <b>0.16s ease 直线抬起 + 图片放大</b>，但<b>按住没有任何按压反馈</b>（.btn 有 scale(.97)，卡片没有）；封面底部没有渐变，评分/日期徽章像贴片浮在图上。<b>把鼠标悬停在下面两张卡上，再按住左键感受差异</b>：</p>
+  <div class="duo">
+    <div class="pane">
+      <h3><span class="tag bad">现状</span> ease .16s，无 :active</h3>
+      <div class="mgrid" style="grid-template-columns:1fr;max-width:220px">
+        <div class="mcard hcard"><div class="mpost"></div><div class="minfo"><span class="mcode">ABC-123</span><div class="mtitle">盛夏的果实</div><div class="mmeta">2024 · 三上悠亜</div><div class="mtags"><span class="mt">单体</span><span class="mt">高清</span></div></div></div>
+      </div>
+      <div class="hintline">悬停：抬起 4px；按住：无变化</div>
+    </div>
+    <div class="pane">
+      <h3><span class="tag good">修复后</span> 弹性曲线 + :active 按压 + 封面底部常驻渐变</h3>
+      <div class="mgrid" style="grid-template-columns:1fr;max-width:220px">
+        <div class="mcard hcard new"><div class="mpost"></div><div class="minfo"><span class="mcode">ABC-123</span><div class="mtitle">盛夏的果实</div><div class="mmeta">2024 · 三上悠亜</div><div class="mtags"><span class="mt">单体</span><span class="mt">高清</span></div></div></div>
+      </div>
+      <div class="hintline">悬停：抬起 5px 带回弹 overshoot；按住：下沉压缩 .985（80ms）；封面底部渐变让徽章「长」在图上</div>
+      <div class="note">修复方式：hover 过渡改 <code>cubic-bezier(.2,.9,.3,1.05)</code>（末段轻微回弹）+ 双层阴影（远投影+近接触影）；补 <code>.card:active { transform: translateY(-1px) scale(.985) }</code>；<code>.poster::after</code> 常驻底部渐变 <code>rgba(10,12,18,.30)→transparent 46%</code>——纯 CSS，零 JS。列表视图 <code>.table tbody tr:hover</code> 同步加左侧 2px accent 竖条标识当前行。</div>
+    </div>
+  </div>
+</div>
+
+<div class="sec">
+  <h2>问题 3｜封面徽章规格不一（评分 12.5px 金边 vs 日期 11.5px 白边，高度不齐）</h2>
+  <p class="desc">同一张封面左下角评分、右下角日期：字号差 1px、边框颜色体系不同、内边距一致但<b>渲染高度不同导致底缘基线不齐</b>；浅色封面上深底徽章对比过强显得笨重。下面用同一张浅色封面直接对比：</p>
+  <div class="duo">
+    <div class="pane">
+      <h3><span class="tag bad">现状</span> 两套规格</h3>
+      <div class="old">
+        <div class="bpost sun"><span class="b-rate">8.7</span><span class="b-date">2024-07-19</span></div>
+        <div class="ruler2"><span>评分徽章高 ~22px</span><span>日期徽章高 ~20px → 底缘差 2px</span></div>
+      </div>
+    </div>
+    <div class="pane">
+      <h3><span class="tag good">修复后</span> 统一 21px 高、tabular-nums、底缘对齐</h3>
+      <div class="new">
+        <div class="bpost sun"><span class="b-rate">8.7</span><span class="b-date">2024-07-19</span></div>
+        <div class="ruler2 g"><span>两徽章同高同圆角同字号，数字等宽对齐</span></div>
+      </div>
+      <div class="note">修复方式：rate/date 统一 <code>font-size: var(--fs-tiny); height: 21px; border-radius: var(--r-sm); font-variant-numeric: tabular-nums</code>；底色借问题 2 的常驻渐变减轻（.78→.52/.58 透明度）；评分保留金色边框身份（改香槟金 <code>#e3c878</code> 字色，浅色封面上比 --amber-hi 绿金更醒目）。GIF 角标、删除按钮、勾选框同规格收敛。</div>
+    </div>
+  </div>
+</div>
+
+<script>
+function replay(id) {
+  var el = document.getElementById(id);
+  el.classList.remove('busy');
+  void el.offsetWidth;
+  el.classList.add('busy');
+  clearTimeout(el._t);
+  el._t = setTimeout(function(){ el.classList.remove('busy'); }, 1400);
+}
+setTimeout(function(){ ['stageA','stageB'].forEach(function(id){ var el=document.getElementById(id); el.classList.remove('busy'); }); }, 900);
+</script>
+</body>
+</html>

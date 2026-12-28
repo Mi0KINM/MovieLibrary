@@ -1,0 +1,658 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MovieLibrary · UI 美化对比稿</title>
+<!--
+  自包含单文件，无外部依赖。
+  封面图走 dev 实例 http://127.0.0.1:8931 —— 先跑起 publish-dev/MovieLibrary.exe 再打开本文件，
+  就能看到真实封面；实例没跑则自动退化成渐变占位块，不影响布局与配色判断。
+  配套方案：./ui-beautify-plan.md
+-->
+<style>
+/* ═══════════════════════════════════════════════
+   0. 页面骨架（不属于被对比的产品 UI）
+   ═══════════════════════════════════════════════ */
+*{margin:0;padding:0;box-sizing:border-box}
+html{scrollbar-color:#c9cdd6 #f4f5f8}
+body{
+  font-family:"Segoe UI Variable Text","Segoe UI","Yu Gothic UI","Noto Sans JP","Microsoft YaHei",sans-serif;
+  background:#e9ebef;color:#1f232b;font-size:14px;line-height:1.6;padding:0 0 80px;
+}
+.doc{max-width:1560px;margin:0 auto;padding:34px 26px}
+.doc-h1{font-size:27px;font-weight:700;letter-spacing:.4px;margin-bottom:6px}
+.doc-sub{font-size:13.5px;color:#5a6170;margin-bottom:8px}
+.doc-note{font-size:12.5px;color:#767d8e;background:#fff;border:1px solid #dfe2e8;border-left:3px solid #b97a2a;border-radius:8px;padding:9px 14px;margin-bottom:30px}
+h2.sec{font-size:18px;font-weight:700;margin:44px 0 6px;padding-bottom:9px;border-bottom:2px solid #d8dce3;display:flex;align-items:baseline;gap:11px}
+h2.sec small{font-size:12.5px;font-weight:500;color:#767d8e}
+p.secdesc{font-size:13px;color:#5a6170;margin:0 0 18px;max-width:1000px}
+.row{display:flex;gap:20px;align-items:flex-start;flex-wrap:wrap}
+.col{flex:1 1 400px;min-width:340px}
+.plabel{display:flex;align-items:center;gap:8px;margin-bottom:9px}
+.plabel b{font-size:13.5px;font-weight:700}
+.plabel .tagx{font-size:10.5px;font-weight:700;padding:2px 8px;border-radius:999px;letter-spacing:.3px}
+.tagx.now{background:#e4e7ec;color:#5a6170}
+.tagx.good{background:#e5f4ec;color:#1a7f37}
+.tagx.dark{background:#2b303a;color:#e8b04a}
+.plabel span.m{font-size:11.5px;color:#767d8e;margin-left:auto;font-variant-numeric:tabular-nums}
+
+/* ═══════════════════════════════════════════════
+   1. 三套主题变量
+   ═══════════════════════════════════════════════ */
+
+/* ── A. 当前（从 style.css 原样抄录）──────────── */
+.p-now{
+  --bg:#f2f3f6; --bg-glow:rgba(185,122,42,.07);
+  --panel:#fff; --surface:#f4f5f8; --surface2:#e9ebf0;
+  --border:#dcdfe6; --border-soft:#e6e8ee;
+  --text:#23262e; --muted:#565d6b; --faint:#6c7385;
+  --accent:#b97a2a; --accent-deep:#8a5a1c; --accent-ink:#201605; --amber-hi:#d99a2b;
+  --danger:#bb3a3a; --success:#2e9e6b; --star:#b97a2a; --star-empty:#8b93a7;
+  --shadow:0 12px 32px rgba(35,40,60,.16);
+  --font:"Segoe UI","Microsoft YaHei",sans-serif;
+  --topbar-h:63px; --filter-top:55px;      /* ← 实测错位 8px */
+  --card-sh:none;                            /* ← 静止无阴影 */
+  --grid-cols:4; --grid-gap:14px; --card-w:0;
+  --grad:linear-gradient(135deg,var(--amber-hi),var(--accent));
+}
+/* ── B. 提案 · 浅色 ──────────────────────────── */
+.p-new-light{
+  --bg:#f4f5f8; --bg-glow:rgba(185,122,42,.06);
+  --panel:#fff; --surface:#f5f6f9; --surface2:#eaecf1;
+  --border:#dfe2e8; --border-soft:#eaecef;
+  --text:#1f232b; --muted:#5a6170; --faint:#767d8e;
+  --accent:#b97a2a; --accent-deep:#8a5a1c; --accent-ink:#201605; --amber-hi:#d99a2b;
+  --danger:#bb3a3a; --success:#2e9e6b; --star:#b97a2a; --star-empty:#98a0b1;
+  --sh-1:0 1px 2px rgba(16,24,40,.05); --sh-2:0 4px 12px rgba(16,24,40,.08);
+  --shadow:0 12px 32px rgba(16,24,40,.16);
+  --font:"Segoe UI Variable Text","Segoe UI","Yu Gothic UI","Noto Sans JP","Microsoft YaHei",sans-serif;
+  --topbar-h:56px; --filter-top:56px;      /* ← 对齐 */
+  --card-sh:var(--sh-1);                   /* ← 静止有微阴影 */
+  --grid-cols:4; --grid-gap:14px;
+  --grad:var(--accent);                    /* ← 渐变只留给主 CTA */
+  --on-bg:color-mix(in srgb,var(--accent) 13%,transparent);
+  --on-ink:var(--accent-deep);
+}
+/* ── C. 提案 · 暗色 ──────────────────────────── */
+.p-new-dark{
+  --bg:#14161b; --bg-glow:rgba(217,154,43,.07);
+  --panel:#1b1e25; --surface:#22262e; --surface2:#2b303a;
+  --border:#333944; --border-soft:rgba(255,255,255,.07);
+  --text:#e7e9ee; --muted:#a8afbd; --faint:#838b9b;
+  --accent:#d99a2b; --accent-deep:#e8b04a; --accent-ink:#1c1405; --amber-hi:#e8b04a;
+  --danger:#e5685f; --success:#4fb37f; --star:#e8b04a; --star-empty:#4d5563;
+  --sh-1:0 1px 2px rgba(0,0,0,.4); --sh-2:0 4px 12px rgba(0,0,0,.45);
+  --shadow:0 14px 36px rgba(0,0,0,.55);
+  --font:"Segoe UI Variable Text","Segoe UI","Yu Gothic UI","Noto Sans JP","Microsoft YaHei",sans-serif;
+  --topbar-h:56px; --filter-top:56px;
+  --card-sh:var(--sh-1),inset 0 0 0 1px rgba(255,255,255,.035);
+  --grid-cols:4; --grid-gap:14px;
+  --grad:var(--accent);
+  --on-bg:color-mix(in srgb,var(--accent) 20%,transparent);
+  --on-ink:var(--accent-deep);
+  /* 语义色暗色版：不能只反转背景 */
+  --code-bg:#3a3220; --code-ink:#e3c377;
+  --series-bg:#3a2431; --series-ink:#eda4cd; --series-bd:#6b3a55;
+}
+/* 浅色两套的语义色 */
+.p-now,.p-new-light{
+  --code-bg:#f3e7c9; --code-ink:#8a6d1f;
+  --series-bg:#fbeaf3; --series-ink:#91215f; --series-bd:#e0a0c4;
+}
+
+/* ═══════════════════════════════════════════════
+   2. 产品 UI 组件（三个面板共用，全部读变量）
+   ═══════════════════════════════════════════════ */
+.panel{
+  font-family:var(--font); background:var(--bg); color:var(--text);
+  border:1px solid #c6cad2;border-radius:12px;overflow:hidden;
+  box-shadow:0 2px 10px rgba(16,24,40,.09);
+}
+.panel.dark-shell{border-color:#0c0e12}
+
+/* 顶栏 */
+.mtop{
+  height:var(--topbar-h);display:flex;align-items:center;gap:14px;padding:0 18px;
+  background:color-mix(in srgb,var(--panel) 90%,transparent);
+  border-bottom:1px solid var(--border-soft);position:relative;z-index:3;
+}
+.p-now .mtop{background:color-mix(in srgb,var(--panel) 88%,transparent)}
+.mbrand{display:flex;align-items:center;gap:8px;font-size:15.5px;font-weight:700;letter-spacing:1.4px}
+.mbrand i{width:21px;height:21px;border-radius:6px;background:var(--grad);display:block;flex:none}
+.mstats{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+.mstats b{color:var(--accent-deep);font-weight:600}
+.mstats .dot{width:3px;height:3px;border-radius:50%;background:var(--faint)}
+/* 提案：可点指标块 */
+.mstat-cells{display:flex;gap:6px;margin-left:auto}
+.mcell{padding:3px 11px;border:1px solid var(--border-soft);border-radius:8px;background:var(--surface);text-align:center;cursor:pointer;transition:border-color .15s}
+.mcell:hover{border-color:var(--accent)}
+.mcell b{display:block;font-size:14px;font-weight:700;line-height:1.25;color:var(--text);font-variant-numeric:tabular-nums}
+.mcell.warn b{color:var(--danger)}
+.mcell span{font-size:10px;color:var(--faint);letter-spacing:.2px}
+.msearch{margin-left:auto;position:relative;width:190px}
+.p-new-light .msearch,.p-new-dark .msearch{margin-left:0}
+.msearch input{
+  width:100%;padding:7px 11px 7px 30px;background:var(--surface);
+  border:1px solid var(--border);border-radius:8px;color:var(--text);font-size:12.5px;
+  font-family:inherit;outline:none;
+}
+.msearch input::placeholder{color:var(--faint)}
+.msearch::before{content:"⌕";position:absolute;left:10px;top:50%;transform:translateY(-52%);color:var(--faint);font-size:14px}
+.mbtn{
+  display:inline-flex;align-items:center;gap:5px;border:none;border-radius:8px;padding:7px 14px;
+  font-size:12.5px;font-weight:600;cursor:pointer;font-family:inherit;flex:none;
+  background:var(--grad);color:var(--accent-ink);
+}
+.p-new-light .mbtn,.p-new-dark .mbtn{box-shadow:0 3px 12px color-mix(in srgb,var(--accent) 32%,transparent)}
+.mbtn.ghost{background:var(--surface);color:var(--muted);border:1px solid var(--border);font-weight:500;box-shadow:none}
+
+/* 侧栏 */
+.mbody{display:flex;align-items:stretch;min-height:520px}
+.mside{
+  flex:none;width:150px;padding:12px 9px;display:flex;flex-direction:column;gap:4px;
+  background:var(--panel);border-right:1px solid var(--border-soft);
+}
+.mside.fold{width:52px;align-items:center}
+.mside.fold .sitem span{display:none}
+.mside.fold .sitem{justify-content:center;padding:9px 0}
+.sitem{
+  display:flex;align-items:center;gap:9px;padding:8px 11px;border:none;border-radius:9px;
+  background:none;color:var(--muted);font-size:12.5px;font-weight:500;text-align:left;
+  cursor:pointer;font-family:inherit;transition:background .15s,color .15s;width:100%;
+}
+.sitem i{width:15px;height:15px;border-radius:4px;background:currentColor;opacity:.5;flex:none;display:block}
+.sitem:hover{background:var(--surface);color:var(--text)}
+.p-now .sitem.on{background:linear-gradient(135deg,var(--amber-hi),var(--accent));color:var(--accent-ink);font-weight:600}
+.p-now .sitem.on i{opacity:.75}
+/* 提案：浅底 + 左侧指示条，把实心渐变留给按钮 */
+.p-new-light .sitem.on,.p-new-dark .sitem.on{
+  background:var(--on-bg);color:var(--on-ink);font-weight:600;
+  border-radius:0 9px 9px 0;position:relative;
+}
+.p-new-light .sitem.on::before,.p-new-dark .sitem.on::before{
+  content:"";position:absolute;left:-9px;top:6px;bottom:6px;width:3px;border-radius:0 3px 3px 0;background:var(--accent);
+}
+.p-new-light .sitem.on i,.p-new-dark .sitem.on i{opacity:.85}
+.sspacer{flex:1}
+
+/* 筛选栏 —— 演示 sticky 错位 */
+.mmain{flex:1;min-width:0;display:flex;flex-direction:column}
+.mfilter{
+  display:flex;align-items:center;gap:10px;padding:9px 18px;flex-wrap:wrap;
+  background:color-mix(in srgb,var(--panel) 82%,transparent);
+  border-bottom:1px solid var(--border-soft);position:relative;
+}
+.p-now .mfilter::after{
+  content:"↑ top:55px 但顶栏高 63px → 上沿 8px 被顶栏吃掉";
+  position:absolute;left:18px;top:-1px;font-size:9.5px;color:#c0564f;
+  background:rgba(255,255,255,.94);padding:0 5px;border-radius:3px;transform:translateY(-100%);
+  white-space:nowrap;pointer-events:none;
+}
+.p-new-dark .mfilter::after{background:rgba(27,30,37,.94)}
+.mchip{
+  display:inline-flex;align-items:center;gap:5px;background:var(--surface);
+  border:1px solid var(--border);border-radius:999px;padding:3px 11px;
+  font-size:11.5px;color:var(--muted);cursor:pointer;font-family:inherit;
+}
+.mchip:hover{color:var(--text);border-color:var(--faint)}
+.p-now .mchip.on{background:linear-gradient(135deg,var(--amber-hi),var(--accent));color:var(--accent-ink);border-color:transparent;font-weight:600}
+.p-new-light .mchip.on,.p-new-dark .mchip.on{background:var(--grad);color:var(--accent-ink);border-color:transparent;font-weight:600}
+.msel{background:var(--surface);border:1px solid var(--border);border-radius:8px;color:var(--text);padding:5px 8px;font-size:11.5px;font-family:inherit}
+.mfr{margin-left:auto;display:flex;gap:7px;align-items:center}
+
+/* 内容区 */
+.mcontent{padding:18px;flex:1;overflow-x:auto}   /* 真实尺寸档在窄窗口下横向滚动，不撑破页面 */
+.mgrid{display:grid;grid-template-columns:repeat(var(--grid-cols),minmax(0,1fr));gap:var(--grid-gap);align-items:start}
+.p-now .mgrid{align-items:stretch}   /* ← 现状：卡片被拉到行高，海报比例不变，差值沉淀成卡底死白 */
+/* 真实尺寸档：让高度对比不被面板宽度压缩失真（dev 实例 1320px 窗口下卡片实测宽 173px） */
+.col.wide{flex:1 1 100%;min-width:0}
+.mgrid.true-a{grid-template-columns:repeat(6,173px);justify-content:start}
+.mgrid.true-b{grid-template-columns:repeat(8,150px);justify-content:start}
+.mgrid.true-c{grid-template-columns:repeat(6,190px);justify-content:start}
+.mgrid.true-d{grid-template-columns:repeat(4,260px);justify-content:start}
+
+/* 卡片形态 A：海报 + 独立信息块 */
+.card{
+  background:var(--panel);border:1px solid var(--border-soft);border-radius:12px;overflow:hidden;
+  cursor:pointer;display:flex;flex-direction:column;
+  box-shadow:var(--card-sh);transition:transform .16s,box-shadow .16s,border-color .16s;
+}
+.card:hover{transform:translateY(-4px);box-shadow:var(--shadow);border-color:color-mix(in srgb,var(--accent) 35%,var(--border))}
+.poster{position:relative;aspect-ratio:368/536;overflow:hidden;background:var(--surface);flex:none}
+.poster img{width:100%;height:100%;object-fit:cover;display:block;transition:transform .3s}
+.card:hover .poster img{transform:scale(1.04)}
+.poster .ph{
+  position:absolute;inset:0;display:none;align-items:center;justify-content:center;
+  font-size:34px;font-weight:700;color:rgba(255,255,255,.85);letter-spacing:2px;
+  text-shadow:0 3px 14px rgba(0,0,0,.45);
+}
+.poster.noimg .ph{display:flex}
+.poster.noimg img{display:none}
+/* 占位渐变（图取不到时） */
+.g1{background:linear-gradient(150deg,#5b6472,#2f3540)}
+.g2{background:linear-gradient(150deg,#8a6a4a,#4a3826)}
+.g3{background:linear-gradient(150deg,#6a5a86,#3a3050)}
+.g4{background:linear-gradient(150deg,#4f6f7a,#28404a)}
+.g5{background:linear-gradient(150deg,#8a5a6a,#4a2a38)}
+.g6{background:linear-gradient(150deg,#6f7a4f,#3a4228)}
+.cdate,.crate{
+  position:absolute;background:rgba(10,12,18,.78);backdrop-filter:blur(4px);
+  font-size:11px;font-weight:700;padding:2px 8px;border-radius:7px;
+}
+.cdate{right:8px;bottom:8px;border:1px solid rgba(255,255,255,.16);color:#e8eaf0}
+.crate{left:8px;bottom:8px;border:1px solid color-mix(in srgb,var(--amber-hi) 55%,transparent);color:var(--amber-hi)}
+.cinfo{padding:11px 13px 13px;display:flex;flex-direction:column}
+.ccode{
+  display:inline-block;align-self:flex-start;margin-bottom:4px;padding:2px 7px;border-radius:5px;
+  background:var(--code-bg);color:var(--code-ink);font-size:11.5px;font-weight:700;letter-spacing:.3px;
+}
+.ctitle{font-size:14px;font-weight:600;margin-bottom:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.45}
+.cmeta{font-size:11.5px;color:var(--muted);margin-bottom:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stars{position:relative;display:inline-block;line-height:1;color:var(--star-empty);letter-spacing:1.5px;font-size:12.5px;white-space:nowrap}
+.stars .fill{position:absolute;left:0;top:0;overflow:hidden;white-space:nowrap;color:var(--star)}
+.ctags{margin-top:8px;display:flex;gap:4px;flex-wrap:wrap}
+.mt{font-style:normal;font-size:10.5px;background:var(--surface2);color:var(--muted);border-radius:5px;padding:2px 7px}
+.mt.series{background:var(--series-bg);color:var(--series-ink);border:1px solid var(--series-bd);font-weight:600}
+
+/* 卡片形态 B：海报底部遮罩叠字（P2-a） */
+.card.b .pshade{
+  position:absolute;left:0;right:0;bottom:0;padding:26px 9px 8px;
+  background:linear-gradient(transparent,rgba(8,9,13,.86));
+  display:flex;align-items:center;gap:6px;
+}
+.card.b .pshade .ccode{margin:0;font-size:10.5px;padding:1.5px 6px;background:rgba(255,255,255,.16);color:#fff;backdrop-filter:blur(3px);border:1px solid rgba(255,255,255,.2)}
+.card.b .pshade .sr{margin-left:auto;font-size:11px;font-weight:700;color:var(--amber-hi);text-shadow:0 1px 4px rgba(0,0,0,.6)}
+.card.b .pshade .dt{font-size:10px;color:rgba(255,255,255,.72);font-variant-numeric:tabular-nums}
+.card.b .cinfo{padding:9px 11px 10px}
+.card.b .ctitle{font-size:12.5px;margin:0;white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;line-height:1.45;min-height:36px}
+.card.b .chover{
+  position:absolute;left:0;right:0;top:0;bottom:0;padding:10px;
+  background:linear-gradient(rgba(8,9,13,.82),rgba(8,9,13,.6));
+  opacity:0;transition:opacity .18s;display:flex;flex-direction:column;justify-content:flex-end;gap:5px;
+}
+.card.b:hover .chover{opacity:1}
+.chover .hv-t{font-size:11.5px;font-weight:700;color:#fff;line-height:1.45;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.chover .hv-m{font-size:10.5px;color:rgba(255,255,255,.72)}
+.chover .hv-tags{display:flex;gap:4px;flex-wrap:wrap}
+.chover .hv-tags i{font-style:normal;font-size:9.5px;padding:1.5px 6px;border-radius:4px;background:rgba(255,255,255,.18);color:#fff}
+
+/* 骨架屏（P2-c） */
+.skel .poster{position:relative}
+.skel .poster::after{
+  content:"";position:absolute;inset:0;
+  background:linear-gradient(100deg,transparent 30%,color-mix(in srgb,var(--panel) 55%,transparent) 50%,transparent 70%);
+  background-size:220% 100%;animation:shimmer 1.3s linear infinite;
+}
+@keyframes shimmer{to{background-position:-220% 0}}
+.skel .ln{height:9px;border-radius:4px;background:var(--surface2);margin-bottom:6px;position:relative;overflow:hidden}
+.skel .ln::after{content:"";position:absolute;inset:0;background:linear-gradient(100deg,transparent 30%,color-mix(in srgb,var(--panel) 60%,transparent) 50%,transparent 70%);background-size:220% 100%;animation:shimmer 1.3s linear infinite}
+.skel .ln.w60{width:60%}.skel .ln.w40{width:40%}.skel .ln.w85{width:85%}
+
+/* ═══════════════════════════════════════════════
+   3. 令牌对照表
+   ═══════════════════════════════════════════════ */
+.tokens{display:flex;gap:20px;flex-wrap:wrap;align-items:flex-start}
+.tbox{flex:1 1 320px;background:#fff;border:1px solid #dfe2e8;border-radius:12px;padding:16px 18px;min-width:300px}
+.tbox h3{font-size:13.5px;font-weight:700;margin-bottom:12px;display:flex;align-items:baseline;gap:8px}
+.tbox h3 small{font-size:11px;font-weight:500;color:#767d8e}
+.trow{display:flex;align-items:center;gap:9px;padding:5px 0;border-bottom:1px dashed #eaecef;font-size:12px}
+.trow:last-child{border-bottom:none}
+.trow .k{flex:none;width:118px;color:#5a6170;font-family:ui-monospace,Consolas,monospace;font-size:11px}
+.trow .v{flex:1;min-width:0;color:#1f232b}
+.sw{display:inline-block;width:15px;height:15px;border-radius:4px;border:1px solid rgba(0,0,0,.14);vertical-align:-3px;margin-right:5px}
+.pill-r{display:inline-block;height:22px;width:34px;background:#e9ebf0;border:1px solid #c6cad2;vertical-align:middle}
+.fs-demo{color:#1f232b;line-height:1.3}
+.bad{color:#c0564f;font-weight:600}
+.ok{color:#1a7f37;font-weight:600}
+.cmp-list{display:flex;flex-wrap:wrap;gap:5px}
+.cmp-list i{font-style:normal;font-size:10px;padding:1.5px 6px;border-radius:4px;background:#f2f3f6;border:1px solid #dfe2e8;color:#5a6170;font-family:ui-monospace,Consolas,monospace}
+.cmp-list i.dup{background:#f9e9e7;border-color:#e8b4ae;color:#c0564f}
+.metric{display:flex;gap:16px;flex-wrap:wrap;margin:0 0 16px}
+.mcard{flex:1 1 150px;background:#fff;border:1px solid #dfe2e8;border-radius:10px;padding:12px 15px}
+.mcard b{display:block;font-size:23px;font-weight:700;line-height:1.2;font-variant-numeric:tabular-nums}
+.mcard b.warn{color:#c0564f}
+.mcard b.good{color:#1a7f37}
+.mcard span{font-size:11.5px;color:#767d8e}
+.legend{font-size:11.5px;color:#767d8e;margin-top:11px;line-height:1.65}
+code{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;background:#f2f3f6;padding:1px 5px;border-radius:4px;color:#8a5a1c}
+</style>
+</head>
+<body>
+<div class="doc">
+
+  <div class="doc-h1">MovieLibrary · UI 美化对比稿</div>
+  <div class="doc-sub">2026-12-17 · 左/上 = 现状，右/下 = 提案 · 配套方案文档 <code>docs/ui-beautify-plan.md</code></div>
+  <div class="doc-note">
+    封面图从 dev 实例 <code>http://127.0.0.1:8931</code> 取。想看到真实封面，先双击 <code>MovieLibrary/publish-dev/MovieLibrary.exe</code> 再刷新本页；
+    实例没跑时自动退化成渐变占位块（带番号首字），配色与布局判断不受影响。
+  </div>
+
+  <!-- ══════════ 实测指标 ══════════ -->
+  <h2 class="sec">实测指标 <small>来源：运行中 dev 实例的 DOM 度量，viewport 1320×810</small></h2>
+  <div class="metric">
+    <div class="mcard"><b class="warn">21</b><span>种 font-size（含 9px / 10px / 10.5px）</span></div>
+    <div class="mcard"><b class="warn">15</b><span>种 border-radius（8/9/10px 几乎同物）</span></div>
+    <div class="mcard"><b class="warn">~150</b><span>处硬编码 hex 未走 token</span></div>
+    <div class="mcard"><b class="warn">8px</b><span>sticky 错位：顶栏高 63px，筛选栏 top:55px</span></div>
+    <div class="mcard"><b class="warn">0–46px</b><span>同行卡片底部死白差（标签 1~3 行不等）</span></div>
+    <div class="mcard"><b class="warn">0</b><span>dark / focus-visible / reduced-motion 命中</span></div>
+  </div>
+
+  <!-- ══════════ 一、整体界面 ══════════ -->
+  <h2 class="sec">一、整体界面：现状 vs 提案·浅 vs 提案·暗 <small>P0 + P1</small></h2>
+  <p class="secdesc">
+    三个面板用的是<strong>同一套组件 CSS</strong>，只有变量不同 —— 这正是 P0「令牌化」要达到的效果：一次收敛，主题只是换一组变量值。
+    提案·浅的改动是：字号/圆角收敛到档位、静止卡片补一级微阴影、字体栈加 <code>Yu Gothic UI</code>（日文系列名不再走中文字形）、
+    sticky 偏移对齐、渐变只留给主 CTA（导航选中态改浅底 + 左侧指示条）。
+  </p>
+
+  <div class="row" id="row-main"></div>
+  <div class="legend">
+    看点：① 现状面板顶栏与筛选栏之间有一行红字标注，指出 8px 错位；② 现状卡片静止时无阴影、hover 才有 <code>--shadow</code>，落差突兀，提案补了 <code>--sh-1</code> 中间档；
+    ③ 现状导航选中态是实心琥珀渐变，与主按钮抢注意力，提案改浅底 + 指示条；④ 暗色下强调色从 <code>#b97a2a</code> 提到 <code>#d99a2b</code> 才够 WCAG AA 对比度。
+  </div>
+
+  <!-- ══════════ 二、卡片信息层 ══════════ -->
+  <h2 class="sec">二、卡片信息层：独立信息块 vs 海报叠字 <small>P2-a · 视觉收益最大的一项</small></h2>
+  <p class="secdesc">
+    现状卡片在 dev 实例实测高 <strong>478px</strong>，其中信息块占 159–227px —— 几乎与海报（249px）等量。
+    把番号/评分/日期收进海报底部渐变遮罩（它们本来就已经是海报上的浮层，信息块里是重复的），标题移到遮罩外两行，
+    演员与标签移到 hover 浮层。<strong>下面两个标签里的数字是本页实时测出来的</strong>（卡宽固定 173px，与 dev 实例 1320px 窗口一致）：
+    形态 A 467px（海报 249 + 信息块最高 216）、形态 B 306px（海报 249 + 信息块 55），同屏 <strong>+53%</strong>。
+    真实软件里现状卡片实测 478px，改完约 306px，增益 <strong>约 +56%</strong>。信息一点没丢，<strong>把鼠标移到卡片上</strong>看 hover 浮层。
+  </p>
+  <div class="row" id="row-card"></div>
+  <div class="legend">
+    顺带看 A 面板的<strong>卡片底部</strong>：标签多的卡（第 2、4 张）信息块更高，grid 的 <code>align-items:stretch</code> 把整行卡片拉到等高。
+    <code>.poster</code> 是 block 子元素、<code>aspect-ratio</code> 不会被拉伸（真机实测六张海报高度全等，<strong>封面比例是对的</strong>），
+    于是差值全部沉淀成信息块下方的<strong>死白</strong> —— 这就是发现 D：<span id="tagSlack" style="color:#c0564f;font-weight:600">死白实测 …</span>
+    <span style="color:#767d8e">（本页为放大演示给示例卡多塞了标签；真机实测是 46 / 2 / 38 · 30 / 30 / 2px，最多相差 44px）</span>
+    表现是同行卡片底部留白深浅不一、标签区垂直位置对不齐，看着"没排整齐"。
+    B 面板信息块没了，死白自动归零，所以 P0 §4 的钳行高可以跳过。<br>
+    <strong>P0 §4 的修法是把 <code>.card-tags</code> 钳到一行</strong>（<code>max-height:20px</code> + 右侧 mask 渐隐，hover 浮层里看全），让信息块高度天然一致、卡片仍等高但死白归零；
+    <strong>不要</strong>给 <code>.poster</code> 加 <code>flex:1</code> —— 那才会真把封面拉变形。<br>
+    与用户偏好的「单入口紧凑型界面」一致 —— 密度提高，交互入口没有增加。
+  </div>
+
+  <!-- ══════════ 三、骨架屏 ══════════ -->
+  <h2 class="sec">三、加载态：纯色块 vs 骨架屏 <small>P2-c</small></h2>
+  <p class="secdesc">
+    现状缩略图 <code>loading="lazy"</code>，占位只有 <code>.poster{background:var(--surface)}</code> 一个纯色块，翻页时封面逐张弹出。
+    提案加一道斜向 shimmer 高光 + 图片 <code>onload</code> 后 220ms 淡入。配合「入场 stagger 只在首次挂载跑」（现状每次翻页重播最长 870ms 的逐张动画），万级库翻页体感差异明显。
+  </p>
+  <div class="row" id="row-skel"></div>
+
+  <!-- ══════════ 四、令牌收敛 ══════════ -->
+  <h2 class="sec">四、令牌收敛对照 <small>P0 §1</small></h2>
+  <p class="secdesc">红色 = 现状的取值离散度，绿色 = 提案收敛后的档位。收敛不是审美洁癖：它是 P1 暗色主题能一处改全站跟的硬前置。</p>
+  <div class="tokens">
+
+    <div class="tbox">
+      <h3>字号 <small>21 种 → 7 档</small></h3>
+      <div class="trow"><div class="k">现状取值</div><div class="v"><div class="cmp-list">
+        <i class="dup">9</i><i class="dup">10</i><i class="dup">10.5</i><i>11</i><i>11.5</i><i>12</i><i class="dup">12.5</i><i>13</i><i class="dup">13.5</i><i>14</i><i class="dup">14.5</i><i>15</i><i>16</i><i>17</i><i>18</i><i>19</i><i>24</i><i class="dup">25</i>
+      </div></div></div>
+      <div class="trow"><div class="k">--fs-2xs 11px</div><div class="v"><span class="fs-demo" style="font-size:11px">720P · FC2PPV · 11.5px 归此档</span></div></div>
+      <div class="trow"><div class="k">--fs-xs 12px</div><div class="v"><span class="fs-demo" style="font-size:12px">番号胶囊 / 辅助说明</span></div></div>
+      <div class="trow"><div class="k">--fs-sm 13px</div><div class="v"><span class="fs-demo" style="font-size:13px">正文 / 表格 / 输入框（全站主力）</span></div></div>
+      <div class="trow"><div class="k">--fs-md 14px</div><div class="v"><span class="fs-demo" style="font-size:14px">卡片标题</span></div></div>
+      <div class="trow"><div class="k">--fs-lg 16px</div><div class="v"><span class="fs-demo" style="font-size:16px">区块标题 / 品牌名</span></div></div>
+      <div class="trow"><div class="k">--fs-xl 20px</div><div class="v"><span class="fs-demo" style="font-size:20px">详情页标题</span></div></div>
+      <div class="trow"><div class="k">--fs-2xl 24px</div><div class="v"><span class="fs-demo" style="font-size:24px">演员详情姓名</span></div></div>
+      <div class="legend">9px（<code>.gif-tag</code>）、10px、10.5px（<code>.minitag</code>）低于可读下限，一律上提到 11px。0.5px 步进人眼无差别，却会造成亚像素抖动。</div>
+    </div>
+
+    <div class="tbox">
+      <h3>圆角 <small>15 种 → 5 档</small></h3>
+      <div class="trow"><div class="k">现状取值</div><div class="v"><div class="cmp-list">
+        <i>2</i><i>4</i><i class="dup">5</i><i class="dup">6</i><i class="dup">7</i><i>8 ×31</i><i class="dup">9 ×13</i><i class="dup">10 ×15</i><i>11</i><i>12</i><i>14</i><i>16</i><i>20</i><i>50%</i><i>999</i>
+      </div></div></div>
+      <div class="trow"><div class="k">--r-xs 4px</div><div class="v"><span class="pill-r" style="border-radius:4px"></span> 微型徽标 / 番号胶囊</div></div>
+      <div class="trow"><div class="k">--r-sm 8px</div><div class="v"><span class="pill-r" style="border-radius:8px"></span> 按钮 / 输入框 / 小卡（吸收 5–11px）</div></div>
+      <div class="trow"><div class="k">--r-md 12px</div><div class="v"><span class="pill-r" style="border-radius:12px"></span> 卡片 / 面板（吸收 12–14px）</div></div>
+      <div class="trow"><div class="k">--r-lg 16px</div><div class="v"><span class="pill-r" style="border-radius:16px"></span> 抽屉 / 大弹窗</div></div>
+      <div class="trow"><div class="k">--r-pill 999px</div><div class="v"><span class="pill-r" style="border-radius:999px"></span> 胶囊 chip / 分页 tab</div></div>
+      <div class="legend">8px(31次)、9px(13次)、10px(15次) 三档共 59 处，视觉上无法区分，合并到 <code>--r-sm</code>。</div>
+    </div>
+
+    <div class="tbox">
+      <h3>语义色 <small>~150 处硬编码 → token</small></h3>
+      <div class="trow"><div class="k">--code-*</div><div class="v"><span class="sw" style="background:#f3e7c9"></span><span class="sw" style="background:#8a6d1f"></span>番号胶囊 <code>.card-code/.imp-code/.sj-paused</code></div></div>
+      <div class="trow"><div class="k">--series-*</div><div class="v"><span class="sw" style="background:#fbeaf3"></span><span class="sw" style="background:#91215f"></span><span class="sw" style="background:#e0a0c4"></span>系列标签</div></div>
+      <div class="trow"><div class="k">--comp2-*</div><div class="v"><span class="sw" style="background:#eaf6f6"></span><span class="sw" style="background:#14686b"></span><span class="sw" style="background:#8fc9c9"></span>复合标签·青</div></div>
+      <div class="trow"><div class="k">--comp3-*</div><div class="v"><span class="sw" style="background:#efecfa"></span><span class="sw" style="background:#4a3a86"></span><span class="sw" style="background:#a998e0"></span>复合标签·紫</div></div>
+      <div class="trow"><div class="k">--source*</div><div class="v"><span class="sw" style="background:#3f74b8"></span><span class="sw" style="background:#6fa0dc"></span>来源对比</div></div>
+      <div class="trow"><div class="k">--pull*</div><div class="v"><span class="sw" style="background:#6a4f9d"></span><span class="sw" style="background:#9a7bc8"></span>云端拉取</div></div>
+      <div class="trow"><div class="k">--rescrape*</div><div class="v"><span class="sw" style="background:#2e8b6a"></span><span class="sw" style="background:#4fbf95"></span>重新刮削</div></div>
+      <div class="trow"><div class="k">--actor-ph-*</div><div class="v"><span class="sw" style="background:#c3aed6"></span><span class="sw" style="background:#b490c4"></span>演员占位</div></div>
+      <div class="trow"><div class="k">--ok/--bad/--warn</div><div class="v"><span class="sw" style="background:#2e7d5b"></span><span class="sw" style="background:#c0564f"></span><span class="sw" style="background:#b45309"></span><span class="sw" style="background:#ff8080"></span>状态</div></div>
+      <div class="legend">另：<code>.imp-*</code> 是一整套遗留独立配色（<code>#d9d9d9/#b8860b/#f0ead9/#fdf6f1/#9a4a2a</code>），导入弹窗与全站观感脱节，需并入。</div>
+    </div>
+
+    <div class="tbox">
+      <h3>字体栈 <small>实测 canvas 测宽「らんたい」20px</small></h3>
+      <div class="trow"><div class="k">Segoe UI</div><div class="v"><span class="bad">80px</span> 无日文字形，落兜底</div></div>
+      <div class="trow"><div class="k">Microsoft YaHei</div><div class="v"><span class="bad">80px</span> 同上</div></div>
+      <div class="trow"><div class="k">Meiryo</div><div class="v"><span class="bad">80px</span> 本机未安装</div></div>
+      <div class="trow"><div class="k">Noto Sans JP</div><div class="v"><span class="bad">80px</span> 本机未安装</div></div>
+      <div class="trow"><div class="k">Yu Gothic UI</div><div class="v"><span class="ok">62.56px</span> <strong>真有日文字形</strong></div></div>
+      <div class="legend">
+        库里系列/演员/标签大量是日文：<span style="font-family:'Yu Gothic UI'">せフレの品格 · ラグジュTV · 絶頂ランジェリーナ · ゆり · 双葉れぇな</span><br>
+        提案栈：<code>"Segoe UI Variable Text","Segoe UI","Yu Gothic UI","Noto Sans JP","Microsoft YaHei"</code> + <code>font-feature-settings:"palt" 1</code>。
+        <strong>Yu Gothic UI 必须在 YaHei 之前</strong>，否则日文汉字走中国字形变体。
+      </div>
+    </div>
+
+    <div class="tbox">
+      <h3>暗色语义色 <small>不能只反转背景</small></h3>
+      <div class="trow"><div class="k">--accent</div><div class="v"><span class="sw" style="background:#b97a2a"></span>#b97a2a → <span class="sw" style="background:#d99a2b"></span>#d99a2b<br><small style="color:#767d8e">深底上原值对比度不足 AA 4.5:1</small></div></div>
+      <div class="trow"><div class="k">--panel</div><div class="v"><span class="sw" style="background:#1b1e25;border-color:#333"></span>#1b1e25<br><small style="color:#767d8e">不用纯黑：封面高光过曝 + OLED 滚动拖影</small></div></div>
+      <div class="trow"><div class="k">--code-*</div><div class="v"><span class="sw" style="background:#3a3220"></span><span class="sw" style="background:#e3c377"></span>番号胶囊</div></div>
+      <div class="trow"><div class="k">--series-*</div><div class="v"><span class="sw" style="background:#3a2431"></span><span class="sw" style="background:#eda4cd"></span><span class="sw" style="background:#6b3a55"></span>系列</div></div>
+      <div class="trow"><div class="k">--ok / --bad</div><div class="v"><span class="sw" style="background:#16301f"></span><span class="sw" style="background:#63c78a"></span><span class="sw" style="background:#3a1f1c"></span><span class="sw" style="background:#f08a80"></span></div></div>
+      <div class="trow"><div class="k">卡片边缘</div><div class="v"><code>inset 0 0 0 1px rgba(255,255,255,.035)</code><br><small style="color:#767d8e">暗底上浅阴影不可见，靠内发光勾边否则卡片糊进背景</small></div></div>
+      <div class="legend">灯箱本来就是深色（<code>rgba(12,13,18,.84)</code>），主体纯白 → 点开剧照有一次明暗割裂。暗色主题下把 <code>.overlay.lb</code> 背景与 <code>--bg</code> 拉近即可消除。</div>
+    </div>
+
+    <div class="tbox">
+      <h3>渐变收敛 <small>12+ 处 → 只留主 CTA</small></h3>
+      <div class="trow"><div class="k">保留渐变</div><div class="v"><code>.btn.primary</code> <code>.icon-btn.top.primary</code><br><small style="color:#767d8e">真正的主操作</small></div></div>
+      <div class="trow"><div class="k">改纯色</div><div class="v"><div class="cmp-list" style="margin-top:4px">
+        <i>.side-item.on</i><i>.chip.on</i><i>.viewtoggle.on</i><i>.icon-btn.on</i><i>.card-cbx.on</i><i>.st-tabs.on</i><i>.st-rt-tabs.on</i><i>.facet-tabs.on</i><i>.tm-tabs.on</i><i>.gif-tag</i><i>.hl-head i</i><i>.lb-count i</i>
+      </div></div></div>
+      <div class="legend">渐变到处用之后主 CTA 不再突出。导航选中态建议改「浅底 + 深墨字 + 左侧 3px 指示条」——比实心琥珀色块轻，也是更通行的导航形态。</div>
+    </div>
+
+  </div>
+
+  <!-- ══════════ 五、密度 ══════════ -->
+  <h2 class="sec">五、密度与列数 <small>P2-b · 配合 14000 条目标</small></h2>
+  <p class="secdesc">
+    现状 <code>.body{max-width:1500px}</code> + 固定 6 列：1320px 窗口列宽 173px，2560px 显示器两侧留白约 500px 而每屏仍只有 6 列。
+    提案保持「整页 = 列数 × 5」的既有语义（6×5=30 是刻意配平的），把列数做成用户可调，<code>pageSize</code> 同步跟。下面用<strong>卡片形态 B</strong> 演示三档。
+  </p>
+  <div class="row" id="row-density"></div>
+  <div class="legend">
+    侧栏折叠（<code>168px → 54px</code>）复用 <code>@media (max-width:760px)</code> 里已有的图标态样式，宽屏只是没暴露开关。折叠后网格多 114px。
+    偏好全部走 <code>localStorage</code> —— <code>app.js</code> 已有先例 <code>view: localStorage.getItem('mv-view')</code>，零后端改动。
+  </div>
+
+</div>
+
+<script>
+const BASE = 'http://127.0.0.1:8931';
+const POSTERS = [
+  [43,'thumb_poster_1796922237692_r5.jpg'],[30,'thumb_poster_1795632095907_r5.jpg'],
+  [38,'thumb_poster_1796842027012_r5.jpg'],[39,'thumb_poster_1795664646275_r5.jpg'],
+  [42,'thumb_poster_1795746671656_r5.jpg'],[19,'thumb_poster_1795591245291_r9.jpg'],
+];
+const DATA = [
+  {code:'FC2-PPV-4777627',title:'【到10/23為止半價！】身材出眾的白皙H罩杯美人。因為喝醉了而進入發情模式',cast:'—',rate:0,date:'2025-10-09',tags:['720P','FC2PPV','Hカップ'],series:''},
+  {code:'259LUXU-1826',title:'ラグジュTV 1815 【高嶺の花、美しき肉欲】経験人数100人超えの歴戦の美容インフルエンサー',cast:'ゆり, 双葉れぇな, イセドン内村',rate:4.5,date:'2025-04-25',tags:['720P','ラグジュTV','Hカップ','スタイル','美乳','単体作品'],series:'ラグジュTV'},
+  {code:'ABP-340',title:'絶頂ランジェリーナ 美しき肉欲の果てに',cast:'双葉れぇな',rate:3.5,date:'2024-11-02',tags:['1080P'],series:'絶頂ランジェリーナ'},
+  {code:'FC2-PPV-4612088',title:'せフレの品格 第三話 交換夫婦NTR',cast:'—',rate:5,date:'2025-08-14',tags:['FC2PPV','NTR','人妻','中出し','ハメ撮り'],series:'せフレの品格'},
+  {code:'MIDV-778',title:'アナルメイドコレクション 完全収録版',cast:'ゆり',rate:2.5,date:'2025-01-19',tags:['720P','4K'],series:'アナルメイドコレクション'},
+  {code:'PPX-1204',title:'【期間限定半價】白皙美人の發情モード',cast:'イセドン内村',rate:4,date:'2025-06-30',tags:['720P'],series:''},
+];
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const starHTML = r => `<span class="stars" title="${r?r+' 星':'未评分'}">★★★★★<span class="fill" style="width:${(r/5*100).toFixed(1)}%">★★★★★</span></span>`;
+const imgTag = (i, cls='') => {
+  const [id,f] = POSTERS[i % POSTERS.length];
+  const d = DATA[i % DATA.length];
+  return `<img class="${cls}" src="${BASE}/posters/${id}/${f}" alt="${esc(d.code)}" loading="eager"
+    onerror="this.parentNode.classList.add('noimg','g${(i%6)+1}')">
+    <span class="ph">${esc(d.code.replace(/[^A-Z0-9]/gi,'').slice(0,3))}</span>`;
+};
+
+/* ── 卡片形态 A：现状（海报 + 独立信息块） ── */
+function cardA(i){
+  const d = DATA[i % DATA.length];
+  return `<article class="card">
+    <div class="poster">${imgTag(i)}
+      ${d.rate?`<span class="crate">★${d.rate}</span>`:''}
+      <span class="cdate">${d.date}</span>
+    </div>
+    <div class="cinfo">
+      <span class="ccode">${esc(d.code)}</span>
+      <h3 class="ctitle" title="${esc(d.title)}">${esc(d.title)}</h3>
+      <p class="cmeta">${esc(d.cast)}</p>
+      ${starHTML(d.rate)}
+      <div class="ctags">${d.tags.map(t=>`<i class="mt">${esc(t)}</i>`).join('')}${d.series?`<i class="mt series">${esc(d.series)}</i>`:''}</div>
+    </div>
+  </article>`;
+}
+/* ── 卡片形态 B：提案（海报底部遮罩叠字 + hover 浮层） ── */
+function cardB(i){
+  const d = DATA[i % DATA.length];
+  return `<article class="card b">
+    <div class="poster">${imgTag(i)}
+      <div class="pshade">
+        <span class="ccode">${esc(d.code)}</span>
+        ${d.rate?`<span class="sr">★${d.rate}</span>`:''}
+        <span class="dt">${d.date}</span>
+      </div>
+      <div class="chover">
+        <div class="hv-t">${esc(d.title)}</div>
+        <div class="hv-m">${esc(d.cast)}</div>
+        <div class="hv-tags">${d.tags.map(t=>`<i>${esc(t)}</i>`).join('')}${d.series?`<i>${esc(d.series)}</i>`:''}</div>
+      </div>
+    </div>
+    <div class="cinfo"><h3 class="ctitle">${esc(d.title)}</h3></div>
+  </article>`;
+}
+/* ── 骨架屏 ── */
+function cardSkel(){
+  return `<article class="card skel"><div class="poster"></div>
+    <div class="cinfo"><div class="ln w40"></div><div class="ln w85"></div><div class="ln w60"></div></div></article>`;
+}
+
+/* ── 完整界面面板 ── */
+function panel(cls, label, tagCls, tagText, note, opts={}){
+  const cols = opts.cols || 4;
+  const cardFn = opts.formB ? cardB : cardA;
+  const n = opts.n || 4;
+  const sideItems = ['片库','演员','发行商','分类','刮削','设置'];
+  const fold = opts.fold ? ' fold' : '';
+  return `<div class="col${opts.wide?' wide':''}">
+    <div class="plabel"><b>${label}</b><span class="tagx ${tagCls}">${tagText}</span><span class="m">${note}</span></div>
+    <div class="panel ${cls}${cls==='p-new-dark'?' dark-shell':''}">
+      <div class="mtop">
+        <div class="mbrand"><i></i>AV收藏库</div>
+        ${opts.statCells
+          ? `<div class="mstat-cells">
+               <div class="mcell"><b>14000</b><span>总数</span></div>
+               <div class="mcell warn"><b>212</b><span>无封面</span></div>
+               <div class="mcell warn"><b>87</b><span>缺元数据</span></div>
+             </div>`
+          : `<div class="mstats"><b>6</b> 部<span class="dot"></span><b>2</b> 系列<span class="dot"></span><b>31</b> 标签</div>`}
+        <div class="msearch"><input placeholder="搜索番号 / 标题 / 演员"></div>
+        <button class="mbtn ghost">导入</button>
+        <button class="mbtn">＋ 手动添加</button>
+      </div>
+      <div class="mbody">
+        <div class="mside${fold}">
+          ${sideItems.map((s,i)=>`<button class="sitem${i===0?' on':''}"><i></i><span>${s}</span></button>`).join('')}
+          <div class="sspacer"></div>
+        </div>
+        <div class="mmain">
+          <div class="mfilter">
+            <button class="mchip on">全部系列</button>
+            <button class="mchip">せフレの品格</button>
+            <button class="mchip">ラグジュTV</button>
+            <button class="mchip">絶頂ランジェリーナ</button>
+            <div class="mfr">
+              <select class="msel"><option>最近添加</option><option>评分最高</option></select>
+              <button class="mchip">筛选</button>
+            </div>
+          </div>
+          <div class="mcontent">
+            <div class="mgrid${opts.gridCls?' '+opts.gridCls:''}" style="--grid-cols:${cols}">
+              ${Array.from({length:n},(_,i)=>cardFn(i)).join('')}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
+/* ═══ 一、整体界面 ═══ */
+document.getElementById('row-main').innerHTML =
+  panel('p-now','A · 当前','now','现状','顶栏 63px / 筛选栏 top 55px',{n:4}) +
+  panel('p-new-light','B · 提案 浅色','good','P0','顶栏 = 筛选栏 = 56px',{n:4,statCells:true}) +
+  panel('p-new-dark','C · 提案 暗色','dark','P0+P1','强调色提亮到 #d99a2b',{n:4,statCells:true});
+
+/* ═══ 二、卡片信息层（真实尺寸：卡宽 173px，6 列，与 dev 实例 1320px 窗口一致）═══ */
+document.getElementById('row-card').innerHTML =
+  `<div class="col wide"><div class="plabel"><b>A · 现状</b><span class="tagx now" id="tagA">卡片 478px</span><span class="m">信息块占 159–227px，海报 249px</span></div>
+    <div class="panel p-now"><div class="mcontent"><div class="mgrid true-a">
+      ${[0,1,2,3,4,5].map(cardA).join('')}</div></div></div></div>` +
+  `<div class="col wide"><div class="plabel"><b>B · 提案（浅色）</b><span class="tagx good" id="tagB">卡片 ~300px</span><span class="m">同屏 +57%，鼠标移到卡上看 hover 浮层</span></div>
+    <div class="panel p-new-light"><div class="mcontent"><div class="mgrid true-a">
+      ${[0,1,2,3,4,5].map(cardB).join('')}</div></div></div></div>` +
+  `<div class="col wide"><div class="plabel"><b>B · 提案（暗色）</b><span class="tagx dark">同结构</span><span class="m">遮罩叠字在暗底上更自然，与灯箱深色一致</span></div>
+    <div class="panel p-new-dark dark-shell"><div class="mcontent"><div class="mgrid true-a">
+      ${[0,1,2,3,4,5].map(cardB).join('')}</div></div></div></div>`;
+
+/* ═══ 三、骨架屏 ═══ */
+document.getElementById('row-skel').innerHTML =
+  `<div class="col"><div class="plabel"><b>A · 现状加载态</b><span class="tagx now">纯色块</span><span class="m">.poster{background:var(--surface)}</span></div>
+    <div class="panel p-new-light"><div class="mcontent"><div class="mgrid" style="--grid-cols:5">
+      ${Array.from({length:5},()=>`<article class="card"><div class="poster"></div><div class="cinfo">
+        <span class="ccode" style="visibility:hidden">X</span><h3 class="ctitle" style="color:transparent">占位</h3>
+        <p class="cmeta" style="color:transparent">占位</p></div></article>`).join('')}
+    </div></div></div></div>` +
+  `<div class="col"><div class="plabel"><b>B · 提案骨架屏</b><span class="tagx good">shimmer + 淡入</span><span class="m">图片 onload 后 220ms 淡入</span></div>
+    <div class="panel p-new-light"><div class="mcontent"><div class="mgrid" style="--grid-cols:5">
+      ${Array.from({length:5},cardSkel).join('')}
+    </div></div></div></div>`;
+
+/* ═══ 五、密度（真实卡宽：150 / 190 / 260px）═══ */
+document.getElementById('row-density').innerHTML =
+  panel('p-new-light','紧凑 · 8 列 × 150px','good','一屏 40 部','侧栏折叠（168→54px），网格多 114px',{cols:8,n:8,formB:true,fold:true,wide:true,gridCls:'true-b'}) +
+  panel('p-new-light','标准 · 6 列 × 190px','good','一屏 30 部','现状列数 + 卡片形态 B',{cols:6,n:6,formB:true,wide:true,gridCls:'true-c'}) +
+  panel('p-new-dark','大图 · 4 列 × 260px','dark','一屏 20 部','封面细节可辨，适合挑图',{cols:4,n:4,formB:true,wide:true,gridCls:'true-d'});
+
+/* ═══ 自校验：把实测高度写回标签，避免文档里的数字是推算值 ═══ */
+(function measure(){
+  const h = el => el ? Math.round(el.getBoundingClientRect().height) : null;
+  const A = document.querySelector('#row-card .col:nth-child(1)');
+  const B = document.querySelector('#row-card .col:nth-child(2)');
+  if (!A || !B) return;
+  const a = h(A.querySelector('.card')), b = h(B.querySelector('.card'));
+  const pa = h(A.querySelector('.poster'));
+  const ta = document.getElementById('tagA'), tb = document.getElementById('tagB');
+  if (ta && a) ta.textContent = `卡片实测 ${a}px（海报 ${pa}px）`;
+  if (tb && a && b) tb.textContent = `卡片实测 ${b}px · 同屏 +${Math.round((a/b-1)*100)}%`;
+  const sl = [...A.querySelectorAll('.card')].map(c =>
+    Math.round(c.getBoundingClientRect().height)
+    - Math.round(c.querySelector('.poster').getBoundingClientRect().height)
+    - Math.round(c.querySelector('.cinfo').getBoundingClientRect().height));
+  const ts = document.getElementById('tagSlack');
+  if (ts && sl.length) ts.textContent =
+    `死白实测 ${sl.join(' / ')}px（同行最多相差 ${Math.max(...sl)-Math.min(...sl)}px）`;
+})();
+</script>
+</body>
+</html>

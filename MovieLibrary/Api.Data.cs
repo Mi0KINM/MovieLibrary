@@ -105,6 +105,26 @@ public static partial class Api
         "originalTitle", "label", "source", "code", "releaseDate", "duration", "tags"
     };
 
+    // 演员别名表（P2-1）：alias → canonical。合并演员时写入，之后所有关联表写入都在这里归一，
+    // 站点再刮回旧艺名也会收敛到规范名。链式别名在写入侧已被压平（合并时重链），读取侧仍限深防御脏数据。
+    internal static Dictionary<string, string> LoadAliasMap(SqliteConnection conn)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT alias, canonical FROM actor_aliases";
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) map[r.GetString(0)] = r.GetString(1);
+        return map;
+    }
+
+    internal static string ResolveAlias(Dictionary<string, string> map, string name)
+    {
+        var cur = name;
+        for (var i = 0; i < 5 && map.TryGetValue(cur, out var next) && !string.Equals(next, cur, StringComparison.OrdinalIgnoreCase); i++)
+            cur = next;
+        return cur;
+    }
+
     internal static void ReplaceActors(SqliteConnection conn, int movieId, string? cast)
     {
         using var del = conn.CreateCommand();
@@ -113,6 +133,10 @@ public static partial class Api
         del.ExecuteNonQuery();
         var names = SplitCastNames(cast);
         if (names.Length == 0) return;
+        var aliases = LoadAliasMap(conn);
+        if (aliases.Count > 0)
+            names = names.Select(n => ResolveAlias(aliases, n))
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         using var ins = conn.CreateCommand();
         ins.CommandText = "INSERT OR IGNORE INTO movie_actors(movie_id,name,sort) VALUES($id,$n,$s)";
         ins.Parameters.AddWithValue("$id", movieId);
@@ -666,7 +690,9 @@ public static partial class Api
     internal const int CoverBaseW = 800;
     internal const int CoverBaseH = 539;
 
-    internal static void MakeThumbnail(string source, string dest, double? cropX = null, double? cropW = null, int rot = 0)
+    // 返回封面源图的 64 位 dHash（旋转后、裁切前的完整画面）：调用侧存进 movies.phash 供查重。
+    // 裁切窗口变化不影响 phash——比对的是封面内容本身，不是缩略图取景。
+    internal static ulong MakeThumbnail(string source, string dest, double? cropX = null, double? cropW = null, int rot = 0)
     {
         // 先只读头部拿尺寸做上限校验，再解码像素（ImageSharp 支持 webp，GDI+ 不支持）
         var info = SixLabors.ImageSharp.Image.Identify(source);
@@ -680,6 +706,7 @@ public static partial class Api
             case 180: img.Mutate(ctx => ctx.Rotate(RotateMode.Rotate180)); break;
             case 270: img.Mutate(ctx => ctx.Rotate(RotateMode.Rotate270)); break;
         }
+        var phash = DHashFrom(img);
         // 裁切只做横向：有自定义窗口（单片覆盖或前缀规则）按窗口取；否则完整封面（宽高比≥1.2）默认取右侧 0.46 宽（ABP-340 标准），竖版不裁
         double ratio, xStart;
         if (cropW is > 0 and <= 1)
@@ -713,6 +740,7 @@ public static partial class Api
             ctx.Resize(outW, outH, KnownResamplers.Bicubic);
         });
         img.SaveAsJpeg(dest, new JpegEncoder { Quality = 82 });
+        return phash;
     }
 
     // 读取前缀裁切规则（settings cover_crop）：兼容旧数字格式（视为右对齐）与 {w,x,rot} 对象格式
